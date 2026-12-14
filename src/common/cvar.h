@@ -25,7 +25,6 @@ public:
         return instance;
     }
 
-    // Where a CVar's current value came from (§1.1 of the Wave 3 spec).
     enum class Source { Default, Config, Runtime };
     using ChangeCallback = std::function<void(std::string_view name, std::string_view newValue)>;
 
@@ -45,8 +44,6 @@ public:
         RegisterTyped(name, std::to_string(defaultValue).c_str(), category, description, "float");
     }
 
-    // Launcher contract (MCLA_DUMP_CVARS / --dump-cvars): every registered CVar as a
-    // JSON array, sorted by name. Written before any device or guest work starts.
     bool WriteJsonDump(const std::filesystem::path& path) const {
         std::map<std::string, CVar> sorted;
         {
@@ -84,8 +81,6 @@ public:
         return "";
     }
 
-    // True when a CVar has been registered. Row builders use this to avoid
-    // emitting menu rows for CVars that do not exist in this build (no dead rows).
     bool Has(const char* name) const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_cvars.find(name) != m_cvars.end();
@@ -97,8 +92,6 @@ public:
         return it != m_cvars.end() ? it->second.source : Source::Default;
     }
 
-    // Updates the registered default; updates the live value only while the CVar
-    // is still at its default (a Config/Runtime value is never clobbered).
     bool SetDefaultValue(const char* name, std::string_view value) {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_cvars.find(name);
@@ -144,8 +137,7 @@ public:
             auto cbIt = m_callbacks.find(name);
             if (cbIt != m_callbacks.end()) callbacks = cbIt->second;
         }
-        // Invoke after releasing m_mutex: a callback may call back into the
-        // CVarSystem (e.g. re-read a value), which would deadlock otherwise.
+
         for (const auto& cb : callbacks) cb(name, std::string_view(newValue));
         return true;
     }
@@ -168,20 +160,19 @@ public:
 
         std::string line;
         while (std::getline(file, line)) {
-            // Skip comments and empty lines
+
             size_t start = line.find_first_not_of(" \t");
             if (start == std::string::npos || line[start] == '#') continue;
 
-            // Parse key=value
             size_t eq = line.find('=', start);
             if (eq == std::string::npos) continue;
 
             std::string key = line.substr(start, eq - start);
-            // Trim trailing whitespace from key
+
             while (!key.empty() && std::isspace(key.back())) key.pop_back();
 
             std::string value = line.substr(eq + 1);
-            // Trim leading/trailing whitespace from value
+
             size_t vstart = value.find_first_not_of(" \t");
             if (vstart != std::string::npos) {
                 value = value.substr(vstart);
@@ -202,9 +193,6 @@ public:
         }
     }
 
-    // Selective, line-preserving save (§1.1). Only `names` are touched; every
-    // other line (comments, [tables], launcher/CLI entries) is kept verbatim.
-    // Writes path+".tmp", flushes, then renames over path.
     bool SaveConfigValues(const std::filesystem::path& path, const std::vector<std::string>& names) const {
         std::vector<std::pair<std::string, std::string>> values;
         {
@@ -227,7 +215,6 @@ public:
         wanted.reserve(values.size());
         for (const auto& kv : values) wanted.insert(kv.first);
 
-        // Insert appended names before the first [table] header, or at EOF.
         size_t firstTable = lines.size();
         for (size_t i = 0; i < lines.size(); ++i) {
             const size_t start = lines[i].find_first_not_of(" \t");
@@ -273,8 +260,7 @@ public:
         std::error_code ec;
         std::filesystem::rename(tmp, path, ec);
         if (ec) {
-            // Windows implementations that refuse to replace an existing file:
-            // best-effort fallback (not atomic, but never loses the source).
+
             std::error_code ignored;
             std::filesystem::remove(path, ignored);
             std::filesystem::rename(tmp, path, ec);
@@ -312,7 +298,6 @@ private:
         }
     }
 
-    // Config load is silent (no listeners yet at startup) and stamps Config.
     void SetValueFromConfig(const char* name, std::string_view value) {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_cvars.find(name);
@@ -331,7 +316,6 @@ private:
     CVarSystem& operator=(const CVarSystem&) = delete;
 };
 
-// Macro helpers for registration
 #define MCLA_CVAR_STRING(name, default_val, category, desc) \
     namespace { \
         struct CVarRegistrar_##name { \
@@ -368,10 +352,9 @@ private:
         } g_cvar_registrar_##name; \
     }
 
-// Getters
 #define MCLA_CVAR_GET_STRING(name) mcla::cvar::CVarSystem::Instance().GetString(#name)
 #define MCLA_CVAR_GET_INT(name) mcla::cvar::CVarSystem::Instance().GetInt(#name)
 #define MCLA_CVAR_GET_BOOL(name) mcla::cvar::CVarSystem::Instance().GetBool(#name)
 #define MCLA_CVAR_GET_FLOAT(name) mcla::cvar::CVarSystem::Instance().GetFloat(#name)
 
-} // namespace mcla::cvar
+}

@@ -66,12 +66,21 @@ import os
 import pickle
 import re
 import sys
+import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-CACHE = Path(os.environ.get("LOCALAPPDATA", r"C:\Users\abdul\AppData\Local")) / "Temp" / "opencode" / "api_audit"
+
+
+def _cache_root() -> Path:
+    local = os.environ.get("LOCALAPPDATA")
+    base = Path(local) / "Temp" if local else Path(tempfile.gettempdir())
+    return base / "opencode" / "api_audit"
+
+
+CACHE = _cache_root()
 
 SRC_SUFFIXES = (".h", ".hpp", ".hh", ".c", ".cc", ".cpp", ".cxx", ".inl")
 HDR_SUFFIXES = (".h", ".hpp", ".hh", ".hxx", ".inl", ".inc")

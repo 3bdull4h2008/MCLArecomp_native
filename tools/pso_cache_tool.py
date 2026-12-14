@@ -302,8 +302,8 @@ def read_state(reader: Reader) -> PipelineState:
     viewport_y_flipped = reader.u8()
     if viewport_y_flipped > 1:
         raise CacheError("viewport-Y flag is not boolean")
-    raster = read_raster(reader)
     blend = read_blend(reader)
+    raster = read_raster(reader)
     depth = read_depth(reader)
     return PipelineState(targets, depth_format, blend_state, raster_state, depth_state,
                          topology, sample_count, geometry_stage, derivation, flags,
@@ -387,8 +387,8 @@ def parse_payload(payload: bytes) -> Record:
     stream_entries = reader.u32()
     stream_strides = reader.u32()
     rasterized_stream = reader.u32()
-    raster = read_raster(reader)
     blend = read_blend(reader)
+    raster = read_raster(reader)
     depth = read_depth(reader)
     sample_mask = reader.u32()
     input_count = reader.u32()
@@ -797,8 +797,8 @@ def fixture_payload(seed: int = 1, *, sample_mask: int = 0xFFFFFFFF,
     for value in (state.topology, state.sample_count, state.geometry_stage, state.derivation,
                   state.flags, int(state.viewport_y_flipped)):
         writer.u8(value)
-    put_raster(writer, state.raster)
     put_blend(writer, state.blend)
+    put_raster(writer, state.raster)
     put_depth(writer, state.depth)
     writer.blob(b"VS-DXIL")
     writer.blob(b"PS-DXIL")
@@ -808,8 +808,8 @@ def fixture_payload(seed: int = 1, *, sample_mask: int = 0xFFFFFFFF,
     writer.u32(stream_entries)
     writer.u32(0)
     writer.u32(0)
-    put_raster(writer, state.raster)
     put_blend(writer, state.blend)
+    put_raster(writer, state.raster)
     put_depth(writer, state.depth)
     writer.u32(sample_mask)
     writer.u32(len(inputs))
@@ -871,6 +871,19 @@ def run_selftest() -> None:
         parsed = parse_cache(positive_path)
         assert len(parsed.records) == 2 and parsed.duplicates == 1
         assert parsed.root_hash == 0x0123456789ABCDEF
+
+        # Engine layout (PutD3D12State): blend, raster, depth. Pin the raw byte
+        # order independently of the reader so a symmetric reader/writer bug
+        # cannot pass the selftest again.
+        raw = fixture_payload(1)
+        state_offset = 6 * 8 + 2 * 4 + MAX_RENDER_TARGETS * 4 + 4 * 4 + 6
+        blend_offset = state_offset
+        raster_offset = blend_offset + 8 + MAX_RENDER_TARGETS * 10 * 4
+        assert struct.unpack_from("<I", raw, blend_offset)[0] == 0
+        assert struct.unpack_from("<I", raw, blend_offset + 4)[0] == 0
+        assert struct.unpack_from("<I", raw, blend_offset + 8 + 9 * 4)[0] == 0xF
+        assert struct.unpack_from("<I", raw, raster_offset)[0] == 2
+        assert struct.unpack_from("<I", raw, raster_offset + 11 * 4)[0] == 1
 
         bad_magic = b"BAD!" + positive[4:]
         bad_version = positive[:4] + struct.pack("<I", 2) + positive[8:]

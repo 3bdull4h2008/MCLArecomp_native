@@ -1,16 +1,3 @@
-// FFmpeg backend for the XMA FrameDecoderFn seam (src/apu/xma_decoder.h).
-// Drives Xenia's patched AV_CODEC_ID_XMAFRAMES decoder (third_party/ffmpeg,
-// libavcodec/wmaprodec.c ff_xmaframes_decoder) exactly as
-// .research/xenia/src/xenia/apu/xma_context.cc does:
-//   Setup          :62-89   one packet/codec-context/frame per XMA context,
-//                           channels/sample_rate start at 0, codec not opened
-//   PrepareDecoder :830-855 reopen the codec when rate or channel count change
-//   Decode         :573-624 send the assembled frame as one packet, receive
-//                           exactly one AV_SAMPLE_FMT_FLTP frame
-//   ConvertFrame   :857-932 planar -> interleaved (the seam wants float; the
-//                           caller clamps and converts to BE int16)
-// Calls for one contextId are serialised by that context's lock (Work() holds
-// it), so each slot below is only ever touched by one thread at a time.
 #include "audio.h"
 #include "logging.h"
 
@@ -33,15 +20,15 @@ extern "C" {
 namespace apu::xma {
 namespace {
 
-constexpr uint32_t kContexts = 320;        // xma_decoder.h kContextCount (xma_decoder.cc:83)
-constexpr uint32_t kSamplesPerFrame = 512; // xma_context.h:140
+constexpr uint32_t kContexts = 320;
+constexpr uint32_t kSamplesPerFrame = 512;
 
 struct Slot {
-    const AVCodec* codec = nullptr;  // kept: avcodec_close() clears ctx->codec
+    const AVCodec* codec = nullptr;
     AVCodecContext* ctx = nullptr;
     AVPacket* packet = nullptr;
     AVFrame* frame = nullptr;
-    bool failed = false;  // setup failed once; do not retry every frame
+    bool failed = false;
 };
 std::array<Slot, kContexts> g_slots;
 std::atomic<uint32_t> g_ok{0};
@@ -58,7 +45,6 @@ int Fail(uint32_t contextId, const char* why, int av, size_t bytes) {
     return av < 0 ? av : -1;
 }
 
-// xma_context.cc:62-89.
 bool SetupSlot(Slot& s) {
     s.codec = avcodec_find_decoder(AV_CODEC_ID_XMAFRAMES);
     if (s.codec == nullptr) return false;
@@ -84,7 +70,7 @@ static int64_t GetXmaQpcFreq() {
     return s_freq;
 }
 
-static int FfmpegDecodeFrameInternal(void* /*user*/, uint32_t contextId, const uint8_t* frame,
+static int FfmpegDecodeFrameInternal(void* , uint32_t contextId, const uint8_t* frame,
                                     size_t frameBytes, uint32_t sampleRateHz, uint32_t channels, float* out,
                                     size_t outSampleCapacity) {
     if (contextId >= kContexts) return Fail(contextId, "ctx-range", -1, frameBytes);
@@ -101,7 +87,6 @@ static int FfmpegDecodeFrameInternal(void* /*user*/, uint32_t contextId, const u
         return Fail(contextId, "setup", -1, frameBytes);
     }
 
-    // xma_context.cc:839-850 -- reopen on a rate/channel change.
     if (s.ctx->sample_rate != int(sampleRateHz) || s.ctx->channels != int(channels) ||
         !avcodec_is_open(s.ctx)) {
         avcodec_close(s.ctx);
@@ -111,18 +96,15 @@ static int FfmpegDecodeFrameInternal(void* /*user*/, uint32_t contextId, const u
         if (rc < 0) return Fail(contextId, "open", rc, frameBytes);
     }
 
-    // xma_context.cc:573-574 -- the assembled frame is the whole packet. FFmpeg
-    // only reads it (send_packet copies a non-refcounted packet).
     s.packet->data = const_cast<uint8_t*>(frame);
     s.packet->size = int(frameBytes);
-    int rc = avcodec_send_packet(s.ctx, s.packet);  // :588
+    int rc = avcodec_send_packet(s.ctx, s.packet);
     s.packet->data = nullptr;
     s.packet->size = 0;
     if (rc < 0) return Fail(contextId, "send", rc, frameBytes);
-    rc = avcodec_receive_frame(s.ctx, s.frame);  // :594
+    rc = avcodec_receive_frame(s.ctx, s.frame);
     if (rc < 0) return Fail(contextId, "receive", rc, frameBytes);
 
-    // xma_context.cc:614 asserts FLTP; :857-932 consume exactly kSamplesPerFrame.
     if (s.ctx->sample_fmt != AV_SAMPLE_FMT_FLTP || s.frame->nb_samples < int(kSamplesPerFrame)) {
         const int got = s.frame->nb_samples;
         av_frame_unref(s.frame);
@@ -144,7 +126,7 @@ static int FfmpegDecodeFrameInternal(void* /*user*/, uint32_t contextId, const u
     return 0;
 }
 
-}  // namespace
+}
 
 int FfmpegDecodeFrame(void* user, uint32_t contextId, const uint8_t* frame,
                       size_t frameBytes, uint32_t sampleRateHz, uint32_t channels, float* out,
@@ -205,4 +187,4 @@ int FfmpegDecodeFrame(void* user, uint32_t contextId, const uint8_t* frame,
     return rc;
 }
 
-}  // namespace apu::xma
+}

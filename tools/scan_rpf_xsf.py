@@ -2,8 +2,10 @@
 """Scan xarchive_cache.rpf for UI .xsf path strings and RSC5 package heads."""
 import os
 import sys
+from pathlib import Path
 
-path = sys.argv[1] if len(sys.argv) > 1 else r"C:\Users\abdullah\OneDrive\Documents\mcla pc\build\game_data\xarchive_cache.rpf"
+ROOT = Path(__file__).resolve().parents[1]
+path = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "build" / "game_data" / "xarchive_cache.rpf"
 needles = [
     b"legals.xsf", b"garage.xsf", b"credits.xsf",
     b"policecam.xsf", b"raceeditor.xsf",

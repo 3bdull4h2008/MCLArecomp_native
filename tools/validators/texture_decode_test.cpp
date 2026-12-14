@@ -35,6 +35,7 @@
 #include "renderer/texture_decode.h"
 #include "renderer/resource_cache.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -47,6 +48,86 @@ static bool g_ok = true;
 static void Check(bool cond, const char* what) {
     std::printf("  [%s] %s\n", cond ? "ok" : "FAIL", what);
     if (!cond) g_ok = false;
+}
+
+static void CheckUntileCopy(bool partial) {
+    constexpr uint32_t pitch = 96, height = 64;
+    for (uint32_t format : {4u, 6u, 18u, 20u}) {
+        const uint32_t bytes = GetTextureBytesPerBlock(format);
+        uint32_t shift = 0;
+        while ((1u << shift) < bytes) ++shift;
+        std::vector<uint8_t> tiled(pitch * height * bytes);
+        uint32_t seed = 0x327A34E1u;
+        for (uint8_t& value : tiled) {
+            seed = 1664525u * seed + 1013904223u;
+            value = static_cast<uint8_t>(seed >> 24);
+        }
+        std::vector<uint8_t> actual(tiled.size(), 0xEEu), expected = actual;
+        TextureUntileInfo info{};
+        info.format = GetTextureFormatInfo(format);
+        info.offsetX = 13; info.offsetY = 7;
+        info.width = 79; info.height = 53;
+        info.inputPitch = pitch; info.inputHeight = height;
+        info.outputPitch = pitch;
+        info.srcBytes = static_cast<uint32_t>(partial ? tiled.size() / 2 : tiled.size());
+        info.dstBytes = static_cast<uint32_t>(partial ? actual.size() * 3 / 4 : actual.size());
+        for (uint32_t y = info.offsetY; y < info.offsetY + info.height; ++y) {
+            for (uint32_t x = info.offsetX; x < info.offsetX + info.width; ++x) {
+                const int32_t offset = GetTiledOffset2D(x, y, pitch, shift);
+                const uint32_t dst = (y * pitch + x) * bytes;
+                if (offset >= 0 && uint32_t(offset) + bytes <= info.srcBytes && dst + bytes <= info.dstBytes)
+                    std::memcpy(expected.data() + dst, tiled.data() + offset, bytes);
+            }
+        }
+        TextureUntileRefusal refusal{};
+        UntileTexture2D(tiled.data(), actual.data(), info, &refusal);
+        char message[100];
+        std::snprintf(message, sizeof message, "untile copies %u-byte blocks with %s buffers", bytes,
+                      partial ? "truncated" : "full");
+        Check(refusal == TextureUntileRefusal::None && actual == expected, message);
+
+        TextureUntileInfo padded = info;
+        padded.width += padded.offsetX;
+        padded.height += padded.offsetY;
+        padded.offsetX = padded.offsetY = 0;
+        padded.dstBytes = static_cast<uint32_t>(actual.size());
+        std::fill(actual.begin(), actual.end(), 0u);
+        UntileTexture2D(tiled.data(), actual.data(), padded, &refusal);
+        const auto paddedRefusal = refusal;
+        const size_t compactPitch = size_t(info.width) * bytes;
+        std::vector<uint8_t> compact(compactPitch * info.height, 0u);
+        info.outputPitch = info.width;
+        info.dstBytes = static_cast<uint32_t>(compact.size());
+        info.compactOutput = true;
+        UntileTexture2D(tiled.data(), compact.data(), info, &refusal);
+        bool matches = paddedRefusal == TextureUntileRefusal::None &&
+                       refusal == TextureUntileRefusal::None;
+        for (uint32_t y = 0; y < info.height; ++y) {
+            const size_t paddedOffset = (size_t(y + info.offsetY) * pitch + info.offsetX) * bytes;
+            matches &= std::memcmp(compact.data() + y * compactPitch, actual.data() + paddedOffset, compactPitch) == 0;
+        }
+        std::snprintf(message, sizeof message, "compact untile of %u-byte blocks matches decoding then cropping", bytes);
+        Check(matches, message);
+    }
+}
+
+static void CheckEndianConversion() {
+    constexpr uint32_t sourceMask[] = {0, 1, 3, 2};
+    bool ok = true;
+    for (uint32_t mode = 0; mode < 4; ++mode) {
+        const uint32_t group = mode <= 1 ? 2 : 4;
+        for (uint32_t alignment = 0; alignment < 16; ++alignment) {
+            for (uint32_t length = 1; length <= 65; ++length) {
+                uint8_t actual[96], expected[96];
+                for (uint32_t i = 0; i < sizeof(actual); ++i) actual[i] = expected[i] = uint8_t(i);
+                for (uint32_t i = 0; i < length - length % group; ++i)
+                    expected[alignment + i] = uint8_t(alignment + (i ^ sourceMask[mode]));
+                ok &= ConvertTextureEndianness(mode, actual + alignment, length, 1);
+                ok &= std::memcmp(actual, expected, sizeof(actual)) == 0;
+            }
+        }
+    }
+    Check(ok, "endian conversion matches all four byte orders across unaligned buffers and tails");
 }
 
 // 32-byte mirror of the native texture format info (see build/oracle_format_dump.cpp:
@@ -64,12 +145,15 @@ struct SdkFormatInfo {
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("== Phase 4 texture_decode validator ==\n");
+    CheckUntileCopy(true);
+    CheckUntileCopy(false);
+    CheckEndianConversion();
 
     HMODULE sdk = LoadLibraryW(L"rexruntime.dll");
     if (!sdk) {
         std::printf("WARN: rexruntime.dll oracle absent (ReXGlue removed) - skipping oracle comparison\n");
-        std::printf("RESULT: SKIPPED (no oracle)\n");
-        return 0;
+        std::printf("RESULT: %s (copy checks only)\n", g_ok ? "PASS" : "FAIL");
+        return g_ok ? 0 : 1;
     }
     Check(sdk != nullptr, "LoadLibrary(rexruntime.dll) oracle present");
 

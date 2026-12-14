@@ -86,4 +86,4 @@ private:
 
 DrawPacketAccumulator* GetDrawAccumulator();
 
-} // namespace mcla::native
+}

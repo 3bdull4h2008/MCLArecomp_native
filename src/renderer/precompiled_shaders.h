@@ -17,5 +17,5 @@ bool NotePrecompiledShaderLookup(uint64_t hash, bool hit);
 void DumpShaderContainer(uint64_t hash, const uint8_t* container, std::size_t size,
                         const uint8_t* microcode, std::size_t microcodeSize);
 
-} // namespace renderer
-} // namespace mcla
+}
+}

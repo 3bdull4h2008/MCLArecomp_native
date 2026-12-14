@@ -57,6 +57,14 @@ inline void SetLevel(Level level) {
     }
 }
 
+inline bool DebugProbes() {
+    static const bool enabled = []() {
+        const char* env = std::getenv("MCLA_DEBUG_PROBES");
+        return env != nullptr && env[0] == '1';
+    }();
+    return enabled;
+}
+
 inline void Shutdown() {
     spdlog::shutdown();
 }
@@ -91,7 +99,7 @@ inline void Critical(fmt::format_string<Args...> fmt, Args&&... args) {
     SPDLOG_CRITICAL(fmt, std::forward<Args>(args)...);
 }
 
-} // namespace mcla::log
+}
 
 #define MCLA_LOG_TRACE(...)  mcla::log::Trace(__VA_ARGS__)
 #define MCLA_LOG_DEBUG(...)  mcla::log::Debug(__VA_ARGS__)

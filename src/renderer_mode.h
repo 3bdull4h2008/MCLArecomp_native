@@ -5,8 +5,6 @@
 
 namespace mcla::renderer {
 
-// The active mode comes from the renderer_mode CVar, whose registered default
-// is "native" (src/renderer_mode.cpp:8); legacy/capture stay selectable as opts.
 enum class RendererMode : uint8_t {
     Legacy,
     Capture,
@@ -16,8 +14,6 @@ enum class RendererMode : uint8_t {
 RendererMode GetRendererMode();
 const char* RendererModeName(RendererMode mode);
 
-// Control how much capture data is written. Reads the native_renderer_trace
-// CVar, but that CVar is never registered, so GetTraceMode is always Off.
 enum class TraceMode : uint8_t {
     Off,
     Frames,
@@ -42,5 +38,4 @@ void RecordSubmit();
 void RecordFramePresented();
 FrameCounters GetFrameCounters();
 
-}  // namespace mcla::renderer
-
+}

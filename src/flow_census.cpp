@@ -1,7 +1,3 @@
-// TEMP-FLOW census (2026-11-11): one counter per station of docs/GAME_FLOW_MAP.md
-// that had no hook yet. Count-only pass-throughs: every hook calls the original
-// unchanged. A host thread prints FLOW-SUM every 2 s so a run shows WHERE the
-// main/render threads are (initial load vs frame loop, world pass, submits).
 #include "diag_threads.h"
 #include "generated/ppc_xenon/ppc_recomp_shared.h"
 #include <cpu/ppc_context.h>
@@ -13,20 +9,20 @@
 
 namespace {
 enum Station {
-  kLoadPhaseUpd,   // sub_822C52C8  phase-manager Update(mgr, phase)
-  kPhaseDraw,      // sub_822C5348  phase Draw(mgr, phase)
-  kGameUpdate,     // sub_822C1FA8  frame loop: game update   (>0 => loop entered)
-  kRenderHand,     // sub_82305D00  frame loop: hand frame to render thread
-  kGamePost,       // sub_822BF110  frame loop: post update
-  kLoopExitCheck,  // sub_821776B8  frame loop condition
-  kWorld,          // sub_822E6408  world / 3D pass
-  kScene,          // sub_822E55D0  scene pass
-  kPost,           // sub_822DD790  post/overlay pass
-  kSubmit,         // sub_82304DF0  render-list submit
-  kStatechart,     // sub_82554E20  .sc.xml statechart engine
-  kUiFlash,        // sub_82305A00
-  kPresent,        // sub_821775D8  graphics vt+0 Present (real frame path)
-  kClearSwap,      // sub_8217B7B0  clear+Swap (Present and loading sub_821FC008 both call it)
+  kLoadPhaseUpd,
+  kPhaseDraw,
+  kGameUpdate,
+  kRenderHand,
+  kGamePost,
+  kLoopExitCheck,
+  kWorld,
+  kScene,
+  kPost,
+  kSubmit,
+  kStatechart,
+  kUiFlash,
+  kPresent,
+  kClearSwap,
   kCount
 };
 const char *const kNames[kCount] = {"loadPhaseUpd", "phaseDraw", "gameUpdate", "renderHand",
@@ -62,7 +58,7 @@ const bool g_sumThread = [] {
   }).detach();
   return true;
 }();
-}  // namespace
+}
 
 #define FLOW_HOOK(fn, st)            \
   PPC_FUNC_IMPL(__imp__##fn);        \
@@ -102,9 +98,6 @@ FLOW_HOOK(sub_82305A00, kUiFlash)
 FLOW_HOOK(sub_821775D8, kPresent)
 FLOW_HOOK(sub_8217B7B0, kClearSwap)
 
-// TEMP-JOB (2026-11-11): fl1 crash_dump — worker sub_825BF438 did an atomic
-// increment on a1[19] == 0 (sub_821CE0D8). Producer sub_825BFD20 passes
-// &local as that field via sub_821C4B00(mgr, fn, &args, ...). Dump both ends.
 PPC_FUNC_IMPL(__imp__sub_821C4B00);
 PPC_FUNC(sub_821C4B00) {
   if (ctx.r4.u32 == 0x825BF438u) {
@@ -122,7 +115,7 @@ static thread_local uint32_t t_jobA1 = 0;
 static thread_local uint64_t t_jobEnterNs = 0;
 PPC_FUNC_IMPL(__imp__sub_821CE0D8);
 PPC_FUNC(sub_821CE0D8) {
-  if (ctx.r3.u32 == 0) {  // the AV in fl1/jb1: atomic ++ on guest address 0
+  if (ctx.r3.u32 == 0) {
     static std::atomic<uint32_t> s_z{0};
     if (s_z.fetch_add(1) < 4) {
       const uint32_t a1 = t_jobA1;

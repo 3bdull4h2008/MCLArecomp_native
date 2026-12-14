@@ -67,6 +67,6 @@ void ScanGuestMemoryForTU83SpawnPointers()
     MCLA_LOG_INFO("=== TU83 Spawn Pointer Scan END: {} hits ===", hits);
 }
 
-} // namespace kernel
-} // namespace native
-} // namespace mcla
+}
+}
+}

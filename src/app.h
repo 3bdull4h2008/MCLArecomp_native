@@ -2,6 +2,7 @@
 
 #include <SDL3/SDL.h>
 #include <string>
+#include <vector>
 #include <memory>
 #include <functional>
 #include <filesystem>
@@ -17,10 +18,6 @@
 
 namespace mcla {
 
-// XenonRecomp-compatible PPCContext (see generated/ppc_xenon/ppc_context.h).
-// The recompiled ABI defines the global ::PPCContext; these aliases keep the
-// existing hook consumers (mcla::PPCContext / mcla::native::PPCContext)
-// compiling unchanged.
 using PPCContext = ::PPCContext;
 
 namespace native {
@@ -36,39 +33,30 @@ public:
     void Run();
     void Shutdown();
 
-    // Window management
     SDL_Window* GetWindow() const { return m_window; }
     HWND GetHwnd() const { return m_hwnd; }
     uint32_t GetWidth() const { return m_width; }
     uint32_t GetHeight() const { return m_height; }
     bool IsMinimized() const { return m_isMinimized; }
 
-    // D3D12 backend access
     native::D3D12Backend* GetD3D12Backend() { return native::GetD3D12Backend(); }
 
-    // Graphics settings access
     const native::GraphicsSettings& GetGraphicsSettings() const;
     void SetGraphicsSettings(const native::GraphicsSettings& s);
 
-    // Guest memory access
     native::GuestMemoryView& GetGuestMemoryView() { return m_guestMemoryView; }
 
-    // Function dispatcher for PPC hooks
     class FunctionDispatcher;
     FunctionDispatcher* GetFunctionDispatcher() { return m_dispatcher.get(); }
 
-    // PPC context base address
     uint8_t* GetPPCBase() const { return m_ppcBase; }
     void SetPPCBase(uint8_t* base) { m_ppcBase = base; }
 
-    // Game data paths
     const std::filesystem::path& GetGameDataRoot() const { return m_gameDataRoot; }
     const std::filesystem::path& GetCacheRoot() const { return m_cacheRoot; }
-    // Wave 3 (§1.1): the single config path both App and wave3_menu save to.
-    // Returned by value because it is a composition, not a stored member.
+
     std::filesystem::path GetConfigPath() const { return m_cacheRoot / "mcla.toml"; }
 
-    // Frame callback
     using FrameCallback = std::function<void()>;
     void SetFrameCallback(FrameCallback cb) { m_frameCallback = std::move(cb); }
 
@@ -89,9 +77,6 @@ private:
     bool m_isMinimized = false;
     bool m_running = false;
 
-    // Wave 3 (§2.4): SDL cursor auto-hide state. SDL owns cursor visibility and
-    // is main-thread-affine, so these two fields are touched only by
-    // HandleEvents()/MainLoop() on that thread.
     uint64_t m_lastMouseMs = 0;
     bool m_cursorHidden = false;
 
@@ -106,7 +91,6 @@ private:
     FrameCallback m_frameCallback;
 };
 
-// Function dispatcher for PPC hook management
 class App::FunctionDispatcher {
 public:
     using PPCFunc = void(*)(PPCContext&, uint8_t*);
@@ -125,15 +109,13 @@ private:
     };
     std::unordered_map<uint32_t, PPCFunc> m_functions;
     std::unordered_map<uint32_t, ThunkEntry> m_thunks;
-    // Every thunk address comes from kernel::AllocateSyntheticGuestThunk
-    // (F-952); the old m_nextThunkAddr = 0x83000000 counter is retired because
-    // that VA has no dispatch-table row.
+
     mutable std::mutex m_mutex;
 };
 
-// Global app instance accessor
 App* GetApp();
+std::vector<std::string> ConfigSaveNames();
 
-} // namespace mcla
+}
 
 #include "native_renderer.h"

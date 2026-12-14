@@ -9,53 +9,6 @@
 #include "memory.h"
 #include <logging.h>
 
-// ===========================================================================
-// CALL-ABI CONTRACT (F-611) - read before adding a host->guest entry point.
-//
-// This build makes the recompiler treat CTR, XER, the reservation register,
-// CR0-7, r0/r2/r11/r12, r14-r31, f0, f14-f31 and v14-v127 as zero-initialised
-// FUNCTION-LOCALS that never travel in PPCContext: config/mcla_xenonrecomp.toml
-// :15-20 sets ctr/xer/reserved/cr/non_argument/non_volatile _as_local, which
-// makes recompiler.cpp:2608-2631 emit `PPCRegister ctr{}; PPCCRRegister cr0{};
-// PPCRegister r14{}; ...` ahead of every function body and makes
-// .research/XenonRecomp/XenonUtils/ppc_context.h:307-344 / :350-371 / :390-444
-// delete the matching PPCContext members. What survives in PPCContext - and
-// therefore what a host-initiated entry MUST supply - is exactly:
-//
-//   r1       guest stack pointer (callee frame, 8-byte aligned)
-//   r13      thread-context / PCR base (TLS at r13+0, TEB at r13+0x100)
-//   r3..r10 integer args 1..8 (r3 is also the return slot)
-//   f1..f13  double args 1..13
-//   v0..v13  vector args 1..14
-//   lr       link register (see below)
-//   msr      0x200A000 by default: FP+VMX enabled
-//   fpscr    FP status, read-modify-write across the call
-//
-// `blr` is emitted as a plain `return;` (recompiler.cpp:863-865) and `bl` as
-// `ctx.lr = base+4; target(ctx,base);` (:848-853), so the C++ frame IS the
-// return path and a guest `blr` never reads ctx.lr. lr is carried anyway:
-// `mflr` compiles to a load of ctx.lr and `savegprlr 14` (toml:6-7) stores it
-// into guest memory, so an indeterminate lr at a host-initiated entry writes
-// host stack garbage into the guest stack, and a later `restgprlr 14` promotes
-// that same garbage to a return address.
-//
-// Every context this file creates is VALUE-initialised, because the
-// non-argument members above (r4..r10, f1..f13, v0..v13, lr) are otherwise
-// indeterminate: a default-initialised `PPCContext` gives the callee whatever
-// was in this frame's stack memory. The previous "NOTE: No need for zero
-// initialization, has lots of unnecessary code generation" was wrong on both
-// counts - with the *_as_local config there is little left to zero, and
-// correctness of every host-initiated entry depends on it.
-//
-// The NOT-carried registers (ctr, xer, reserved, cr0-7, r0/r2/r11/r12, r14-r31,
-// f0, f14-f31, v14-v127) read as zero at a host-initiated entry, which is
-// exactly what the recompiled guest sees when IT calls the function. That is
-// wrong only where the callee reads a register the ABI says its CALLER
-// initialised - for a guest entry point that is a callee bug, not a host
-// obligation. Concretely: a host entry cannot hand a callee a CTR set by a
-// `mtctr` the host never executed, and must not expect one.
-// ===========================================================================
-
 template <typename R, typename... T>
 constexpr std::tuple<T...> function_args(R(*)(T...)) noexcept
 {
@@ -90,14 +43,7 @@ std::enable_if_t<(I < sizeof...(TArgs)), void> _tuple_for(std::tuple<TArgs...>& 
 
 struct ArgTranslator
 {
-    // ---- checked guest-memory primitives (F-611) ---------------------------
-    // Everything below used to be a raw `reinterpret_cast` on `base + guestVa`.
-    // The guest window is 4 GiB of host VirtualAlloc (memory.h:13-15), so that
-    // is an unchecked read/write at an address the GUEST chose; the first 4 KiB
-    // is a deliberate PAGE_NOACCESS null guard (memory.cpp:316-322, the F-122
-    // lesson) that a raw cast walks straight into. All guest access now goes
-    // through GuestMemoryHeap: IsValid() for the range (which also rejects the
-    // guard) and the endian-explicit Read/WriteU32BE for the payload.
+
     static bool IsGuestVa(uint32_t va, size_t size) noexcept
     {
         return mcla::kernel::GuestMemoryHeap::Instance().IsValid(va, size);
@@ -116,12 +62,6 @@ struct ArgTranslator
         return mcla::kernel::GuestMemoryHeap::Instance().WriteU32BE(va, value);
     }
 
-    // Guest VA -> host pointer, checked. Returns nullptr for NULL, for the
-    // null guard, and for anything outside the window. This replaces
-    // `reinterpret_cast<T>(base + v)`: that expression produced a host pointer
-    // INSIDE the window for a guest VA of 0x8FFFFFFF and a wild pointer
-    // entirely outside it for anything larger, and handed both to the host
-    // function as if they were valid.
     static void* GuestPtr(uint32_t va) noexcept
     {
         if (!IsGuestVa(va, 1))
@@ -130,9 +70,6 @@ struct ArgTranslator
         return mcla::kernel::GuestMemoryHeap::Instance().Translate(va);
     }
 
-    // Host pointer -> guest VA, checked in BOTH directions. `Memory::MapVirtual`
-    // (memory.h:163-168) asserts IsInMemoryRange and then subtracts anyway, so
-    // out of release builds a foreign pointer became a wrapped VA.
     static uint32_t HostPtrToGuestVa(const void* host) noexcept
     {
         if (!host)
@@ -152,14 +89,6 @@ struct ArgTranslator
         return mcla::kernel::g_memory.MapVirtual(host);
     }
 
-    // Stack-passed integer argument (the 9th and beyond). The guest caller
-    // pushes these above its own frame, so the callee-visible slot is
-    // r1 + 0x54 + (arg-8)*8 by this header's ABI assumption; computed in 64-bit
-    // so a hostile r1 cannot wrap the sum back into the window. MEASURED
-    // 2026-09-28: the widest GUEST_FUNCTION_HOOK target in the tree takes 4
-    // parameters (NetDll_send/NetDll_recv, imports.cpp:3526/3518), so this path
-    // is unreachable for every hook registered today - it is kept correct
-    // rather than deleted so the first 9-argument import is not a wild read.
     static uint32_t StackArgVa(const PPCContext& ctx, size_t arg) noexcept
     {
         const uint64_t va = static_cast<uint64_t>(ctx.r1.u32) + 0x54 +
@@ -190,9 +119,6 @@ struct ArgTranslator
         if (va != 0 && ReadGuestU32(va, &value))
             return value;
 
-        // Unreachable for every hook registered today (see StackArgVa). Named
-        // rather than asserted: a guest that hands us a bogus r1 must not take
-        // the host down, and the log says which slot could not be read.
         static std::atomic<uint32_t> s_badStackArg{0};
         const uint32_t n = s_badStackArg.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 8 || (n % 1000) == 0)
@@ -223,11 +149,6 @@ struct ArgTranslator
             [[unlikely]] default: break;
         }
 
-        // 14th FP argument and beyond: the guest puts FP stack arguments below
-        // the integer ones, so this is the integer slot of arg+8 read as a BE
-        // double. Measured 2026-09-28: no registered hook takes more than 4
-        // parameters, so this is dead today; it is implemented (not left as a
-        // silent 0) so the first 14-FP-argument import is not a silent zero.
         const uint32_t va = StackArgVa(ctx, arg + 8);
         uint64_t bits = 0;
         if (va != 0 && mcla::kernel::GuestMemoryHeap::Instance().IsValid(va, 8) &&
@@ -265,13 +186,6 @@ struct ArgTranslator
             }
         }
 
-        // The 9th integer argument and beyond live in the guest's own frame
-        // area, so they are stored through the same checked, endian-explicit
-        // path the reader uses (mirrored slot, see StackArgVa). The old
-        // `assert(arg < 7 && ...)` was unreachable-when-true: this branch is
-        // only reached with arg >= 8, so the condition is always false, which
-        // under the build's /DNDEBUG (compile_commands.json) meant the argument
-        // was silently DROPPED and the host callee ran on a stale register.
         const uint32_t va = StackArgVa(ctx, arg);
         if (va != 0 && WriteGuestU32(va, static_cast<uint32_t>(value)))
             return;
@@ -304,12 +218,6 @@ struct ArgTranslator
             [[unlikely]] default: break;
         }
 
-        // The 14th FP argument and beyond. FP stack arguments sit BELOW the
-        // integer ones in the EABI parameter save area (8 GPR slots, then 13
-        // FPR slots), so this is the integer slot of arg+8 computed by
-        // StackArgVa, widened to a BE double. The old `assert(arg < 12)` here
-        // was also unreachable-true and, under the build's /DNDEBUG, silently
-        // dropped the argument.
         const uint32_t va = StackArgVa(ctx, arg + 8);
         if (va != 0 && mcla::kernel::GuestMemoryHeap::Instance().IsValid(va, 8))
         {
@@ -341,14 +249,6 @@ struct ArgTranslator
         }
     }
 
-    // Guest VA -> host pointer for a POINTER argument. This is the live path for
-    // every import that takes an out-parameter (`be<uint32_t>*` etc), and it
-    // used to be `reinterpret_cast<T>(base + v)` with no range check at all: a
-    // guest VA of 0x8FFFFFFF produced a host pointer inside the window, and
-    // anything larger produced a pointer entirely outside it, both handed to
-    // the host function as valid. Now an out-of-window VA - including the
-    // 0..0xFFF PAGE_NOACCESS null guard, memory.cpp:316-322 - becomes nullptr,
-    // which is what a host callee can actually survive.
     template<typename T>
     static std::enable_if_t<std::is_pointer_v<T>, T> GetValue(PPCContext& ctx, uint8_t* base, size_t idx) noexcept
     {
@@ -397,9 +297,7 @@ struct ArgTranslator
     template<typename T>
     static std::enable_if_t<std::is_pointer_v<T>, void> SetValue(PPCContext& ctx, uint8_t* base, size_t idx, T value) noexcept
     {
-        // Host pointer -> guest VA, checked in-window (HostPtrToGuestVa) instead
-        // of `Memory::MapVirtual`, which asserts IsInMemoryRange and then
-        // subtracts anyway - a no-op check once /DNDEBUG compiles the assert out.
+
         SetIntegerArgumentValue(ctx, base, idx, HostPtrToGuestVa((const void*)value));
     }
 };
@@ -430,7 +328,7 @@ constexpr std::array<Argument, std::tuple_size_v<T1>> GatherFunctionArguments(co
                     }
                     else
                     {
-                        args[i] = { 0, static_cast<int>(i) }; // what the fuck
+                        args[i] = { 0, static_cast<int>(i) };
                     }
 
                     i++;
@@ -504,12 +402,7 @@ PPC_FUNC(HostToGuestFunction)
 
         if constexpr (std::is_pointer<ret_t>())
         {
-            // Guest VA from a host pointer, checked in both directions. The old
-            // `reinterpret_cast<size_t>(v) - reinterpret_cast<size_t>(base)`
-            // (function.h:506 before this change) is an unchecked 64-bit
-            // subtraction truncated to 32 bits: a host pointer outside the
-            // 4 GiB window produced a plausible-looking guest VA, and the
-            // guest then dereferenced whatever that VA happened to be.
+
             ctx.r3.u64 = ArgTranslator::HostPtrToGuestVa(v);
         }
         else if constexpr (is_precise_v<ret_t>)
@@ -523,12 +416,6 @@ PPC_FUNC(HostToGuestFunction)
     }
 }
 
-// Re-publishes the caller's context even if the callee (or a host hook it
-// called) leaves by exception. Without this, a throw between the two
-// SetPPCContext calls left the thread-local pointing at `newCtx`, a dead stack
-// object of this frame - the next hand-written import reading g_ppcContext->r13
-// would use freed stack. /EHa is on for this TU (compile_commands.json), so
-// guest->host->guest re-entry can throw.
 struct ScopedPPCContext
 {
     PPCContext& saved;
@@ -550,24 +437,7 @@ T GuestToHostFunction(const TFunction& func, TArgs&&... argv)
     auto args = std::make_tuple(std::forward<TArgs>(argv)...);
     auto& currentCtx = *GetPPCContext();
 
-    // F-611 carriage contract: see the block at the top of this file. The three
-    // copies that existed (r1/r13/fpscr) were not enough, and the
-    // default-initialised `PPCContext` was worse than "not enough": every
-    // member the *_as_local config leaves in the context (lr, r4..r10, f1..f13,
-    // v0..v13) held whatever this frame's stack memory happened to contain.
-    //
-    //   - r1, r13, fpscr: carried as before. fpscr is volatile and
-    //     read-modify-write, so it is copied back below.
-    //   - msr: carried. It is the only switch that decides FP vs integer
-    //     access in the recompiled loads/stores, and the default 0x200A000
-    //     (FP+VMX on) is not necessarily the state the caller is in.
-    //   - lr: carried. `blr` does not read it (recompiler.cpp:863-865) but
-    //     `mflr` and `savegprlr 14` (toml:6-7) do, and a host-initiated entry
-    //     has no caller frame, so the caller's lr is the only honest value.
-    //   - everything else stays 0: those are either the argument registers
-    //     written immediately below, or function-locals in the callee that
-    //     this layer is not permitted to invent (no emulated CTR/XER/CR).
-    PPCContext newCtx{}; // value-init: zero + msr default, NOT default-init
+    PPCContext newCtx{};
     newCtx.r1 = currentCtx.r1;
     newCtx.r13 = currentCtx.r13;
     newCtx.fpscr = currentCtx.fpscr;
@@ -586,9 +456,7 @@ T GuestToHostFunction(const TFunction& func, TArgs&&... argv)
             auto* guestFn = mcla::kernel::g_memory.FindFunction(func);
             if (guestFn == nullptr)
             {
-                // Not a crash and not a silent garbage return: the target is not
-                // in the recompiled function table, which is a census fact
-                // worth naming. r3/f1 keep their zeroed values.
+
                 static std::atomic<uint32_t> s_unmapped{0};
                 const uint32_t n = s_unmapped.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (n <= 8 || (n % 1000) == 0)
@@ -599,16 +467,13 @@ T GuestToHostFunction(const TFunction& func, TArgs&&... argv)
             }
             guestFn(newCtx, mcla::kernel::g_memory.base);
         }
-    } // caller's context is re-published here (also on an exceptional exit)
+    }
 
     currentCtx.fpscr = newCtx.fpscr;
 
     if constexpr (std::is_pointer_v<T>)
     {
-        // Guest VA -> host pointer, CHECKED. `g_memory.Translate` is the
-        // unchecked `base + offset` (memory.h:157-161) and asserts the range,
-        // so under the build's /DNDEBUG an out-of-window r3 became a wild host
-        // pointer inside the returned value.
+
         void* host = ArgTranslator::GuestPtr(newCtx.r3.u32);
         if (host == nullptr && newCtx.r3.u32 != 0)
         {

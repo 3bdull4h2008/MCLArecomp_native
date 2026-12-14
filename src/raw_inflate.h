@@ -1,11 +1,3 @@
-// Minimal RFC 1951 raw-DEFLATE inflater (no zlib in this tree; zstd's
-// zlibWrapper needs zlib itself). Used by the archive serve path because the
-// `preload.list` / `*.list` members of xarchive_cache.rpf are headerless,
-// trailerless DEFLATE streams (F-105: verified with Python zlib wbits=-15 on
-// all six members, eof=True and unused_data empty).
-//
-// Deliberately small: fixed + dynamic + stored blocks, canonical Huffman built
-// the RFC way, no dictionaries, no Adler check (raw streams carry none).
 #pragma once
 
 #include <cstdint>
@@ -40,14 +32,13 @@ inline bool RawInflate(const uint8_t *in, size_t inLen,
     void alignByte() { acc = 0; n = 0; }
   } br{in, inLen};
 
-  // Canonical Huffman decoder built from code lengths (RFC 1951 3.2.7).
   struct Huff {
     uint16_t counts[16] = {0};
     uint16_t symbols[288] = {0};
     int maxLen = 0;
     bool build(const uint8_t *lens, int n) {
       for (int i = 0; i < n; ++i) ++counts[lens[i]];
-      if (counts[0] == n) return true;  // no codes of this kind
+      if (counts[0] == n) return true;
       uint16_t offs[16] = {0};
       for (int len = 1; len < 15; ++len) offs[len + 1] = offs[len] + counts[len];
       for (int i = 0; i < n; ++i)
@@ -88,7 +79,7 @@ inline bool RawInflate(const uint8_t *in, size_t inLen,
     const uint32_t last = br.read(1);
     const uint32_t type = br.read(2);
     if (!br.ok) return false;
-    if (type == 0) {  // stored
+    if (type == 0) {
       br.alignByte();
       if (br.left < 4) return false;
       const uint32_t len = static_cast<uint32_t>(br.p[0]) |
@@ -185,11 +176,11 @@ inline bool RawInflate(const uint8_t *in, size_t inLen,
           out.push_back(out[out.size() - d]);
       }
     } else {
-      return false;  // reserved block type
+      return false;
     }
     if (last) break;
   }
   return br.ok;
 }
 
-}  // namespace mcla
+}

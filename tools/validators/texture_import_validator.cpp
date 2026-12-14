@@ -35,6 +35,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -369,13 +370,42 @@ bool PrepareOffscreen(ID3D12Device* dev, uint32_t w, uint32_t h, Offscreen& o) {
     return AllocateReadback(dev, size_t(o.totalBytes), o.staging);
 }
 
+bool UploadValidatorTexture(D3D12Backend& be, const Image* levels, uint32_t count,
+                            ComPtr<ID3D12Resource>& resource) {
+    const auto& base = levels[0];
+    mcla::native::TextureImportPlan plan{};
+    plan.ok = true;
+    plan.mode = mcla::native::TextureUploadMode::ScalarCopy;
+    plan.nativeDxgiFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    plan.importDxgiFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    plan.blockWidth = plan.blockHeight = 1;
+    plan.texelBytes = plan.blockBytes = 4;
+    plan.blocksX = base.w;
+    plan.blocksY = base.h;
+    plan.formatName = "validator-resident-rgba";
+    plan.linearByteSize = static_cast<uint32_t>(base.rgba.size());
+    D3D12Backend::TextureImportDesc import{};
+    import.plan = &plan;
+    import.width = base.w;
+    import.height = base.h;
+    import.mipCount = count;
+    import.outTexture = &resource;
+    for (uint32_t level = 0; level < count; ++level) {
+        import.mipPayloads[level] = levels[level].rgba.data();
+        import.mipBytes[level] = static_cast<uint32_t>(levels[level].rgba.size());
+    }
+    return be.CreateDecodedTexture(import);
+}
+
 // Record the offscreen sample + copy-out, then let the backend draw the same decoded
 // texture to the swapchain (that call closes, submits and Presents the list).
 bool RunCase(D3D12Backend& be, const Image& img, ID3D12PipelineState* pso, const Quad& quad,
-             Offscreen& o, bool uploadTexture) {
+             Offscreen& o, bool uploadTexture, ComPtr<ID3D12Resource>* outTexture = nullptr) {
     o.packed.rgba.clear();
     if (!be.BeginFrame()) { Note("BeginFrame failed"); return false; }
-    if (uploadTexture &&
+    if (uploadTexture && outTexture) {
+        if (!UploadValidatorTexture(be, &img, 1, *outTexture)) return false;
+    } else if (uploadTexture &&
         !be.CreateDecodedTexture(img.rgba.data(), img.w, img.h,
                                  DXGI_FORMAT_R8G8B8A8_UNORM)) {
         Note("CreateDecodedTexture failed");
@@ -516,6 +546,56 @@ bool VerifyExact(const Image& got, const Image& exp, const std::string& what) {
     return bad == 0;
 }
 
+bool VerifyMipUpload(D3D12Backend& be, uint32_t variant) {
+    const Image levels[] = {MakeChart(129, 67, variant), MakeChart(64, 33, 1u - variant), MakeChart(32, 16, variant)};
+    constexpr UINT count = static_cast<UINT>(std::size(levels));
+    ComPtr<ID3D12Resource> texture;
+    if (!be.BeginFrame() || !UploadValidatorTexture(be, levels, count, texture) || !texture) return false;
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[count]{};
+    UINT64 bytes = 0;
+    const auto desc = texture->GetDesc();
+    if (desc.MipLevels != count) return false;
+    be.GetDevice()->GetCopyableFootprints(&desc, 0, count, 0, footprints, nullptr, nullptr, &bytes);
+    ComPtr<ID3D12Resource> readback;
+    if (bytes == 0 || bytes == UINT64_MAX || !AllocateReadback(be.GetDevice(), bytes, readback)) return false;
+
+    auto* list = be.GetCommandList();
+    if (!be.TransitionResource(texture.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, list)) return false;
+    for (UINT level = 0; level < count; ++level) {
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = readback.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint = footprints[level];
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = texture.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.SubresourceIndex = level;
+        list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    }
+    if (!be.PresentOwnedFrame(D3D12Backend::FrameOwner::None)) return false;
+    be.WaitForGpu();
+
+    uint8_t* mapped = nullptr;
+    const D3D12_RANGE readRange{0, static_cast<SIZE_T>(bytes)};
+    if (FAILED(readback->Map(0, &readRange, reinterpret_cast<void**>(&mapped))) || !mapped) return false;
+    bool matches = true;
+    for (UINT level = 0; level < count; ++level) {
+        const auto& expected = levels[level];
+        const auto& footprint = footprints[level];
+        const size_t rowBytes = size_t(expected.w) * 4;
+        Image actual{expected.w, expected.h, std::vector<uint8_t>(expected.rgba.size())};
+        for (uint32_t y = 0; y < expected.h; ++y)
+            std::memcpy(actual.rgba.data() + y * rowBytes,
+                        mapped + footprint.Offset + size_t(y) * footprint.Footprint.RowPitch, rowBytes);
+        matches &= VerifyExact(actual, expected, "mip " + std::to_string(level) + " GPU readback matches its upload");
+    }
+    const D3D12_RANGE noWrites{0, 0};
+    readback->Unmap(0, &noWrites);
+    return matches;
+}
+
 bool WriteBmp(const std::string& path, const Image& im) {
     const uint32_t rowBytes = ((im.w * 3 + 3) / 4) * 4;
     const uint32_t pixSize = rowBytes * im.h;
@@ -613,7 +693,8 @@ int main(int argc, char** argv) {
     }
     ShowWindow(hwnd, SW_SHOWNORMAL);
 
-    D3D12Backend be;
+    auto backend = std::make_unique<D3D12Backend>();
+    D3D12Backend& be = *backend;
     if (!be.Initialize(hwnd, side, side)) {
         std::printf("D3D12Backend::Initialize failed\n");
         return 2;
@@ -674,6 +755,19 @@ int main(int argc, char** argv) {
     } else {
         Check(false, "case 2 ran");
     }
+
+    std::printf("- resource-only import leaves the bound chart intact\n");
+    ComPtr<ID3D12Resource> resident;
+    if (RunCase(be, chartA, pso.Get(), quad, off, true, &resident)) {
+        Check(resident && resident->GetDesc().Width == chartA.w && resident->GetDesc().Height == chartA.h,
+              "resource-only import returns the uploaded texture");
+        VerifyExact(off.packed, chartB, "resource-only import preserves the previously bound chart B");
+    } else {
+        Check(false, "resource-only import case ran");
+    }
+
+    Check(VerifyMipUpload(be, 0), "odd-sized texture uploads every mip correctly");
+    Check(VerifyMipUpload(be, 1), "repeated layout uploads fresh mip data");
 
     if (!assetPath.empty()) {
         std::printf("- case 3: real retail asset %s\n", assetPath.c_str());

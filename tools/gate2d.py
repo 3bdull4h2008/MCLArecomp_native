@@ -14,7 +14,7 @@ env=dict(os.environ); env.update(a.split('=',1) for a in sys.argv[4:] if '=' in 
 # happens in the exe before probe work). gate2d does NOT post-filter the log:
 # post-filtering saves no wall time.
 if 'GATE_TEMP_FILTER' in env: env['MCLA_TEMP_FILTER']=env['GATE_TEMP_FILTER']
-B=r"C:\Users\abdullah\OneDrive\Documents\mcla pc\build"
+B=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),"build")
 out=os.path.join(os.environ.get('GATE_OUT',r"C:\mcla-backup-20261105\gate"),name); os.makedirs(out,exist_ok=True)
 log=os.path.join(B,f"{name}.log")
 assert not os.path.exists(log),"never reuse a log name"

@@ -18,6 +18,9 @@
 #include <atomic>
 #include <cmath>
 #include <cstring>
+
+bool MclaGameplaySeen();
+bool MclaPauseScreenRecent();
 #include <mutex>
 #include <xxhash.h>
 #include <SDL3/SDL.h>
@@ -195,31 +198,21 @@ uint32_t XamShowMessageBoxUI(
 
     if (pOverlapped) {
         McCompleteXamOverlapped(pOverlapped, 0, 0);
-        return 0x000003E5u; // X_ERROR_IO_PENDING
+        return 0x000003E5u;
     }
 
     return 0;
 }
 
-// ===========================================================================
-// F-949 (2026-11-10) SAVE CONTENT, modelled on Xenia's content manager.
-//
-// Host layout: <exe dir>/content/<content type %08X>/<XCONTENT_DATA file name>/
-// -- Xenia's content_root/title_id/content_type/file_name
-// (.research/xenia/src/xenia/kernel/xam/content_manager.cc:60-79) without the
-// title-id level (this host runs one title). XamContentCreateEx mounts the
-// guest's root name (`save:`) on that folder; NtCreateFile/NtReadFile/
-// NtWriteFile in imports.cpp then serve `save:\...` from real host files.
-// ===========================================================================
 std::filesystem::path McContentStoreDir();
 bool McContentMount(const std::string& root, const std::filesystem::path& dir);
 bool McContentUnmount(const std::string& root);
 
-static_assert(sizeof(XCONTENT_DATA) == 0x134); // content_manager.h:93
+static_assert(sizeof(XCONTENT_DATA) == 0x134);
 
 namespace
 {
-// .research/xenia/src/xenia/xbox.h:87-105, 118-119.
+
 constexpr uint32_t kXErrorFileNotFound = 0x00000002;
 constexpr uint32_t kXErrorPathNotFound = 0x00000003;
 constexpr uint32_t kXErrorAccessDenied = 0x00000005;
@@ -232,8 +225,6 @@ constexpr uint32_t kXErrorContentDeviceNotConnected = 0x0000048F;
 constexpr uint32_t kXEInvalidArg = 0x80070057;
 constexpr uint32_t kXEOutOfMemory = 0x8007000E;
 
-// One safe host path component from guest bytes (at most `max`, NUL-stopped),
-// or "" when it is empty, a dot name, or carries a separator/wildcard/control.
 std::string SafeGuestName(const char* s, size_t max)
 {
     std::string name;
@@ -248,12 +239,11 @@ std::string SafeGuestName(const char* s, size_t max)
     return name;
 }
 
-// Saves go to <Documents>\MCLA Saves\<type> (persistent across runs). If that
-// folder cannot be created (e.g. a file squats on the path), fall back to the
-// exe's content folder so option "create save" never fails on a path error.
-// shortcut: one profile folder (no per-user split), upgrade when profiles exist.
 std::filesystem::path ContentSaveRoot()
 {
+    if (const wchar_t* root = _wgetenv(L"MCLA_SAVE_ROOT"); root && *root)
+        return std::filesystem::path(root);
+
     PWSTR docs = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs)) && docs) {
         const std::filesystem::path root = std::filesystem::path(docs) / "MCLA Saves";
@@ -277,12 +267,6 @@ std::filesystem::path ContentTypeDir(uint32_t contentType)
     return dir;
 }
 
-// ===========================================================================
-// Atomic saved-game backup & restore (ported from RenanQueiroz rexglue-saved-game-backup.patch):
-//   Package path: <save_root>/<type_hex>/<name>
-//   Backup path:  <save_root>/Backups/<type_hex>/<name>
-//   Marker file:  <backup_path>.inprogress
-// ===========================================================================
 constexpr const char* kBackupDirName = "Backups";
 constexpr const char* kBackupMarkerSuffix = ".inprogress";
 
@@ -396,9 +380,12 @@ void RestoreInterruptedSavesFromRoot(const std::filesystem::path& saveRoot)
 void EnsureInterruptedSavesRestored()
 {
     std::call_once(g_restoreInterruptedOnce, []() {
-        RestoreInterruptedSavesFromRoot(ContentSaveRoot());
+        const std::filesystem::path saveRoot = ContentSaveRoot();
+        RestoreInterruptedSavesFromRoot(saveRoot);
+        if (const wchar_t* root = _wgetenv(L"MCLA_SAVE_ROOT"); root && *root)
+            return;
         const std::filesystem::path fallbackRoot = McContentStoreDir() / "saves";
-        if (fallbackRoot != ContentSaveRoot())
+        if (fallbackRoot != saveRoot)
             RestoreInterruptedSavesFromRoot(fallbackRoot);
     });
 }
@@ -432,7 +419,7 @@ void KeepContentBackup(const std::string& rootName, uint32_t contentType,
 
     std::filesystem::rename(packagePath, backupPath, ec);
     if (ec) {
-        // Rename failed (e.g., AV/sync lock); fall back to recursive copy with marker written last.
+
         std::error_code cleanEc;
         std::filesystem::remove(marker, cleanEc);
         std::filesystem::remove_all(backupPath, cleanEc);
@@ -478,7 +465,6 @@ bool SaveMarkerDue(std::atomic<uint32_t>& c, uint32_t* n)
     return *n <= 32 || (*n % 500) == 0;
 }
 
-// Xenia XStaticEnumerator<XCONTENT_DATA> (xenumerator.cc:60-79).
 struct XContentEnumerator final : KernelObject
 {
     std::vector<XCONTENT_DATA> items;
@@ -496,13 +482,8 @@ struct XContentEnumerator final : KernelObject
         return STATUS_SUCCESS;
     }
 };
-} // namespace
+}
 
-// Xenia xeXamContentCreate (.research/xenia/src/xenia/kernel/xam/xam_content.cc:
-// 120-221) with XamContentCreateEx's argument order (:223-231): r6 = flags,
-// r7 = disposition out, r8 = license mask out, r9 = cache size, r10 = content
-// size, stack = overlapped. (The parameter names here used to be dwTitleId /
-// pdwContentId / ...; the registers were always these.)
 uint32_t XamContentCreateEx(
     uint32_t dwUserIndex,
     const char* szRootName,
@@ -530,13 +511,12 @@ uint32_t XamContentCreateEx(
     const uint32_t type = pContentData ? pContentData->dwContentType.get() : 0;
     std::filesystem::path dir;
     uint32_t result = kXErrorInvalidParameter;
-    uint32_t disposition = 0; // kDispositionState (:118): 1 = Create, 2 = Open
+    uint32_t disposition = 0;
 
     if (!root.empty() && !name.empty()) {
         EnsureInterruptedSavesRestored();
         dir = ContentTypeDir(type) / name;
-        // Claim the root first, so an already-open root (ALREADY_EXISTS,
-        // content_manager.cc:133-136 / :160-163) never deletes anything below.
+
         if (!McContentMount(root, dir)) {
             result = kXErrorAlreadyExists;
         } else {
@@ -544,26 +524,26 @@ uint32_t XamContentCreateEx(
             const bool exists = std::filesystem::exists(dir, ec);
             bool create = false;
             switch (dwFlags & 0xF) {
-            case 1: // CREATE_NEW (:150-157)
+            case 1:
                 if (exists) result = kXErrorAlreadyExists;
                 else create = true;
                 break;
-            case 2: // CREATE_ALWAYS (:158-164)
+            case 2:
                 if (exists) {
                     KeepContentBackup(root, type, dir);
                     std::filesystem::remove_all(dir, ec);
                 }
                 create = true;
                 break;
-            case 3: // OPEN_EXISTING (:165-172)
+            case 3:
                 if (!exists) result = kXErrorPathNotFound;
                 else disposition = 2;
                 break;
-            case 4: // OPEN_ALWAYS (:173-180)
+            case 4:
                 if (exists) disposition = 2;
                 else create = true;
                 break;
-            case 5: // TRUNCATE_EXISTING (:181-189)
+            case 5:
                 if (!exists) result = kXErrorPathNotFound;
                 else {
                     KeepContentBackup(root, type, dir);
@@ -571,11 +551,11 @@ uint32_t XamContentCreateEx(
                     create = true;
                 }
                 break;
-            default: // :190-192
+            default:
                 break;
             }
             if (create) {
-                // CreateContent (content_manager.cc:138-146)
+
                 std::filesystem::create_directories(dir, ec);
                 if (std::filesystem::is_directory(dir, ec)) disposition = 1;
                 else result = kXErrorAccessDenied;
@@ -585,8 +565,8 @@ uint32_t XamContentCreateEx(
         }
     }
 
-    if (pdwDisposition) *pdwDisposition = disposition; // :201-203
-    if (pdwLicenseMask && result == 0) *pdwLicenseMask = 0; // :205-207
+    if (pdwDisposition) *pdwDisposition = disposition;
+    if (pdwLicenseMask && result == 0) *pdwLicenseMask = 0;
 
     static std::atomic<uint32_t> s_mount{0};
     uint32_t n = 0;
@@ -598,15 +578,12 @@ uint32_t XamContentCreateEx(
                       static_cast<uint32_t>(g_ppcContext ? g_ppcContext->lr : 0));
 
     if (pOverlapped) {
-        McCompleteXamOverlapped(pOverlapped, result, disposition); // :209-219
+        McCompleteXamOverlapped(pOverlapped, result, disposition);
         return kXErrorIoPending;
     }
     return result;
 }
 
-// Xenia XamContentClose_entry (xam_content.cc:279-291) -> CloseContent
-// (content_manager.cc:180-194). Files still open under the root keep their
-// host handles until the guest closes them (Xenia closes them, :185).
 uint32_t XamContentClose(const char* szRootName, XXOVERLAPPED* pOverlapped)
 {
     if (g_ppcContext) {
@@ -636,11 +613,6 @@ uint32_t XamContentClose(const char* szRootName, XXOVERLAPPED* pOverlapped)
     return result;
 }
 
-// Xenia XamContentGetDeviceData_entry and its dummy device table
-// (.research/xenia/src/xenia/kernel/xam/xam_content_device.cc:20-31, 108-124):
-// HDD id 1 / type 1, 20 GB total, 3 GB free; ODD id 2 / type 4, 7 GB, 0 free.
-// Consistent with XamShowDeviceSelectorUI (deviceId=1) and
-// XamContentGetDeviceState (ids 1 and 2 connected), both in imports.cpp.
 uint32_t XamContentGetDeviceData(uint32_t DeviceID, XDEVICE_DATA* pDeviceData)
 {
     constexpr uint64_t kGB = 1024ull * 1024ull * 1024ull;
@@ -651,7 +623,7 @@ uint32_t XamContentGetDeviceData(uint32_t DeviceID, XDEVICE_DATA* pDeviceData)
     } else if (!pDeviceData) {
         result = kXErrorInvalidParameter;
     } else {
-        std::memset(pDeviceData, 0, sizeof(XDEVICE_DATA)); // device_data.Zero()
+        std::memset(pDeviceData, 0, sizeof(XDEVICE_DATA));
         pDeviceData->DeviceID = DeviceID;
         pDeviceData->DeviceType = hdd ? 1u : 4u;
         pDeviceData->ulDeviceBytes = hdd ? 20 * kGB : 7 * kGB;
@@ -670,9 +642,6 @@ uint32_t XamContentGetDeviceData(uint32_t DeviceID, XDEVICE_DATA* pDeviceData)
     return result;
 }
 
-// Xenia XamContentCreateEnumerator_entry (xam_content.cc:69-116), listing the
-// HDD content folders as ContentManager::ListContent does
-// (content_manager.cc:81-108: one item per sub-directory).
 uint32_t XamContentCreateEnumerator(
     uint32_t dwUserIndex,
     uint32_t DeviceID,
@@ -686,12 +655,12 @@ uint32_t XamContentCreateEnumerator(
     uint32_t handle = 0;
     size_t found = 0;
     if ((DeviceID != 0 && DeviceID != 1 && DeviceID != 2) || !phEnum) {
-        if (pcbBuffer) *pcbBuffer = 0; // :75-82
+        if (pcbBuffer) *pcbBuffer = 0;
         result = kXEInvalidArg;
     } else {
         if (pcbBuffer) *pcbBuffer = static_cast<uint32_t>(sizeof(XCONTENT_DATA) * cItem);
         std::vector<XCONTENT_DATA> items;
-        if (DeviceID != 2) { // HDD or any device (:97-104); the ODD lists nothing (:106-108)
+        if (DeviceID != 2) {
             EnsureInterruptedSavesRestored();
             std::error_code ec;
             for (std::filesystem::directory_iterator it(ContentTypeDir(dwContentType), ec), end;
@@ -735,9 +704,6 @@ bool McHasUnclosedSaveBackups()
     return !g_keptBackups.empty();
 }
 
-// Xenia xeXamEnumerate / XamEnumerate_entry (xam_enum.cc:28-83) over
-// XStaticUntypedEnumerator::WriteItems (xenumerator.cc:60-79). Unknown handles
-// keep the X_ERROR_INVALID_HANDLE answer below.
 uint32_t XamEnumerate(
     uint32_t hEnum,
     uint32_t dwFlags,
@@ -759,9 +725,9 @@ uint32_t XamEnumerate(
         uint32_t count = 0;
         if (addr != 0) {
             if (e->cursor >= e->items.size() || e->perCall == 0) {
-                result = kXErrorNoMoreFiles; // xenumerator.cc:63-66
+                result = kXErrorNoMoreFiles;
             } else {
-                // Also clamped to the caller's buffer (Xenia trusts it).
+
                 count = static_cast<uint32_t>(std::min({e->items.size() - e->cursor,
                                                         size_t(e->perCall),
                                                         size_t(cbBuffer / sizeof(XCONTENT_DATA))}));
@@ -769,7 +735,7 @@ uint32_t XamEnumerate(
                     result = kXErrorInsufficientBuffer;
                 } else if (!mem.WriteBytes(addr, &e->items[e->cursor],
                                            static_cast<uint32_t>(count * sizeof(XCONTENT_DATA)))) {
-                    count = 0; // buffer outside the guest window: INVALID_PARAMETER
+                    count = 0;
                 } else {
                     e->cursor += count;
                     result = 0;
@@ -789,86 +755,33 @@ uint32_t XamEnumerate(
         return result;
     }
 
-    // Not a content enumerator. Xenia (xam_enum.cc:35-38) answers an unknown
-    // handle with X_ERROR_INVALID_HANDLE synchronously; the old "return 0"
-    // claimed success and never completed pOverlapped, so an overlapped caller
-    // waited forever.
     if (n <= 16 || (n % 500) == 0)
         MCLA_LOG_ERROR("XamEnumerate[{}] hEnum={:08X} flags={:08X} cb={} ovl={} lr={:08X} "
                        "-> X_ERROR_INVALID_HANDLE (not a content enumerator)",
                        n, hEnum, dwFlags, cbBuffer, pOverlapped ? 1 : 0,
                        static_cast<uint32_t>(g_ppcContext ? g_ppcContext->lr : 0));
-    return 6; // X_ERROR_INVALID_HANDLE
+    return 6;
 }
-
-// ===========================================================================
-// Xam input - real SDL3 gamepads, one per guest controller port, hot-plugged.
-//
-// F-609. The pre-fix body returned 0 for every port and filled the overlay
-// from SDL_GetKeyboardState on the guest thread, so the title believed it
-// held a wired 360 pad on all four ports at all times, forever, and never saw
-// X / Y / BACK / either thumb button (those bits exist at src/kernel/xbox.h:
-// 369-377 and were never written).
-//
-// THREADING MODEL - the entire design hangs off this. Do not "simplify" it:
-//   * MAIN thread (App::HandleEvents) owns every SDL_Gamepad*. It drains the
-//     SDL event queue, opens/closes pads on SDL_EVENT_GAMEPAD_ADDED/REMOVED,
-//     and samples each pad into a POD snapshot. SDL_PollEvent is what drives
-//     SDL_UpdateGamepads, so "sample immediately after the drain" is the only
-//     point at which SDL's gamepad cache is guaranteed fresh.
-//   * GUEST thread (XamInputGetState / GetCapabilities / SetState, and any
-//     guest worker thread that polls input) makes NO SDL call at all: it
-//     copies the snapshot under g_portLock and posts rumble requests through
-//     atomics. The pre-fix read path called SDL_GetKeyboardState with no pump
-//     of any kind (pre-fix src/kernel/xam.cpp:278), so it read whatever the
-//     main loop last happened to leave in SDL's keyboard cache; there is no
-//     SDL_PumpEvents equivalent that is legal off the main thread, which is
-//     why the snapshot exists instead of a pump on the read path.
-//     Rumble is therefore applied by the main thread up to one main-loop tick
-//     (~1 ms, src/app.cpp:279) after the guest asks - far below the tens of
-//     ms a real 360 pad takes to spin its motors up.
-// ===========================================================================
 
 namespace {
 
-// Xbox 360 exposes four controller ports (XINPUT_USER_INDEX_MAX == 4).
 constexpr uint32_t kNumPorts = 4;
 
-// The keyboard fallback is bound to port 0 and only to port 0: the guest
-// queries player 0 at boot, so any other slot would simply never be read.
 constexpr uint32_t kKeyboardFallbackPort = 0;
 
-// XInput's documented radial thumbstick dead zone, 7849 of 32767 - the figure
-// the Xbox 360 control panel reports. A retail pad gates this in firmware, so
-// skipping it would hand the guest the sub-1% drift a real pad never produces.
-// SDL states the same thing from the other side: sticks sit "within ~8000 of
-// zero" (third_party/SDL3/include/SDL3/SDL_gamepad.h:213).
-constexpr int kStickDeadzone = 7849;
-
-// Wave 3 (§2.2): per-stick dead zones and rumble are runtime-settable. The
-// defaults keep the previous behaviour: 24.0% is the documented XInput figure
-// (spec §2.2) and vibration stays on. No keyboard path reads these CVars.
 MCLA_CVAR_FLOAT(mcla_left_stick_deadzone, 24.0f, "Controls", "Left stick dead zone (percent of full travel, 0..30)");
 MCLA_CVAR_FLOAT(mcla_right_stick_deadzone, 24.0f, "Controls", "Right stick dead zone (percent of full travel, 0..30)");
 MCLA_CVAR_BOOL(mcla_vibration, true, "Controls", "Controller vibration (rumble)");
 
-// X_ERROR_DEVICE_NOT_CONNECTED == 0x48F
-// (.research/xenia/src/xenia/xbox.h:100).
 constexpr uint32_t kXErrorDeviceNotConnected = 0x0000048F;
 
-// Xenia's kInput flag decoding (.research/xenia/src/xenia/kernel/xam/
-// xam_input.cc:28-29 for the constants, :93-102 for the use).
 constexpr uint32_t kXInputFlagGamepad = 0x01;
 constexpr uint32_t kXInputFlagAnyUser = 1u << 30;
 
-// Xbox 360 controller rings: player 1 green, 2 red, 3 blue, 4 yellow.
 constexpr uint8_t kPortLed[kNumPorts][3] = {
     { 0, 255, 0 }, { 255, 0, 0 }, { 0, 0, 255 }, { 255, 255, 0 }
 };
 
-// Guest is big-endian PPC and the overlay handed to these functions is a
-// *host* view of guest RAM (Memory::Translate, src/kernel/function.h:335),
-// so every multi-byte field is stored swapped. That discipline is unchanged.
 constexpr uint16_t Bswap16(uint16_t v)
 {
     return static_cast<uint16_t>((v >> 8) | (v << 8));
@@ -884,16 +797,16 @@ constexpr uint32_t Bswap32(uint32_t v)
 
 enum class PadSource : uint8_t
 {
-    None     = 0,   // nothing on this port -> X_ERROR_DEVICE_NOT_CONNECTED
-    Gamepad  = 1,   // a real SDL_Gamepad* is open on this port
-    Keyboard = 2,   // LABELLED fallback, see SampleKeyboard()
+    None     = 0,
+    Gamepad  = 1,
+    Keyboard = 2,
 };
 
 struct Sample
 {
     PadSource   source{PadSource::None};
-    uint32_t    instance{0};       // SDL_JoystickID; 0 for the keyboard fallback
-    uint16_t    buttons{0};        // host-order XAMINPUT_GAMEPAD_* bits
+    uint32_t    instance{0};
+    uint16_t    buttons{0};
     uint8_t     ltrigger{0};
     uint8_t     rtrigger{0};
     int16_t     lx{0}, ly{0}, rx{0}, ry{0};
@@ -903,9 +816,6 @@ struct Sample
     const char* guid{nullptr};
 };
 
-// Main-thread-owned SDL handle. Never dereferenced off the main thread - the
-// guest side only ever sees the PadSource/rumble/led facts copied into the
-// snapshot below.
 struct Pad
 {
     SDL_Gamepad*   pad{nullptr};
@@ -916,14 +826,13 @@ struct Pad
     char           guid[33]{};
 };
 
-// What the guest thread is allowed to see: plain host-order POD.
 struct PortSnapshot
 {
     PadSource source{PadSource::None};
     uint32_t  instance{0};
-    uint32_t  generation{0};   // bumped whenever source/instance change
-    uint32_t  packet{0};       // host order; strictly monotonic per port
-    bool      seeded{false};   // packet has been published at least once
+    uint32_t  generation{0};
+    uint32_t  packet{0};
+    bool      seeded{false};
     bool      rumble{false};
     bool      led{false};
     uint16_t  buttons{0};
@@ -935,22 +844,13 @@ struct PortSnapshot
 };
 
 std::mutex          g_portLock;
-PortSnapshot        g_ports[kNumPorts];   // guarded by g_portLock
-Pad                 g_pads[kNumPorts];    // MAIN THREAD ONLY
-std::atomic<uint32_t> g_rumbleReq[kNumPorts];      // lo | hi<<16, guest -> main
+PortSnapshot        g_ports[kNumPorts];
+Pad                 g_pads[kNumPorts];
+std::atomic<uint32_t> g_rumbleReq[kNumPorts];
 std::atomic<bool>     g_rumblePending[kNumPorts];
 
-// Wave 3 (§2.4): wall-clock stamp of the last REAL gamepad activity, written on
-// the main thread by SampleGamepad and read by App::MainLoop for cursor
-// auto-hide. SampleKeyboard never touches it, so a keyboard-only session cannot
-// hide the cursor. SDL_GetTicks() is a SDL3 millisecond clock.
 std::atomic<uint64_t> g_lastGamepadActivityMs{0};
 
-// Host keystroke queue (b-3). Main thread enqueues menu-key edges; the guest
-// thread dequeues one per XamInputGetKeystrokeEx. Driving keys are deliberately
-// absent: the guest's own keyboard table treats W/D as steering, while the
-// fallback pad already maps WASD to throttle/brake/steer. Sending both paths
-// made W accelerate and turn right at the same time.
 std::mutex                          g_ksLock;
 std::deque<XAMINPUT_KEYSTROKE_HOST> g_ksQueue;
 constexpr size_t                    kKsQueueCap = 256;
@@ -970,10 +870,6 @@ static const KeyMapping kKeyMappings[] = {
 };
 static bool s_prevKeyState[sizeof(kKeyMappings)/sizeof(kKeyMappings[0])] = {};
 
-// True when `p` and the `size` bytes after it are both inside the 4 GiB guest
-// window. Every out-parameter arriving through GUEST_FUNCTION_HOOK is a
-// translated host pointer, so it has to be bounds checked before it is
-// written; the pre-fix GetState wrote 12 bytes wherever it was handed.
 bool GuestRangeOk(const void* p, size_t size)
 {
     const mcla::kernel::Memory& m = mcla::kernel::g_memory;
@@ -985,12 +881,6 @@ bool GuestRangeOk(const void* p, size_t size)
     return end >= begin && end <= reinterpret_cast<uintptr_t>(m.base) + m.size;
 }
 
-// Xbox 360 bits (src/kernel/xbox.h:364-377) keyed by SDL's positional button
-// enum. SDL is positional rather than lettered, so WEST->X and NORTH->Y is
-// the Xbox layout, which is also the physical layout of the pad this guest was
-// authored against. BACK is View/Back, not a menu escape. SDL_GAMEPAD_BUTTON_
-// GUIDE is dropped on purpose: a wired 360 pad has no Guide button and the
-// kInput button word has no bit for one.
 struct ButtonMap { SDL_GamepadButton sdl; uint16_t guest; };
 constexpr ButtonMap kButtonMap[] = {
     { SDL_GAMEPAD_BUTTON_DPAD_UP,        XAMINPUT_GAMEPAD_DPAD_UP        },
@@ -1009,10 +899,6 @@ constexpr ButtonMap kButtonMap[] = {
     { SDL_GAMEPAD_BUTTON_NORTH,          XAMINPUT_GAMEPAD_Y              },
 };
 
-// Wave 3 (§2.2): the radial threshold is a parameter. Callers pass the
-// per-stick value derived from their dead-zone CVar (clamped to 0..32000, so
-// the (32767 - threshold) divisor below is always positive). The old
-// hardcoded call site passed kStickDeadzone; its arithmetic is unchanged.
 void ApplyDeadzone(int& x, int& y, int threshold)
 {
     const int64_t mag2 = static_cast<int64_t>(x) * x + static_cast<int64_t>(y) * y;
@@ -1024,20 +910,12 @@ void ApplyDeadzone(int& x, int& y, int threshold)
         return;
     }
 
-    // Rescale the MAGNITUDE (not the components by it): x*scale multiplied by mag twice, so a half stick
-    // gave ~5611 instead of ~11223 (docs/AUDIT_AUDIO_INPUT.md P-IN1).
     const double m = std::min(static_cast<double>(mag), 32767.0);
     const double k = (m - threshold) * 32767.0 / (static_cast<double>(mag) * (32767 - threshold));
     x = std::clamp(static_cast<int>(x * k), -32768, 32767);
     y = std::clamp(static_cast<int>(y * k), -32768, 32767);
 }
 
-// SDL reports gamepad triggers as 0 (released) .. SDL_JOYSTICK_AXIS_MAX
-// (32767, fully pressed) from SDL_GetGamepadAxis - and explicitly not the
-// same range as the lower-level SDL_GetJoystickAxis
-// (third_party/SDL3/include/SDL3/SDL_gamepad.h:216-218). XAMINPUT_GAMEPAD's
-// triggers are 0..255. Pre-F-609 the only source was a binary U / O key, so
-// a real pad's analog travel never reached the guest.
 uint8_t TriggerToXInput(Sint16 v)
 {
     if (v <= 0)
@@ -1045,16 +923,12 @@ uint8_t TriggerToXInput(Sint16 v)
     return static_cast<uint8_t>((static_cast<uint32_t>(v) * 255u + 32767u / 2u) / 32767u);
 }
 
-// One stick, already in XInput orientation (+Y up) and dead-zoned.
-// `threshold` is the caller's radial dead zone in 1/32767 units (§2.2).
 void ReadStick(SDL_Gamepad* pad, SDL_GamepadAxis ax, SDL_GamepadAxis ay,
                int16_t& ox, int16_t& oy, int threshold)
 {
-    // SDL stick Y is +down and XInput sThumbLY is +up, hence the negation -
-    // the same inversion UnleashedRecomp applies at
-    // .research/UnleashedRecomp/UnleashedRecomp/hid/driver/sdl_hid.cpp:95,99.
+
     int x = SDL_GetGamepadAxis(pad, ax);
-    int y = -static_cast<int>(SDL_GetGamepadAxis(pad, ay));   // clamp after negate
+    int y = -static_cast<int>(SDL_GetGamepadAxis(pad, ay));
     y = std::clamp(y, -32768, 32767);
 
     ApplyDeadzone(x, y, threshold);
@@ -1062,8 +936,6 @@ void ReadStick(SDL_Gamepad* pad, SDL_GamepadAxis ax, SDL_GamepadAxis ay,
     oy = static_cast<int16_t>(y);
 }
 
-// §2.2: percent -> radial units. The clamp bounds the divisor in ApplyDeadzone
-// and rejects nonsense CVars (NaN/inf fall back to 0 after std::lround of 0).
 static int DeadzoneThreshold(float percent)
 {
     if (!std::isfinite(percent)) percent = 0.0f;
@@ -1075,12 +947,6 @@ void Publish(uint32_t port, const Sample& in)
     const std::lock_guard<std::mutex> lock(g_portLock);
     PortSnapshot& s = g_ports[port];
 
-    // dwPacketNumber is the guest's edge detector, so it has to go strictly up
-    // whenever the state it describes changes - and it must never be derived
-    // from whatever the caller left in the overlay. The pre-fix line read the
-    // guest-visible (uninitialised) host word and incremented that (pre-fix
-    // src/kernel/xam.cpp:314), so the first poll returned a packet number
-    // built out of uninitialised host memory.
     const bool identityChanged = s.source != in.source || s.instance != in.instance;
     const bool stateChanged = s.seeded &&
         (s.buttons != in.buttons || s.ltrigger != in.ltrigger || s.rtrigger != in.rtrigger ||
@@ -1089,11 +955,11 @@ void Publish(uint32_t port, const Sample& in)
     if (!s.seeded)
     {
         s.seeded = true;
-        s.packet = 1;             // never hand the guest a zero packet number
+        s.packet = 1;
     }
     else if (identityChanged || stateChanged)
     {
-        s.packet++;               // strictly monotonic per port
+        s.packet++;
     }
 
     if (identityChanged)
@@ -1101,9 +967,7 @@ void Publish(uint32_t port, const Sample& in)
         s.source     = in.source;
         s.instance   = in.instance;
         s.generation++;
-        // A reconnect restarts the guest's edge sequence but the number the
-        // guest can see still only ever goes up, so a title that cached the
-        // last packet number cannot be fooled into replaying a stale edge.
+
     }
 
     s.buttons   = in.buttons;
@@ -1113,8 +977,6 @@ void Publish(uint32_t port, const Sample& in)
     s.rumble = in.rumble;
     s.led    = in.led;
 
-    // Unconditional, so an empty Sample{} clears the identity too: a port
-    // whose controller was just unplugged must not keep advertising its name.
     const char* name = in.name ? in.name : "";
     strncpy(s.name, name, sizeof(s.name) - 1);
     s.name[sizeof(s.name) - 1] = 0;
@@ -1149,8 +1011,6 @@ Sample SampleGamepad(const Pad& p, uint32_t port)
     s.ltrigger = TriggerToXInput(SDL_GetGamepadAxis(p.pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
     s.rtrigger = TriggerToXInput(SDL_GetGamepadAxis(p.pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
 
-    // §2.2: a CVar per stick, resolved from the live value each sample so the
-    // pause menu can change dead zones without a restart.
     const int leftThreshold =
         DeadzoneThreshold(MCLA_CVAR_GET_FLOAT(mcla_left_stick_deadzone));
     const int rightThreshold =
@@ -1158,8 +1018,6 @@ Sample SampleGamepad(const Pad& p, uint32_t port)
     ReadStick(p.pad, SDL_GAMEPAD_AXIS_LEFTX,  SDL_GAMEPAD_AXIS_LEFTY,  s.lx, s.ly, leftThreshold);
     ReadStick(p.pad, SDL_GAMEPAD_AXIS_RIGHTX, SDL_GAMEPAD_AXIS_RIGHTY, s.rx, s.ry, rightThreshold);
 
-    // §2.4: only a real pad counts. Triggers > 16 and axes beyond 8000 match
-    // the spec's thresholds; a keyboard fallback never reaches this function.
     if (s.buttons != 0 || s.ltrigger > 16 || s.rtrigger > 16 ||
         std::abs(s.lx) > 8000 || std::abs(s.ly) > 8000 ||
         std::abs(s.rx) > 8000 || std::abs(s.ry) > 8000)
@@ -1170,38 +1028,6 @@ Sample SampleGamepad(const Pad& p, uint32_t port)
     return s;
 }
 
-// ---------------------------------------------------------------------------
-// LABELLED INPUT FALLBACK (F-609, explicitly opted-in diagnostic affordance).
-// A host keyboard is not a controller, but the guest was authored against a
-// wired 360 pad and will not present a menu at all without one, so port 0 is
-// served from SDL_GetKeyboardState when - and only when - no SDL_Gamepad is
-// open on that port. This is the one place in the file that reports input
-// which did not come from hardware: it is tagged PadSource::Keyboard, named
-// "host keyboard (labelled fallback)" in the port map, and every XamInput*
-// log line produced from it carries the KBD_FALLBACK marker so a soak census
-// (tools/soak_census.py) can never mistake it for a real pad. It never claims
-// rumble - there are no motors.
-//
-// The verified key map below (SampleKeyboard, :633-654) is authoritative;
-// docs/INPUT_DEEP_DIVE.md and docs/AUDIO_INPUT_3D_ANALYSIS.md describe it
-// correctly except for two stale auto-press claims (see below). X, Y, BACK
-// and both thumb buttons were absent pre-F-609 because the guest-visible
-// bits were never written; they are C, V, B, 1, 2. A/S/D/W own the racing
-// controls (steer/brake/throttle) and Q/E/I/J/K/L/U/O the rest. Arrow keys are
-// menu-only D-pad. Driving keys are not sent through the guest keystroke queue:
-// its own table interprets W/D as steering, which used to fight the fallback
-// pad's throttle/steer mapping.
-//
-// PRESS-ENTER decision for the title PRESS START screen: RETURN (Enter)
-// deliberately sets BOTH A (0x1000) and START (0x0010) (:639/:646); TAB sets
-// START only and SPACE sets A only. The dual RETURN is intentional so Enter
-// advances whether the guest tests A or START. There is NO auto-presser in
-// this function: no timer, no env-gated pulse, no MCLA_AUTO_ADVANCE. A soak
-// must physically press a key; do not re-add an auto-press shim (F-609).
-// ---------------------------------------------------------------------------
-// TEMP-AUTOENTER: MCLA_TEMP_AUTOENTER="35,50,62" holds Enter for 200 ms at those seconds after the
-// first input poll -- in-process, so unattended test runs never send keystrokes to other windows.
-// A token with a trailing 'd' ("50d") presses Down instead of Enter.
 bool AutoKeyDown(bool wantDown)
 {
     static const std::vector<std::pair<double, bool>> s_at = [] {
@@ -1223,10 +1049,12 @@ bool AutoKeyDown(bool wantDown)
     return false;
 }
 bool AutoEnterDown() { return AutoKeyDown(false); }
+static std::chrono::steady_clock::time_point g_autoStartAt{};
+bool AutoEnterActive() {
+    static const bool on = std::getenv("MCLA_TEMP_AUTOENTER") != nullptr;
+    return on;
+}
 
-// Unattended test runs must not inherit keys pressed by the desktop user or a
-// second agent. This gates only physical SDL keyboard state; the in-process
-// TEMP-AUTOENTER / TEMP-HOLD_* drivers below remain active.
 bool TempInputOnly() {
     static const bool enabled = [] {
         const char* e = std::getenv("MCLA_TEMP_INPUT_ONLY");
@@ -1235,55 +1063,78 @@ bool TempInputOnly() {
     return enabled;
 }
 
-// ---------------------------------------------------------------------------
-// Configurable keyboard map (keymap2). Every binding lives in a CVar so the
-// whole layout can be rebound at runtime (mcla.toml / settings menu) with no
-// rebuild. The defaults below reproduce the previous hardcoded map exactly,
-// including the extra drive keys (LShift/LCtrl/R/H/F/P): with no config change
-// this is byte-for-byte the same set of SDL edges as before.
-// Each value is a comma-separated list of key names; "W", "Up", "LShift",
-// "Return", "Space", "F1" ... "F12", "Numpad0" ... "Numpad9" are accepted.
-// ---------------------------------------------------------------------------
 namespace {
-MCLA_CVAR_STRING(mcla_key_throttle, "W", "Controls", "Keyboard: throttle (right stick up)");
-MCLA_CVAR_STRING(mcla_key_brake, "S", "Controls", "Keyboard: brake (right stick down)");
-MCLA_CVAR_STRING(mcla_key_steer_left, "A", "Controls", "Keyboard: steer left");
-MCLA_CVAR_STRING(mcla_key_steer_right, "D", "Controls", "Keyboard: steer right");
-MCLA_CVAR_STRING(mcla_key_dpad_up, "Up", "Controls", "Keyboard: menu / DPAD up");
-MCLA_CVAR_STRING(mcla_key_dpad_down, "Down", "Controls", "Keyboard: menu / DPAD down");
-MCLA_CVAR_STRING(mcla_key_dpad_left, "Left", "Controls", "Keyboard: menu / DPAD left");
-MCLA_CVAR_STRING(mcla_key_dpad_right, "Right", "Controls", "Keyboard: menu / DPAD right");
-MCLA_CVAR_STRING(mcla_key_a, "Return,Space", "Controls", "Keyboard: A (confirm)");
-MCLA_CVAR_STRING(mcla_key_b, "Escape,Backspace", "Controls", "Keyboard: B (cancel)");
-MCLA_CVAR_STRING(mcla_key_x, "C,LShift", "Controls", "Keyboard: X (handbrake)");
-MCLA_CVAR_STRING(mcla_key_y, "V", "Controls", "Keyboard: Y (camera)");
-MCLA_CVAR_STRING(mcla_key_back, "B,F", "Controls", "Keyboard: BACK (reset)");
-MCLA_CVAR_STRING(mcla_key_start, "Tab,Return,P", "Controls", "Keyboard: START (pause)");
-MCLA_CVAR_STRING(mcla_key_left_shoulder, "Q", "Controls", "Keyboard: left shoulder");
-MCLA_CVAR_STRING(mcla_key_right_shoulder, "E,LCtrl", "Controls", "Keyboard: right shoulder (nitro)");
-MCLA_CVAR_STRING(mcla_key_left_thumb, "1,H", "Controls", "Keyboard: left thumb (horn)");
-MCLA_CVAR_STRING(mcla_key_right_thumb, "2,R", "Controls", "Keyboard: right thumb (camera)");
-MCLA_CVAR_STRING(mcla_key_lt, "U", "Controls", "Keyboard: left trigger");
-MCLA_CVAR_STRING(mcla_key_rt, "O", "Controls", "Keyboard: right trigger");
-MCLA_CVAR_STRING(mcla_key_ry_up, "I", "Controls", "Keyboard: right stick up");
-MCLA_CVAR_STRING(mcla_key_ry_down, "K", "Controls", "Keyboard: right stick down");
-MCLA_CVAR_STRING(mcla_key_rx_left, "J", "Controls", "Keyboard: right stick left");
-MCLA_CVAR_STRING(mcla_key_rx_right, "L", "Controls", "Keyboard: right stick right");
+MCLA_CVAR_STRING(mcla_kb_control_style, "stick", "Controls", "Keyboard driving keys target the in-game control style: stick (Throttle_Stick) | trigger (Throttle_Trigger)");
+MCLA_CVAR_STRING(mcla_key_throttle, "W", "Controls", "Keyboard: accelerate (stick style: right stick up; trigger style: RT)");
+MCLA_CVAR_STRING(mcla_key_brake, "S", "Controls", "Keyboard: brake / reverse (stick style: right stick down; trigger style: LT)");
+MCLA_CVAR_STRING(mcla_key_steer_left, "A", "Controls", "Keyboard: steer left (left stick X)");
+MCLA_CVAR_STRING(mcla_key_steer_right, "D", "Controls", "Keyboard: steer right (left stick X)");
+MCLA_CVAR_STRING(mcla_key_handbrake, "Space", "Controls", "Keyboard: handbrake (stick style: RB; trigger style: A)");
+MCLA_CVAR_STRING(mcla_key_nitro, "LShift", "Controls", "Keyboard: nitro (stick style: right stick click; trigger style: X)");
+MCLA_CVAR_STRING(mcla_key_look_back, "K", "Controls", "Keyboard: look back (stick style: X; trigger style: right stick down)");
+MCLA_CVAR_STRING(mcla_key_cam_view, "I", "Controls", "Keyboard: change camera (stick style: Y; trigger style: RB)");
+MCLA_CVAR_STRING(mcla_key_cam_left, "J", "Controls", "Keyboard: camera left (stick style: LT; trigger style: right stick left)");
+MCLA_CVAR_STRING(mcla_key_cam_right, "L", "Controls", "Keyboard: camera right (stick style: RT; trigger style: right stick right)");
+MCLA_CVAR_STRING(mcla_key_horn, "H", "Controls", "Keyboard: horn (trigger style: right stick click; stick style has no horn)");
+MCLA_CVAR_STRING(mcla_key_dpad_up, "Up", "Controls", "Keyboard: DPAD up");
+MCLA_CVAR_STRING(mcla_key_dpad_down, "Down", "Controls", "Keyboard: DPAD down");
+MCLA_CVAR_STRING(mcla_key_dpad_left, "Left", "Controls", "Keyboard: DPAD left");
+MCLA_CVAR_STRING(mcla_key_dpad_right, "Right", "Controls", "Keyboard: DPAD right");
+MCLA_CVAR_STRING(mcla_key_a, "Return", "Controls", "Keyboard: A (confirm)");
+MCLA_CVAR_STRING(mcla_key_b, "Escape,Backspace", "Controls", "Keyboard: B (cancel / back)");
+MCLA_CVAR_STRING(mcla_key_x, "C", "Controls", "Keyboard: X button");
+MCLA_CVAR_STRING(mcla_key_y, "V", "Controls", "Keyboard: Y button");
+MCLA_CVAR_STRING(mcla_key_back, "B", "Controls", "Keyboard: BACK button");
+MCLA_CVAR_STRING(mcla_key_start, "Tab,P", "Controls", "Keyboard: START (pause)");
+MCLA_CVAR_STRING(mcla_key_left_shoulder, "Q", "Controls", "Keyboard: LB");
+MCLA_CVAR_STRING(mcla_key_right_shoulder, "E", "Controls", "Keyboard: RB");
+MCLA_CVAR_STRING(mcla_key_left_thumb, "1", "Controls", "Keyboard: left stick click");
+MCLA_CVAR_STRING(mcla_key_right_thumb, "2", "Controls", "Keyboard: right stick click");
+MCLA_CVAR_STRING(mcla_key_lt, "U", "Controls", "Keyboard: raw left trigger");
+MCLA_CVAR_STRING(mcla_key_rt, "O", "Controls", "Keyboard: raw right trigger");
+MCLA_CVAR_STRING(mcla_key_ry_up, "Numpad8", "Controls", "Keyboard: raw right stick up");
+MCLA_CVAR_STRING(mcla_key_ry_down, "Numpad2", "Controls", "Keyboard: raw right stick down");
+MCLA_CVAR_STRING(mcla_key_rx_left, "Numpad4", "Controls", "Keyboard: raw right stick left");
+MCLA_CVAR_STRING(mcla_key_rx_right, "Numpad6", "Controls", "Keyboard: raw right stick right");
 MCLA_CVAR_BOOL(mcla_keymap_log, false, "Controls", "Log the resolved keyboard map whenever it changes");
 
 enum KeyAction : size_t
 {
-    kActThrottle, kActBrake, kActSteerLeft, kActSteerRight,
+    kActThrottle, kActBrake, kActHandbrake, kActNitro, kActLookBack,
+    kActCamView, kActCamLeft, kActCamRight, kActHorn,
+    kActSteerLeft, kActSteerRight,
     kActDpadUp, kActDpadDown, kActDpadLeft, kActDpadRight,
     kActA, kActB, kActX, kActY, kActBack, kActStart,
     kActLeftShoulder, kActRightShoulder, kActLeftThumb, kActRightThumb,
     kActLT, kActRT, kActRYUp, kActRYDown, kActRXLeft, kActRXRight,
     kActCount
 };
+constexpr size_t kFirstRawAction = kActDpadUp;
+constexpr size_t kDriveActionCount = kActHorn + 1;
+
+struct DriveOut { uint16_t buttons; uint8_t lt, rt; int16_t rx, ry; };
+static const DriveOut kDriveOut[2][kDriveActionCount] = {
+    {
+        {0, 0, 0, 0, 32767}, {0, 0, 0, 0, -32768},
+        {XAMINPUT_GAMEPAD_RIGHT_SHOULDER, 0, 0, 0, 0}, {XAMINPUT_GAMEPAD_RIGHT_THUMB, 0, 0, 0, 0},
+        {XAMINPUT_GAMEPAD_X, 0, 0, 0, 0}, {XAMINPUT_GAMEPAD_Y, 0, 0, 0, 0},
+        {0, 255, 0, 0, 0}, {0, 0, 255, 0, 0}, {0, 0, 0, 0, 0},
+    },
+    {
+        {0, 0, 255, 0, 0}, {0, 255, 0, 0, 0},
+        {XAMINPUT_GAMEPAD_A, 0, 0, 0, 0}, {XAMINPUT_GAMEPAD_X, 0, 0, 0, 0},
+        {0, 0, 0, 0, -32768}, {XAMINPUT_GAMEPAD_RIGHT_SHOULDER, 0, 0, 0, 0},
+        {0, 0, 0, -32768, 0}, {0, 0, 0, 32767, 0}, {XAMINPUT_GAMEPAD_RIGHT_THUMB, 0, 0, 0, 0},
+    },
+};
 
 struct KeyActionDef { const char* cvar; KeyAction action; };
 static const KeyActionDef kKeyActionDefs[] = {
     {"mcla_key_throttle", kActThrottle}, {"mcla_key_brake", kActBrake},
+    {"mcla_key_handbrake", kActHandbrake}, {"mcla_key_nitro", kActNitro},
+    {"mcla_key_look_back", kActLookBack}, {"mcla_key_cam_view", kActCamView},
+    {"mcla_key_cam_left", kActCamLeft}, {"mcla_key_cam_right", kActCamRight},
+    {"mcla_key_horn", kActHorn},
     {"mcla_key_steer_left", kActSteerLeft}, {"mcla_key_steer_right", kActSteerRight},
     {"mcla_key_dpad_up", kActDpadUp}, {"mcla_key_dpad_down", kActDpadDown},
     {"mcla_key_dpad_left", kActDpadLeft}, {"mcla_key_dpad_right", kActDpadRight},
@@ -1300,6 +1151,7 @@ struct KeyActionBinding
 {
     std::string raw;
     std::vector<SDL_Keycode> keys;
+    std::vector<SDL_Keycode> live;
 };
 static std::array<KeyActionBinding, kActCount> g_keyBindings{};
 static bool g_keyMapLogged = false;
@@ -1343,10 +1195,15 @@ static SDL_Keycode KeyCodeFromName(std::string_view name)
     return SDLK_UNKNOWN;
 }
 
-// In-process equivalent of holding one configured key. Used with
-// MCLA_TEMP_INPUT_ONLY=1 so runtime tests exercise the real binding without
-// inheriting desktop keystrokes.
+static std::atomic<SDL_Keycode> g_cmdKey{SDLK_UNKNOWN};
+static std::atomic<int64_t> g_cmdKeyUntilMs{0};
+static bool CmdKeyDown(SDL_Keycode sym) {
+    const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    return sym != SDLK_UNKNOWN && sym == g_cmdKey.load(std::memory_order_relaxed) && now < g_cmdKeyUntilMs.load(std::memory_order_relaxed);
+}
+
 bool TempKeyDown(SDL_Keycode sym) {
+    if (CmdKeyDown(sym)) return true;
     static const std::string keyName = [] {
         const char* e = std::getenv("MCLA_TEMP_HOLD_KEY");
         return e ? std::string(e) : std::string{};
@@ -1361,15 +1218,12 @@ bool TempKeyDown(SDL_Keycode sym) {
         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() >= at;
 }
 
-// Re-resolve only when a CVar string actually changed. Returns true if any
-// binding changed this call (the caller logs the resulting map once).
 static bool RefreshKeyBindings(std::string* dumpOut)
 {
     bool changed = false;
     for (const auto& def : kKeyActionDefs)
     {
-        // Copy immediately: GetString's view is protected by the CVar mutex only
-        // during the call; a concurrent SetString would invalidate it.
+
         const std::string v(mcla::cvar::CVarSystem::Instance().GetString(def.cvar));
         auto& bind = g_keyBindings[def.action];
         if (bind.raw == v) continue;
@@ -1388,7 +1242,26 @@ static bool RefreshKeyBindings(std::string* dumpOut)
         }
         changed = true;
     }
-    if (changed && dumpOut)
+    if (!changed) return false;
+    std::string dropped;
+    for (const auto& def : kKeyActionDefs)
+    {
+        auto& bind = g_keyBindings[def.action];
+        bind.live = bind.keys;
+        if (def.action < kFirstRawAction) continue;
+        std::erase_if(bind.live, [&](SDL_Keycode code) {
+            for (size_t a = 0; a < kFirstRawAction; ++a)
+                if (std::ranges::find(g_keyBindings[a].keys, code) != g_keyBindings[a].keys.end())
+                {
+                    dropped += def.cvar; dropped += ":"; dropped += SDL_GetKeyName(code); dropped += " ";
+                    return true;
+                }
+            return false;
+        });
+    }
+    if (!dropped.empty())
+        MCLA_LOG_WARN("KEYMAP-CONFLICT raw controller keys also bound to a driving action, driving action wins: {}", dropped);
+    if (dumpOut)
     {
         std::string d;
         for (const auto& def : kKeyActionDefs)
@@ -1397,9 +1270,9 @@ static bool RefreshKeyBindings(std::string* dumpOut)
         }
         *dumpOut = std::move(d);
     }
-    return changed;
+    return true;
 }
-} // namespace
+}
 
 Sample SampleKeyboard()
 {
@@ -1420,7 +1293,6 @@ Sample SampleKeyboard()
             return k[sc];
         };
 
-        // Rebindable map: resolved from CVars, cached until a value changes.
         std::string mapDump;
         const bool mapChanged = RefreshKeyBindings(&mapDump);
         if (mapChanged && (mcla::cvar::CVarSystem::Instance().GetBool("mcla_keymap_log") || !g_keyMapLogged))
@@ -1429,38 +1301,30 @@ Sample SampleKeyboard()
             g_keyMapLogged = true;
         }
         auto act = [&](KeyAction a) -> bool {
-            for (SDL_Keycode code : g_keyBindings[a].keys) if (down(code)) return true;
+            for (SDL_Keycode code : g_keyBindings[a].live) if (down(code)) return true;
             return false;
         };
 
-        // Racing layout, isolated: throttle/brake use right-stick Y and steering
-        // uses left-stick X; no D-pad bits. Arrow keys are menu-only (D-pad).
-        // Steering is a ramp so a key acts like a stick, not a switch.
-        if (act(kActDpadUp))    { s.buttons |= XAMINPUT_GAMEPAD_DPAD_UP;   s.ly = 32767;  }
-        if (act(kActDpadDown))  { s.buttons |= XAMINPUT_GAMEPAD_DPAD_DOWN; s.ly = -32768; }
+        if (act(kActDpadUp))    { s.buttons |= XAMINPUT_GAMEPAD_DPAD_UP; }
+        if (act(kActDpadDown))  { s.buttons |= XAMINPUT_GAMEPAD_DPAD_DOWN; }
         if (act(kActDpadLeft))  s.buttons |= XAMINPUT_GAMEPAD_DPAD_LEFT;
         if (act(kActDpadRight)) s.buttons |= XAMINPUT_GAMEPAD_DPAD_RIGHT;
-        // The guest's active driving scheme reads throttle/brake from right-stick
-        // Y (binding type 9, codes 26/27), not from the trigger bytes. W/S must
-        // therefore drive that axis; sending RT/LT alone reached the pad but
-        // never reached the car controls.
-        if (act(kActThrottle)) s.ry = 32767;
-        if (act(kActBrake)) s.ry = -32768;
+
         {
             const bool kl = act(kActSteerLeft), kr = act(kActSteerRight);
             static float steer = 0.f; static auto t0 = std::chrono::steady_clock::now();
             const auto t1 = std::chrono::steady_clock::now();
             const float dt = std::min(0.1f, std::chrono::duration<float>(t1 - t0).count()); t0 = t1;
             const float tgt = kl == kr ? 0.f : (kr ? 1.f : -1.f);
-            const float rate = (tgt == 0.f || (tgt * steer) < 0.f) ? 6.f : 2.5f; // fast recentre, ~0.4 s to full lock
+            const float rate = (tgt == 0.f || (tgt * steer) < 0.f) ? 6.f : 2.5f;
             const float d = tgt - steer, step = rate * dt;
             steer += d > step ? step : (d < -step ? -step : d);
             if (steer != 0.f) s.lx = static_cast<int16_t>(steer * 32767.f);
         }
         if (act(kActA)) s.buttons |= XAMINPUT_GAMEPAD_A;
         if (act(kActB)) s.buttons |= XAMINPUT_GAMEPAD_B;
-        if (act(kActX)) s.buttons |= XAMINPUT_GAMEPAD_X;   // WEST on an Xbox pad
-        if (act(kActY)) s.buttons |= XAMINPUT_GAMEPAD_Y;   // NORTH on an Xbox pad
+        if (act(kActX)) s.buttons |= XAMINPUT_GAMEPAD_X;
+        if (act(kActY)) s.buttons |= XAMINPUT_GAMEPAD_Y;
         if (act(kActBack)) s.buttons |= XAMINPUT_GAMEPAD_BACK;
         if (act(kActLeftThumb)) s.buttons |= XAMINPUT_GAMEPAD_LEFT_THUMB;
         if (act(kActRightThumb)) s.buttons |= XAMINPUT_GAMEPAD_RIGHT_THUMB;
@@ -1473,42 +1337,102 @@ Sample SampleKeyboard()
         if (act(kActRXRight)) s.rx = 32767;
         if (act(kActLT)) s.ltrigger = 255;
         if (act(kActRT)) s.rtrigger = 255;
+        const std::string style(mcla::cvar::CVarSystem::Instance().GetString("mcla_kb_control_style"));
+        const auto& drive = kDriveOut[style == "trigger" ? 1 : 0];
+        for (size_t a = 0; a < kDriveActionCount; ++a)
+        {
+            if (!act(static_cast<KeyAction>(a))) continue;
+            const DriveOut& o = drive[a];
+            s.buttons |= o.buttons;
+            if (o.lt) s.ltrigger = o.lt;
+            if (o.rt) s.rtrigger = o.rt;
+            if (o.rx) s.rx = o.rx;
+            if (o.ry) s.ry = o.ry;
+        }
     }
-    if (AutoEnterDown()) s.buttons |= XAMINPUT_GAMEPAD_A | XAMINPUT_GAMEPAD_START;
+    if (AutoEnterDown()) {
+        static const bool s_autoEnterNoStart = std::getenv("MCLA_TEMP_AUTOENTER_NO_START") != nullptr;
+        s.buttons |= XAMINPUT_GAMEPAD_A;
+        if (MclaGameplaySeen()) {
+            static std::atomic<bool> s_logged{false};
+            if (!s_logged.exchange(true)) MCLA_LOG_ERROR("AUTOENTER: gameplay HUD seen, START suppressed");
+        } else if (!s_autoEnterNoStart) {
+            s.buttons |= XAMINPUT_GAMEPAD_START;
+            g_autoStartAt = std::chrono::steady_clock::now();
+        }
+    }
     if (AutoKeyDown(true)) { s.buttons |= XAMINPUT_GAMEPAD_DPAD_DOWN; s.ly = -32768; }
+    {
+        static auto s_resumeUntil = std::chrono::steady_clock::time_point{};
+        static bool s_resumed = false;
+        const auto now = std::chrono::steady_clock::now();
+        if (!s_resumed && AutoEnterActive() && MclaPauseScreenRecent() &&
+            now - g_autoStartAt < std::chrono::seconds(3)) {
+            s_resumed = true;
+            s_resumeUntil = now + std::chrono::milliseconds(250);
+            MCLA_LOG_ERROR("AUTOENTER: pause screen seen, pressing A once to resume");
+        }
+        if (now < s_resumeUntil) s.buttons |= XAMINPUT_GAMEPAD_A;
+    }
 
-    // TEMP-CMDFILE: MCLA_TEMP_CMDFILE=<path>. An external driver (python watching the dumped frames) writes
-    // one word (A B X Y START BACK UP DOWN LEFT RIGHT RT) to the file; it is held 250 ms then the file is
-    // deleted. State-driven input, no timing. In-process only, never OS keystrokes.
     {
         static const char* path = std::getenv("MCLA_TEMP_CMDFILE");
         static auto until = std::chrono::steady_clock::time_point{};
-        static decltype(s.buttons) held = 0; static int polls = 0;
+        static decltype(s.buttons) held = 0;
+        static decltype(s.ly) heldLeftStickY = 0;
+        static int polls = 0;
         static std::atomic<uint32_t> consumed{0};
         const auto now = std::chrono::steady_clock::now();
         if (path && now >= until && (++polls & 7) == 0) {
             held = 0;
+            heldLeftStickY = 0;
             if (FILE* f = std::fopen(path, "rb")) {
-                char w[16] = {}; std::fread(w, 1, 15, f); std::fclose(f); std::remove(path);
+                char w[96] = {}; std::fread(w, 1, 95, f); std::fclose(f); std::remove(path);
                 const std::string k(w);
-                if (k.rfind("A", 0) == 0)          held = XAMINPUT_GAMEPAD_A;
+                if (k.rfind("KEY ", 0) == 0) {
+                    std::string rest = k.substr(4);
+                    while (!rest.empty() && static_cast<unsigned char>(rest.back()) <= ' ') rest.pop_back();
+                    const size_t sp = rest.find(' ');
+                    const SDL_Keycode code = KeyCodeFromName(std::string_view(rest).substr(0, sp));
+                    const int holdMs = sp == std::string::npos ? 120 : std::atoi(rest.c_str() + sp + 1);
+                    g_cmdKey.store(code, std::memory_order_relaxed);
+                    g_cmdKeyUntilMs.store(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() + (holdMs > 0 ? holdMs : 120), std::memory_order_relaxed);
+                    until = now + std::chrono::milliseconds(holdMs > 0 ? holdMs : 120);
+                    MCLA_LOG_ERROR("TEMP-CMDFILE key {} code={} hold={}", rest, static_cast<int>(code), holdMs);
+                }
+                else if (k.rfind("SET ", 0) == 0) {
+                    const size_t eq = k.find('=');
+                    std::string val = eq == std::string::npos ? std::string() : k.substr(eq + 1);
+                    while (!val.empty() && static_cast<unsigned char>(val.back()) <= ' ') val.pop_back();
+                    const std::string name = k.substr(4, eq == std::string::npos ? std::string::npos : eq - 4);
+                    const bool ok = eq != std::string::npos && mcla::cvar::CVarSystem::Instance().SetString(name.c_str(), val);
+                    MCLA_LOG_ERROR("TEMP-CMDFILE set {}={} ok={}", name, val, ok ? 1 : 0);
+                }
+                else if (k.rfind("A", 0) == 0)     held = XAMINPUT_GAMEPAD_A;
                 else if (k.rfind("BACK", 0) == 0)  held = XAMINPUT_GAMEPAD_BACK;
                 else if (k.rfind("B", 0) == 0)     held = XAMINPUT_GAMEPAD_B;
                 else if (k.rfind("X", 0) == 0)     held = XAMINPUT_GAMEPAD_X;
                 else if (k.rfind("Y", 0) == 0)     held = XAMINPUT_GAMEPAD_Y;
                 else if (k.rfind("START", 0) == 0) held = XAMINPUT_GAMEPAD_START;
+                else if (k == "LYUP" || k.rfind("LYUP ", 0) == 0) heldLeftStickY = 32767;
+                else if (k == "LYDOWN" || k.rfind("LYDOWN ", 0) == 0) heldLeftStickY = -32768;
                 else if (k.rfind("UP", 0) == 0)    held = XAMINPUT_GAMEPAD_DPAD_UP;
                 else if (k.rfind("DOWN", 0) == 0)  held = XAMINPUT_GAMEPAD_DPAD_DOWN;
                 else if (k.rfind("LEFT", 0) == 0)  held = XAMINPUT_GAMEPAD_DPAD_LEFT;
                 else if (k.rfind("RIGHT", 0) == 0) held = XAMINPUT_GAMEPAD_DPAD_RIGHT;
-                if (held) {
-                    until = now + std::chrono::milliseconds(250);
+                if (held || heldLeftStickY) {
+                    const size_t sp = k.find(' ');
+                    const int holdMs = sp == std::string::npos ? 250 : std::atoi(k.c_str() + sp + 1);
+                    until = now + std::chrono::milliseconds(holdMs > 0 ? holdMs : 250);
                     const uint32_t n = consumed.fetch_add(1, std::memory_order_relaxed) + 1;
                     if (n <= 8) MCLA_LOG_ERROR("TEMP-CMDFILE consumed #{} word={}", n, k.c_str());
                 }
             }
         }
-        if (path && now < until) s.buttons |= held;
+        if (path && now < until) {
+            s.buttons |= held;
+            if (heldLeftStickY) s.ly = heldLeftStickY;
+        }
     }
 
     return s;
@@ -1523,9 +1447,6 @@ void ApplyPendingRumble(uint32_t port, const Pad& p)
     const Uint16 lo = static_cast<Uint16>(req & 0xFFFFu);
     const Uint16 hi = static_cast<Uint16>(req >> 16);
 
-    // duration_ms 0 == "run until changed or stopped", which is exactly the
-    // XAMINPUT_VIBRATION contract: each call cancels the previous effect and
-    // a 0/0 pair is the stop.
     if (!SDL_RumbleGamepad(p.pad, lo, hi, 0) && (lo || hi))
     {
         static std::atomic<uint32_t> s_fail{0};
@@ -1549,7 +1470,7 @@ uint32_t FindFreePort()
 void OpenPad(SDL_JoystickID id)
 {
     if (SDL_GetGamepadFromID(id))
-        return;                                   // already open on some port
+        return;
 
     const uint32_t port = FindFreePort();
     if (port == kNumPorts)
@@ -1573,17 +1494,10 @@ void OpenPad(SDL_JoystickID id)
     const char* name = SDL_GetGamepadName(pad);
     strncpy(p.name, name ? name : "unknown gamepad", sizeof(p.name) - 1);
     p.name[sizeof(p.name) - 1] = 0;
-    // This SDL build has no SDL_GetGamepadGUID(SDL_Gamepad*) - only the
-    // ForID form (third_party/SDL3/include/SDL3/SDL_gamepad.h:626) - so the
-    // GUID is taken from the instance id, which is the same device.
+
     SDL_GUIDToString(SDL_GetGamepadGUIDForID(id), p.guid, sizeof(p.guid));
     p.guid[sizeof(p.guid) - 1] = 0;
 
-    // This SDL build exposes no SDL_GamepadHasRumble / SDL_GamepadHasLED
-    // (neither appears anywhere under third_party/SDL3/include/SDL3/), so
-    // capability is discovered by issuing the real call. A zero rumble is
-    // SDL's "stop", which is a no-op on hardware that cannot do it, and the
-    // Xbox 360 ring colour is this player's slot.
     p.rumbleOk = SDL_RumbleGamepad(pad, 0, 0, 0);
     p.ledOk    = SDL_SetGamepadLED(pad, kPortLed[port][0], kPortLed[port][1], kPortLed[port][2]);
 
@@ -1606,9 +1520,6 @@ void ClosePad(SDL_JoystickID id)
         SDL_CloseGamepad(p.pad);
         p = Pad{};
 
-        // A rumble request must not survive an unplug: the device that asked
-        // for it is gone, and the next pad to land on this port has to start
-        // still.
         g_rumblePending[port].store(false, std::memory_order_relaxed);
         Publish(port, Sample{});
         return;
@@ -1617,32 +1528,22 @@ void ClosePad(SDL_JoystickID id)
     MCLA_LOG_WARN("XamInputRemove: no guest port holds controller id={}", id);
 }
 
-// Xenia's kInput trampolines pin user 0xFF and XINPUT_FLAG_ANY_USER to port 0
-// and refuse a query whose low flag byte excludes gamepads
-// (.research/xenia/src/xenia/kernel/xam/xam_input.cc:93-102). XamInputSetState
-// takes `unk` in the flags slot and does not apply the flag-byte test there
-// (xam_input.cc:110-124), so it is opt-in per caller.
 bool ResolvePort(uint32_t userIndex, uint32_t flags, bool honourFlagByte, uint32_t& outPort)
 {
     if (honourFlagByte && (flags & 0xFF) && (flags & kXInputFlagGamepad) == 0)
-        return false;                        // "some device class, not a pad"
+        return false;
 
     uint32_t port = userIndex & 0xFF;
     if (port == 0xFF || (flags & kXInputFlagAnyUser))
-        port = 0;                            // ANY_USER / wildcard user == player 0
+        port = 0;
 
     if (port >= kNumPorts)
-        return false;                        // no such controller port exists
+        return false;
 
     outPort = port;
     return true;
 }
 
-// TEMP-HOLDRT/LT are test-driver overrides, not keyboard bindings. Apply them
-// to whichever source actually owns the port, including the separately
-// published keyboard fallback port. Otherwise a focused browser or a connected
-// pad can make an unattended run sit still while the log claims throttle was
-// requested.
 void ApplyTempDriveOverrides(uint32_t port, Sample& s) {
     if (s.source == PadSource::None) return;
     static const double at = [] { const char* e = std::getenv("MCLA_TEMP_HOLD_RT"); return e ? std::atof(e) : -1.0; }();
@@ -1662,19 +1563,13 @@ void ApplyTempDriveOverrides(uint32_t port, Sample& s) {
     }
 }
 
-} // anonymous namespace
+}
 
-// §2.4: true when a real gamepad was active after `sinceMs`. Defined AFTER the
-// anonymous namespace so it has external linkage for app.cpp; its members
-// (g_lastGamepadActivityMs) remain visible via the implicit using-directive.
 bool XamInputHadRecentGamepadActivity(uint64_t sinceMs)
 {
     return g_lastGamepadActivityMs.load(std::memory_order_relaxed) > sinceMs;
 }
 
-// §2.1: SDL already reports the pad type in OpenPad's log (xam.cpp:1580).
-// Expose it so a caller on the SDL/main thread can pick PS glyphs without a
-// separate env token. Keyboard fallback is never a gamepad and is skipped.
 bool XamInputActiveGamepadIsPlayStation()
 {
     for (const Pad& p : g_pads)
@@ -1688,10 +1583,7 @@ bool XamInputActiveGamepadIsPlayStation()
 
 void XamInputInit()
 {
-    // MAIN THREAD, after SDL_Init(SDL_INIT_GAMEPAD) and before the guest boot
-    // thread starts. App::Initialize used to hand the guest a window in which
-    // nothing had ever been sampled, so a title that probes its controller
-    // port in the first few milliseconds would have been told "no controller".
+
     SDL_UpdateGamepads();
 
     int count = 0;
@@ -1715,9 +1607,6 @@ void XamInputInit()
     MCLA_LOG_INFO("XamInputInit: {} controller(s) open across {} guest ports",
                   open, kNumPorts);
 
-    // The port map, dumped once so every soak records which physical
-    // controller ended up on which guest bay - the assignment is dynamic
-    // (lowest free slot at plug time) and a plug after boot moves it.
     for (uint32_t port = 0; port < kNumPorts; ++port)
     {
         const PortSnapshot s = ReadPort(port);
@@ -1737,7 +1626,7 @@ void XamInputShutdown()
             continue;
 
         if (p.rumbleOk)
-            SDL_RumbleGamepad(p.pad, 0, 0, 0);     // leave the motors off
+            SDL_RumbleGamepad(p.pad, 0, 0, 0);
         SDL_CloseGamepad(p.pad);
         p = Pad{};
     }
@@ -1758,9 +1647,7 @@ void XamInputGamepadRemoved(uint32_t sdlJoystickId)
 
 void XamInputPoll()
 {
-    // MAIN THREAD ONLY. Call after the SDL_PollEvent drain - SDL_PollEvent is
-    // what runs SDL_UpdateGamepads, so a sample taken before it is a frame
-    // behind.
+
     for (uint32_t port = 0; port < kNumPorts; ++port)
     {
         Sample s;
@@ -1771,9 +1658,7 @@ void XamInputPoll()
         }
         else if (port != kKeyboardFallbackPort)
         {
-            // Some guest UI (notably the sign-in/save alert) polls a specific
-            // user index such as 3 while no pad is connected; publishing an
-            // empty sample there makes the alert ignore all keyboard input.
+
             static const bool s_kbAllPorts = [] {
                 const char* e = std::getenv("MCLA_KEYBOARD_ALL_PORTS");
                 return !(e && e[0] == '0');
@@ -1784,12 +1669,6 @@ void XamInputPoll()
         Publish(port, s);
     }
 
-    // Published exactly once per tick. The fallback port is skipped in the
-    // loop above on purpose: publishing an empty sample and then the keyboard
-    // sample would cross the None boundary twice per frame, and each crossing
-    // is a dwPacketNumber increment the guest never earned.
-    // MCLA_INPUT_PROBE=1 (2026-11-20): ERROR-level, 1 Hz. Shows whether the
-    // keyboard fallback port is active and whether SDL sees arrows / A keys.
     {
         static const bool s_inputProbe = [] {
             const char* e = std::getenv("MCLA_INPUT_PROBE");
@@ -1817,7 +1696,7 @@ void XamInputPoll()
     }
     if (!g_pads[kKeyboardFallbackPort].pad || TempInputOnly())
     {
-        // b-3: feed keystroke edges from the host keyboard path into the keystroke queue.
+
         static int s_ksEnabled = -2;
         if (s_ksEnabled == -2) {
             const char* e = std::getenv("MCLA_KEYSTROKE_QUEUE");
@@ -1833,6 +1712,7 @@ void XamInputPoll()
                     const bool physicalDown = k && static_cast<int>(kKeyMappings[i].scancode) < nkeys
                         ? k[kKeyMappings[i].scancode] : false;
                     const bool down = physicalDown ||
+                                      CmdKeyDown(SDL_GetKeyFromScancode(kKeyMappings[i].scancode, SDL_KMOD_NONE, false)) ||
                                       (kKeyMappings[i].scancode == SDL_SCANCODE_RETURN && AutoEnterDown()) ||
                                       (kKeyMappings[i].scancode == SDL_SCANCODE_DOWN && AutoKeyDown(true));
                     if (down != s_prevKeyState[i]) {
@@ -1840,7 +1720,7 @@ void XamInputPoll()
                         XAMINPUT_KEYSTROKE_HOST ks{};
                         ks.vk = kKeyMappings[i].vk;
                         ks.unicode = 0;
-                        ks.flags = down ? 0x0001u : 0x0002u; // KEYDOWN / KEYUP
+                        ks.flags = down ? 0x0001u : 0x0002u;
                         ks.user_index = 0;
                         ks.hid_code = 0;
                         XamInputKeystrokeEnqueue(ks);
@@ -1860,10 +1740,6 @@ uint32_t XamInputPortCount()
     return kNumPorts;
 }
 
-// The port map, for anything that needs to tell the title (or a native UI)
-// which physical controller ended up on which guest port. Returns true only
-// for a real device; the keyboard fallback reports false with a name, so a
-// caller can still render "port 0: <host keyboard fallback>".
 bool XamInputPortDevice(uint32_t port, char* outName, size_t cap, uint32_t* pInstance)
 {
     if (port >= kNumPorts)
@@ -1889,14 +1765,8 @@ uint32_t XamInputGetCapabilities(uint32_t userIndex, uint32_t flags, XAMINPUT_CA
     static std::atomic<uint32_t> s_calls{0};
     const uint32_t n = s_calls.fetch_add(1) + 1;
 
-    // `unk` is the leading word the Ex variant carries and the non-Ex one does
-    // not; Xenia's entry point ignores it (xam_input.cc:65-84) and so does this
-    // F-804: arity corrected to match the guest (3 args, not 4).
-
-
     if (!caps)
-        return STATUS_INVALID_PARAMETER;   // Xenia returns X_ERROR_BAD_ARGUMENTS
-                                           // here (xam_input.cc:45-47)
+        return STATUS_INVALID_PARAMETER;
 
     if (!GuestRangeOk(caps, sizeof(XAMINPUT_CAPABILITIES)))
     {
@@ -1906,17 +1776,13 @@ uint32_t XamInputGetCapabilities(uint32_t userIndex, uint32_t flags, XAMINPUT_CA
     }
 
     uint32_t port = kNumPorts;
-    if (!ResolvePort(userIndex, flags, /*honourFlagByte*/ true, port))
+    if (!ResolvePort(userIndex, flags,  true, port))
         return kXErrorDeviceNotConnected;
 
     const PortSnapshot s = ReadPort(port);
     if (s.source == PadSource::None)
     {
-        // Pre-F-609 this returned success with a zeroed struct for every port
-        // including 1..3 and including ports that do not exist, so a title
-        // could not tell "no pad" from "pad at rest" (pre-fix
-        // src/kernel/xam.cpp:248-259). The struct is left untouched, exactly as
-        // on the GetState path.
+
         if (n <= 8 || (n % 200) == 0)
             MCLA_LOG_INFO("XamInputGetCapabilities[{}] ui={:08X} flags={:08X} port={} "
                           "DEVICE_NOT_CONNECTED (nothing open on that bay)",
@@ -1926,9 +1792,7 @@ uint32_t XamInputGetCapabilities(uint32_t userIndex, uint32_t flags, XAMINPUT_CA
 
     caps->Type    = XAMINPUT_DEVTYPE_GAMEPAD;
     caps->SubType = XAMINPUT_DEVSUBTYPE_GAMEPAD;
-    // dwFlags: a wired 360 pad reports 0. There is no guest-visible name for
-    // "has an LED ring", so it stays 0 rather than inventing a capability bit
-    // the kInput contract never defined.
+
     caps->Flags   = 0;
     caps->Gamepad.wButtons     = Bswap16(s.buttons);
     caps->Gamepad.bLeftTrigger  = s.ltrigger;
@@ -1938,9 +1802,6 @@ uint32_t XamInputGetCapabilities(uint32_t userIndex, uint32_t flags, XAMINPUT_CA
     caps->Gamepad.sThumbRX      = Bswap16s(s.rx);
     caps->Gamepad.sThumbRY      = Bswap16s(s.ry);
 
-    // On real hardware Gamepad and Vibration are the *current* state, not a
-    // capability list, so Vibration mirrors the motor speeds this port was
-    // last driven with instead of a hardcoded zero pair.
     const uint32_t last = g_rumbleReq[port].load(std::memory_order_relaxed);
     caps->Vibration.wLeftMotorSpeed  = Bswap16(static_cast<uint16_t>(last & 0xFFFFu));
     caps->Vibration.wRightMotorSpeed = Bswap16(static_cast<uint16_t>(last >> 16));
@@ -1973,18 +1834,13 @@ uint32_t XamInputGetState(uint32_t userIndex, uint32_t flags, XAMINPUT_STATE* st
                            callCount, userIndex, flags,
                            static_cast<uint32_t>(reinterpret_cast<uintptr_t>(state)));
     }
-    // TEMP-EC9C: post-load frame loop reads global 0x8286EC9C (object made by
-    // sub_822C7930) without a null check; print it ~every 150 polls.
+
     if (callCount == 1 || (callCount % 150) == 0) {
         uint32_t g = 0xFFFFFFFFu;
         const bool okg = mcla::kernel::GuestMemoryHeap::Instance().ReadU32BE(0x8286EC9Cu, &g);
         MCLA_LOG_ERROR("TEMP-EC9C poll={} u32[8286EC9C]={:08X} ok={}", callCount, g, okg ? 1 : 0);
     }
 
-    // TEMP-DRIVE (opt-in MCLA_TEMP_DRIVE=1, INPUT agent): what the GUEST made of our packets. Every 150 polls print
-    // pad0's guest-side fields (sub_82614D30 writes them: +8 button mask, +44 connected, +20 LT raw, +21 RT raw),
-    // the per-player flag words read by sub_822A2370 (0x8288EDC4+4*k) and key table idx 17 (W) / 31 (S).
-    // Read-only, checked helper; remove after one race boot.
     static const bool s_driveOn = [] { const char* e = std::getenv("MCLA_TEMP_DRIVE"); return e && e[0] == '1'; }();
     if (s_driveOn && (callCount % 150) == 0) {
         auto& h = mcla::kernel::GuestMemoryHeap::Instance();
@@ -1999,13 +1855,6 @@ uint32_t XamInputGetState(uint32_t userIndex, uint32_t flags, XAMINPUT_STATE* st
                        callCount, p8, p20, p44, kidx, kt, f0, f1, a550c, a5518);
     }
 
-    // TEMP-DRIVE2 (opt-in MCLA_TEMP_DRIVE2=1): ~1 s cadence. Gates on the guest car-input path:
-    //  sub_822A2988 (per-frame controls update) blocks input when G+4!=0 && G+10==0 (G=u32[828CCEA0]) or the
-    //  v10 test fails (u32[82874374]+568 obj / u32[828CCFC4]+76 bits 0x80|0x40); sub_822A2988 zeroes
-    //  throttle/brake when G+6!=0. Bindings: sub_822A4BB8 reads rows (type,code) at u32[8287438C+4*port]+8*ctl;
-    //  rows come from mcControlConfigMgr (u32[828CD0EC]; +4 array of 608-byte schemes, +8 count) built by
-    //  sub_82397BC0 from tune/controller/xenon_controls.maps. Controls object C = u32[player+896],
-    //  player = u32[u32[82874374]+4*2] (or +4*34): C+12 throttle f32, +16 brake f32, +84 steer f32.
     static const bool s_drive2On = [] { const char* e = std::getenv("MCLA_TEMP_DRIVE2"); return e && e[0] == '1'; }();
     if (s_drive2On) {
         static auto s_last = std::chrono::steady_clock::time_point{};
@@ -2025,7 +1874,7 @@ uint32_t XamInputGetState(uint32_t userIndex, uint32_t flags, XAMINPUT_STATE* st
             MCLA_LOG_ERROR("TEMP-DRIVE2 bind0 rows(type,code) 0:{:X},{:X} 1:{:X},{:X} 2:{:X},{:X} 3:{:X},{:X} 6:{:X},{:X} 7:{:X},{:X}",
                            U32(b0), U32(b0 + 4), U32(b0 + 8), U32(b0 + 12), U32(b0 + 16), U32(b0 + 20),
                            U32(b0 + 24), U32(b0 + 28), U32(b0 + 48), U32(b0 + 52), U32(b0 + 56), U32(b0 + 60));
-            const uint32_t tbl = U32(U32(0x8288E5ACu)); // player-state obj of idx 0
+            const uint32_t tbl = U32(U32(0x8288E5ACu));
             MCLA_LOG_ERROR("TEMP-DRIVE2 optflag(table[(pl+12)+297])={:08X}", U32(0x8288E920u + 4u * (U32(tbl + 12) + 297u)));
             for (uint32_t slot : {2u, 34u}) {
                 const uint32_t pl = U32(p374 + 4u * slot), C = U32(pl + 896);
@@ -2050,13 +1899,6 @@ uint32_t XamInputGetState(uint32_t userIndex, uint32_t flags, XAMINPUT_STATE* st
         }
     }
 
-    // TEMP-VEH (opt-in MCLA_TEMP_VEH=1; MCLA_TEMP_VEHFIX=1 adds a one-shot diagnostic write): ~1 s, read-only probe of
-    // the vehicle behind the controls object C (u32[pl+896]). Chain (all measured from IDA/raw words):
-    //  C+72=W (sub_822A2988 a1+72); W+8=V (vehicle, base vtbl off_8207D214, ctor sub_82558040); W+16=R (racer; R+1928 =
-    //  state, init 4 at sub_8234DE50:+0x?; <4 = countdown); V+16=D (D+46 u16 = GEAR, 0 = neutral); V+20=T (drivetrain);
-    //  V+128 = physics inst; V+288 = position row; V+224 = speed. sub_822A1058 copies C+24/12/16/20/28 -> V+132/136/140/144/148
-    //  and sub_8232EA78 (per-frame vehicle input stage) recopies them then: V+592&1 or racer state<4 => throttle 0 / brake 1;
-    //  gear (D+46)==0 && state>=4 => V+136 forced 0.0 (sub_8232EA78 LABEL_65, `else V+136 = 0.0`).
     static const bool s_vehOn = [] { const char* e = std::getenv("MCLA_TEMP_VEH"); return e && e[0] == '1'; }();
     static const bool s_vehFix = [] { const char* e = std::getenv("MCLA_TEMP_VEHFIX"); return e && e[0] == '1'; }();
     if (s_vehOn || s_vehFix) {
@@ -2099,7 +1941,7 @@ uint32_t XamInputGetState(uint32_t userIndex, uint32_t flags, XAMINPUT_STATE* st
                                    F32(Wh + 16), F32(Wh + 20), F32(Wh + 24), F32(Wh + 28), F32(Wh + 32), F32(Wh + 36), F32(Wh + 40),
                                    F32(Wh + 44), U8(Wh + 32));
                 }
-                {   // TEMP-VEH E/F: is the object the guest reads (sub_8232EA78:23-30) the same C? body kinematics, sim gates.
+                {
                     static float s_px = 0, s_py = 0, s_pz = 0;
                     const float px = F32(V + 288), py = F32(V + 292), pz = F32(V + 296);
                     const float dpos = std::sqrt((px - s_px) * (px - s_px) + (py - s_py) * (py - s_py) + (pz - s_pz) * (pz - s_pz));
@@ -2114,8 +1956,7 @@ uint32_t XamInputGetState(uint32_t userIndex, uint32_t flags, XAMINPUT_STATE* st
                                    U32(Wh0), U32(Wh0 + 12), F32(0x827D7508u), U32(0x8288E614u), U32(0x8288E6F0u), (int)U32(R + 1928),
                                    (unsigned)U16(D + 46), U32(V + 592));
                 }
-                // MCLA_TEMP_CARS2_VEH=1: wheel drive chain. sub_82565320 (wheel+480 = tune[+116]*wheel[+428]*wheel[+420]*a2) is what turns
-                // throttle into drive force; sub_825652B8 fills wheel+480/+492 from +484/+488. E[+24..] = driven wheels, count E+20.
+
                 static const bool s_c2 = [] { const char* e = std::getenv("MCLA_TEMP_CARS2_VEH"); return e && e[0] == '1'; }();
                 if (s_c2) {
                     for (uint32_t i = 0; i < wn && i < 4; ++i) {
@@ -2130,8 +1971,7 @@ uint32_t XamInputGetState(uint32_t userIndex, uint32_t flags, XAMINPUT_STATE* st
                                    F32(V + 224), (unsigned)U16(V + 576), F32(V + 584), F32(D + 72), F32(D + 76), F32(D + 80),
                                    F32(T + 216), F32(T + 220), F32(T + 224), F32(T + 228));
                 }
-                // Diagnostic write (MCLA_TEMP_VEHFIX=1): game thread races us for one u16; test-only. Racing state (>=4) with
-                // gear 0 makes sub_8232EA78 zero V+136 every frame, and the auto-box cannot leave neutral without throttle.
+
                 if (s_vehFix && D && U16(D + 46) == 0 && F32(C + 12) > 0.1f && (int)U32(R + 1928) >= 4) {
                     static int s_n = 0;
                     const bool wr = h.WriteU16BE(D + 46, 1);
@@ -2143,14 +1983,6 @@ uint32_t XamInputGetState(uint32_t userIndex, uint32_t flags, XAMINPUT_STATE* st
         }
     }
 
-    // A NULL state pointer is upstream's documented probe case: "Games call
-    // this with a NULL state ptr, probably as a query"
-    // (.research/xenia/src/xenia/kernel/xam/xam_input.cc:91). It is answered
-    // here with 0 = ERROR_SUCCESS and nothing written - NOT an error code,
-    // and deliberately answered before the port is resolved: the probe asks
-    // whether the subsystem exists, not whether a pad is plugged in.
-    // X_ERROR_EMPTY is 0x10D2 and X_ERROR_DEVICE_NOT_CONNECTED is 0x48F
-    // (.research/xenia/src/xenia/xbox.h:86,100,106).
     if (!state) {
         MCLA_LOG_INFO("XINPUT-DEBUG: XamInputGetState probe (NULL state) ui={:08X} flags={:08X}", userIndex, flags);
         return 0;
@@ -2164,33 +1996,19 @@ uint32_t XamInputGetState(uint32_t userIndex, uint32_t flags, XAMINPUT_STATE* st
     }
 
     uint32_t port = kNumPorts;
-    if (!ResolvePort(userIndex, flags, /*honourFlagByte*/ true, port))
+    if (!ResolvePort(userIndex, flags,  true, port))
         return kXErrorDeviceNotConnected;
 
     const PortSnapshot s = ReadPort(port);
     if (s.source == PadSource::None)
     {
-        // Per-port honesty (F-609). Pre-F-609 every port - 0, 1, 2, 3 and
-        // ports that do not exist - returned ERROR_SUCCESS carrying an
-        // identical keyboard state, so a title that queries one specific
-        // player slot could not distinguish a phantom pad from a real one and
-        // could not implement "press A to continue". Ports with nothing
-        // behind them now answer 0x48F and leave the overlay untouched, which
-        // is what a retail Xbox 360 answers for an empty controller bay.
+
         if (callCount <= 8 || (callCount % 2000) == 0)
             MCLA_LOG_INFO("XamInputGetState[{}] port={} DEVICE_NOT_CONNECTED "
                           "(nothing open on that bay)", callCount, port);
         return kXErrorDeviceNotConnected;
     }
 
-    // Guest is big-endian PPC and `state` is a host view of guest RAM, so
-    // store the multi-byte fields swapped. dwPacketNumber comes from the
-    // main-thread snapshot, never from reading back the overlay: the pre-fix
-    // code incremented whatever uninitialised host word the caller's buffer
-    // happened to hold (pre-fix src/kernel/xam.cpp:314), so the first poll
-    // after boot reported a packet number built out of stack garbage. The
-    // snapshot counter is seeded to 1 and then only ever increases on this
-    // port.
     state->dwPacketNumber          = Bswap32(s.packet);
     state->Gamepad.wButtons        = Bswap16(s.buttons);
     state->Gamepad.bLeftTrigger    = s.ltrigger;
@@ -2200,9 +2018,6 @@ uint32_t XamInputGetState(uint32_t userIndex, uint32_t flags, XAMINPUT_STATE* st
     state->Gamepad.sThumbRX        = Bswap16s(s.rx);
     state->Gamepad.sThumbRY        = Bswap16s(s.ry);
 
-    // TEMP input-path proof for unattended driving: print only trigger transitions
-    // (and a sparse heartbeat) so a held throttle can be traced through the guest
-    // poll instead of inferring delivery from the main-thread override log.
     static const bool s_inputStateLog = [] {
         const char* e = std::getenv("MCLA_INPUT_STATE_LOG");
         return e && e[0] == '1';
@@ -2239,10 +2054,7 @@ uint32_t XamInputGetState(uint32_t userIndex, uint32_t flags, XAMINPUT_STATE* st
 
     if (callCount <= 8 || (callCount % 2000) == 0)
     {
-        // ui/flags are printed raw so a soak can prove the Xenia flag decode
-        // above is not silently rejecting this title's queries - it was
-        // ignored outright before F-609, so there is no prior measurement of
-        // what this guest actually passes in the flags slot.
+
         MCLA_LOG_INFO("XamInputGetState[{}] ui={:08X} flags={:08X} port={} src={} packet={} "
                       "buttons={:04X} lt={} rt={} lx={} ly={} rx={} ry={}{}",
                       callCount, userIndex, flags, port,
@@ -2252,7 +2064,7 @@ uint32_t XamInputGetState(uint32_t userIndex, uint32_t flags, XAMINPUT_STATE* st
                       s.source == PadSource::Keyboard ? " KBD_FALLBACK" : "");
     }
 
-    return 0; // ERROR_SUCCESS
+    return 0;
 }
 
 uint32_t XamInputSetState(uint32_t userIndex, uint32_t flags, XAMINPUT_VIBRATION* vibration)
@@ -2260,10 +2072,8 @@ uint32_t XamInputSetState(uint32_t userIndex, uint32_t flags, XAMINPUT_VIBRATION
     static std::atomic<uint32_t> s_calls{0};
     const uint32_t n = s_calls.fetch_add(1) + 1;
 
-    // Pre-F-609 this was a bare `return 0`: motor commands were accepted and
-    // dropped, so no rumble ever reached a controller.
     uint32_t port = kNumPorts;
-    if (!ResolvePort(userIndex, flags, /*honourFlagByte*/ false, port))
+    if (!ResolvePort(userIndex, flags,  false, port))
         return kXErrorDeviceNotConnected;
 
     if (!vibration)
@@ -2276,9 +2086,6 @@ uint32_t XamInputSetState(uint32_t userIndex, uint32_t flags, XAMINPUT_VIBRATION
         return STATUS_INVALID_PARAMETER;
     }
 
-    // Guest RAM is big-endian, so the motor speeds are read back through the
-    // checked, endian-explicit helper (src/kernel/memory.h:96) rather than
-    // trusting the little-endian host view of the same bytes.
     const uint32_t guestVA = mcla::kernel::g_memory.MapVirtual(vibration);
     uint16_t left = 0, right = 0;
     mcla::kernel::GuestMemoryHeap& heap = mcla::kernel::GuestMemoryHeap::Instance();
@@ -2289,11 +2096,6 @@ uint32_t XamInputSetState(uint32_t userIndex, uint32_t flags, XAMINPUT_VIBRATION
         return STATUS_INVALID_PARAMETER;
     }
 
-    // Wave 3 (§2.2): mcla_vibration off forces BOTH motors to zero. The zeros
-    // are still queued below, which also stops a motor that is already spinning
-    // when the CVar is toggled off mid-drive (XamInputPoll calls
-    // SDL_RumbleGamepad unconditionally at xam.cpp:1451). No new guest hook:
-    // every rumble source funnels through this export.
     if (!MCLA_CVAR_GET_BOOL(mcla_vibration))
     {
         if (n <= 8 || (n % 500) == 0)
@@ -2306,9 +2108,7 @@ uint32_t XamInputSetState(uint32_t userIndex, uint32_t flags, XAMINPUT_VIBRATION
     const PortSnapshot s = ReadPort(port);
     if (s.source != PadSource::Gamepad)
     {
-        // A keyboard-fallback port accepts and drops the command: the zeros it
-        // advertises are honest, because there are no motors there. A port
-        // with nothing at all behind it is a hard device error.
+
         if (s.source == PadSource::Keyboard)
         {
             if (n <= 8 || (n % 500) == 0)
@@ -2319,10 +2119,6 @@ uint32_t XamInputSetState(uint32_t userIndex, uint32_t flags, XAMINPUT_VIBRATION
         return kXErrorDeviceNotConnected;
     }
 
-    // Hand the request to the main thread rather than calling SDL here: the
-    // SDL_Gamepad* it would use is main-thread-owned and can be closed by an
-    // unplug at any moment. One main-loop tick of latency is irrelevant next
-    // to a real pad's motor spin-up.
     g_rumbleReq[port].store(static_cast<uint32_t>(left) | (static_cast<uint32_t>(right) << 16),
                             std::memory_order_relaxed);
     g_rumblePending[port].store(true, std::memory_order_release);
@@ -2334,26 +2130,6 @@ uint32_t XamInputSetState(uint32_t userIndex, uint32_t flags, XAMINPUT_VIBRATION
     return 0;
 }
 
-// ---------------------------------------------------------------------------
-// XamInputGetUserVibrationLevel -- xam.xex ordinal 442 (F-952, 2026-11-15).
-//
-// WHY IT EXISTS HERE. build/v2.log: the guest resolves this at boot through its
-// own runtime resolver (sub_8275C7B8, lr=8275C7F8 in the XEX-GPA rows) and the
-// host answered 0xC0000263 X_STATUS_DRIVER_ENTRYPOINT_NOT_FOUND, so the
-// resolved pointer stayed 0 and the guest skipped the call. The console's
-// export table names ordinal 0x1BA (xam_table.inc:239); its signature is the
-// XAM one, (dwUserIndex, dwFlags, XAMINPUT_VIBRATION*), the same out struct
-// XamInputSetState takes as input.
-//
-// WHAT IT REPORTS. The motor speeds this port was last driven with - the same
-// g_rumbleReq word XamInputGetCapabilities already mirrors into its Vibration
-// field (xam.cpp:1399-1401), i.e. what the host actually commanded, not a
-// fabricated value. A port with nothing behind it is DEVICE_NOT_CONNECTED,
-// exactly like GetState/GetCapabilities/SetState.
-//
-// FALSIFIER: one XEX-GPA-THUNK row for ordinal 442, then a
-// XINPUT-VIBLEVEL row naming the port and the two speeds; the guest's resolved
-// pointer must be non-zero. If the guest never calls it, no row appears.
 uint32_t XamInputGetUserVibrationLevel(uint32_t userIndex, uint32_t flags,
                                        XAMINPUT_VIBRATION* vibration)
 {
@@ -2361,7 +2137,7 @@ uint32_t XamInputGetUserVibrationLevel(uint32_t userIndex, uint32_t flags,
     const uint32_t n = s_calls.fetch_add(1) + 1;
 
     uint32_t port = kNumPorts;
-    if (!ResolvePort(userIndex, flags, /*honourFlagByte*/ true, port))
+    if (!ResolvePort(userIndex, flags,  true, port))
         return kXErrorDeviceNotConnected;
 
     if (!vibration)
@@ -2389,8 +2165,6 @@ uint32_t XamInputGetUserVibrationLevel(uint32_t userIndex, uint32_t flags,
     const uint16_t left = static_cast<uint16_t>(level & 0xFFFFu);
     const uint16_t right = static_cast<uint16_t>(level >> 16);
 
-    // Guest RAM is big-endian: write through the checked helper, never through
-    // the host view of the struct (the same rule XamInputSetState reads under).
     const uint32_t guestVA = mcla::kernel::g_memory.MapVirtual(vibration);
     mcla::kernel::GuestMemoryHeap& heap = mcla::kernel::GuestMemoryHeap::Instance();
     if (!heap.WriteU16BE(guestVA, left) || !heap.WriteU16BE(guestVA + 2, right))
@@ -2410,17 +2184,6 @@ uint32_t XamInputGetUserVibrationLevel(uint32_t userIndex, uint32_t flags,
     return 0;
 }
 
-// ---------------------------------------------------------------------------
-// XamUserGetDeviceContext -- xam.xex ordinal 520 (F-952, 2026-11-15).
-//
-// Reference behaviour, measured in .research/xenia/src/xenia/kernel/xam/
-// xam_input.cc:182-195 (DECLARE_XAM_EXPORT1(..., kStub)): the out word is
-// zeroed on BOTH paths, user 0 (or 0xFF = "any user") answers X_E_SUCCESS and
-// every other index answers X_E_DEVICE_NOT_CONNECTED. The guest masks the
-// result, so a success with 0 is what a title without a camera/device expects.
-//
-// FALSIFIER: one XEX-GPA-THUNK row for ordinal 520 and, on the guest's call, a
-// XAMUSER-DEVCTX row; the out word in guest memory must read 0 afterwards.
 uint32_t XamUserGetDeviceContext(uint32_t userIndex, uint32_t unk,
                                  uint32_t* outDeviceContext)
 {

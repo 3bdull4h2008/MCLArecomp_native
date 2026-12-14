@@ -15,7 +15,6 @@ const char* ResourceKindName(ResourceKind kind) {
     }
 }
 
-// FNV-1a 64-bit over sizeof(ResourceKey) raw bytes: all fields + 3 padding bytes.
 uint64_t HashResourceKey(const ResourceKey& key) {
     uint64_t h = 14695981039346656037ULL;
     const uint64_t prime = 1099511628211ULL;
@@ -42,7 +41,7 @@ ResourceEntry& ResourceCache::Insert(const ResourceKey& key, const ResourceEntry
         it->second = entry;
         return it->second;
     }
-    // Evict oldest if at capacity.
+
     if (order_.size() >= maxEntries_ && !order_.empty()) {
         const ResourceKey& oldest = order_.front();
         map_.erase(oldest);
@@ -86,7 +85,7 @@ TextureLayout ComputeTextureLayout(uint32_t xenosFormat, uint32_t width,
     layout.bytesPerBlock = GetTextureBytesPerBlock(xenosFormat);
     if (layout.bytesPerBlock == 0 || (layout.bytesPerBlock & (layout.bytesPerBlock - 1)) != 0 ||
         layout.bytesPerBlock > 64) {
-        return layout;  // non-power-of-two bpb not addressable by tiled math
+        return layout;
     }
     layout.bpbLog2 = 31 - uint32_t(__builtin_clz(layout.bytesPerBlock));
     layout.byteSize = uint32_t(uint64_t(blocksX) * blocksY * layout.bytesPerBlock);
@@ -94,15 +93,11 @@ TextureLayout ComputeTextureLayout(uint32_t xenosFormat, uint32_t width,
     return layout;
 }
 
-// ---------------------------------------------------------------------------
-// Content hash + LRU texture cache
-// ---------------------------------------------------------------------------
-
 uint64_t HashTextureContent(const uint8_t* data, size_t size) {
     uint64_t h = 14695981039346656037ull;
     const uint64_t prime = 1099511628211ull;
-    if (!data) return h;  // a null payload hashes to the FNV offset basis
-    // 8 bytes per step (was 1): this ran twice per texture per draw on the render thread.
+    if (!data) return h;
+
     size_t i = 0;
     for (; i + 8 <= size; i += 8) {
         uint64_t w;
@@ -114,7 +109,7 @@ uint64_t HashTextureContent(const uint8_t* data, size_t size) {
         h ^= uint64_t(data[i]);
         h *= prime;
     }
-    // Fold the length in so a payload and its own prefix cannot collide.
+
     h ^= uint64_t(size);
     h *= prime;
     return h;
@@ -123,10 +118,7 @@ uint64_t HashTextureContent(const uint8_t* data, size_t size) {
 uint64_t HashTextureCacheKey(const TextureCacheKey& key) {
     uint64_t h = 14695981039346656037ull;
     const uint64_t prime = 1099511628211ull;
-    // Explicit field list, NOT a raw-byte hash: TextureCacheKey has padding and
-    // the padding would be uninitialised-by-accident. ResourceCache's
-    // HashResourceKey does hash raw bytes (resource_cache.cpp:18-27) which is
-    // only safe there because that struct's initialisers zero the padding.
+
     auto mix = [&h](uint64_t v) {
         for (int i = 0; i < 8; ++i) {
             h ^= (v >> (i * 8)) & 0xFFull;
@@ -160,9 +152,7 @@ TextureCache::TextureCache(std::size_t maxEntries, uint64_t softBytes, uint64_t 
     stats_.residentBytes = 0;
 }
 
-// Move `it` to the most-recently-used end. O(1): lru_.splice keeps the node.
 void TextureCache::Touch(typename TextureCache::List::iterator it) {
-    it->entry.lastUseSerial = ++useSerial_;
     lru_.splice(lru_.begin(), lru_, it);
 }
 
@@ -179,9 +169,7 @@ bool TextureCache::Find(const TextureCacheKey& key, TextureCacheEntry& out,
     stats_.misses++;
     out = TextureCacheEntry{};
     if (evict) evict->clear();
-    // Would this key alone bust the hard budget? Then refuse the upload rather
-    // than flush the whole cache for something that still will not fit. The
-    // caller sees residency == Absent and gives up; nothing is evicted.
+
     const uint64_t incoming = key.payloadBytes ? key.payloadBytes : 1ull;
     if (residentBytes_ + incoming > hardBytes_) {
         stats_.budgetRejects++;
@@ -201,25 +189,16 @@ std::vector<TextureCache::EvictedTexture> TextureCache::Insert(const TextureCach
     } else {
         lru_.push_front(Node{key, entry});
         auto ins = lru_.begin();
-        ins->entry.lastUseSerial = ++useSerial_;
         map_.emplace(key, ins);
         residentBytes_ += entry.residentBytes;
     }
     stats_.uploads++;
-    // Evict from the back until both caps hold. Pinned and in-flight entries
-    // are counted as skips and left alone: releasing one would pull a live
-    // resource out from under a recorded command list.
-    // Evict from the tail until both caps hold. Pinned and in-flight entries are
-    // SKIPPED, not a stopping condition: the entry cap is a hard count, and
-    // stopping at the first live tail would let the cache grow past its own
-    // bound every time a live entry happened to be the oldest. The walk is
-    // bounded by the number of live entries (a victim is always erased, so the
-    // loop makes progress), which is why this cannot spin.
+
     const auto evictOldest = [&]() -> bool {
         for (auto it = std::prev(lru_.end()); it != lru_.begin();) {
             if (it->entry.residency == TextureResidency::Pinned || it->entry.inFlight) {
                 stats_.pinnedSkips++;
-                if (it == lru_.begin()) return false;  // everything left is live
+                if (it == lru_.begin()) return false;
                 --it;
                 continue;
             }
@@ -230,7 +209,7 @@ std::vector<TextureCache::EvictedTexture> TextureCache::Insert(const TextureCach
             it = lru_.erase(it);
             return true;
         }
-        return false;  // a single entry: never empty the cache to satisfy a cap
+        return false;
     };
     while (lru_.size() > maxEntries_ && lru_.size() > 1) {
         if (!evictOldest()) break;
@@ -243,65 +222,6 @@ std::vector<TextureCache::EvictedTexture> TextureCache::Insert(const TextureCach
     return stillToRelease;
 }
 
-bool TextureCache::Erase(const TextureCacheKey& key) {
-    auto it = map_.find(key);
-    if (it == map_.end()) return false;
-    residentBytes_ -= it->second->entry.residentBytes;
-    lru_.erase(it->second);
-    map_.erase(it);
-    stats_.entries = map_.size();
-    stats_.residentBytes = residentBytes_;
-    return true;
-}
-
-void TextureCache::SetInFlight(const TextureCacheKey& key, bool inFlight) {
-    auto it = map_.find(key);
-    if (it == map_.end()) return;
-    it->second->entry.inFlight = inFlight;
-}
-
-void TextureCache::SetResidency(const TextureCacheKey& key, TextureResidency residency) {
-    auto it = map_.find(key);
-    if (it == map_.end()) return;
-    it->second->entry.residency = residency;
-}
-
-std::size_t TextureCache::InvalidateAddress(uint32_t guestAddress) {
-    std::size_t dropped = 0;
-    for (auto it = lru_.begin(); it != lru_.end();) {
-        if (it->key.guestAddress == guestAddress) {
-            residentBytes_ -= it->entry.residentBytes;
-            map_.erase(it->key);
-            it = lru_.erase(it);
-            ++dropped;
-        } else {
-            ++it;
-        }
-    }
-    stats_.invalidations += dropped;
-    stats_.entries = map_.size();
-    stats_.residentBytes = residentBytes_;
-    return dropped;
-}
-
-std::size_t TextureCache::InvalidateStale(uint32_t guestAddress, uint64_t currentVersion) {
-    std::size_t dropped = 0;
-    for (auto it = lru_.begin(); it != lru_.end();) {
-        if (it->key.guestAddress == guestAddress && it->key.dataVersion != currentVersion) {
-            residentBytes_ -= it->entry.residentBytes;
-            map_.erase(it->key);
-            it = lru_.erase(it);
-            ++dropped;
-        } else {
-            ++it;
-        }
-    }
-    stats_.invalidations += dropped;
-    stats_.entries = map_.size();
-    stats_.residentBytes = residentBytes_;
-    return dropped;
-}
-
 void TextureCache::Clear() {
     lru_.clear();
     map_.clear();
@@ -310,15 +230,4 @@ void TextureCache::Clear() {
     stats_.residentBytes = 0;
 }
 
-void TextureCache::NotifySubmitted(uint64_t serial) {
-    submittedSerial_ = serial;
-    // Anything older than the last submitted serial can no longer be
-    // referenced by a pending command list, so it stops being eviction-exempt.
-    for (auto& kv : map_) {
-        if (kv.second->entry.inFlight && kv.second->entry.lastUseSerial <= submittedSerial_) {
-            kv.second->entry.inFlight = false;
-        }
-    }
 }
-
-} // namespace mcla::native

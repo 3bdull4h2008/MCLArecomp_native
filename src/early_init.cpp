@@ -2,9 +2,19 @@
 #include <cstdio>
 #include <signal.h>
 #include <windows.h>
-#include <timeapi.h>  // T43.18: timeBeginPeriod, process-scope 1 ms granularity
+#include <timeapi.h>
+
+extern "C" uintptr_t g_mclaMemWindowBase;
+extern "C" unsigned long g_mclaMemWindowBranch;
+extern "C" unsigned long g_mclaMemWindowState;
+extern "C" unsigned long g_mclaMemWindowProtect;
 
 static LONG WINAPI EarlyVeh(EXCEPTION_POINTERS* ep) {
+    const DWORD code = ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0u;
+    if (code == 0x406D1388u || code == 0xE06D7363u || code == 0x40010006u || code == 0x4001000Au ||
+        code == 0x4001000Bu) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     FILE* f = nullptr;
     fopen_s(&f, "crash_log_early.txt", "w");
     if (f) {
@@ -14,10 +24,13 @@ static LONG WINAPI EarlyVeh(EXCEPTION_POINTERS* ep) {
         for (ULONG i = 0; i < ep->ExceptionRecord->NumberParameters && i < 15; i++) {
             fprintf(f, "  param[%lu] = 0x%llX\n", i, ep->ExceptionRecord->ExceptionInformation[i]);
         }
+        {
+            fprintf(f, "  mem_window base=0x%llX branch=%lu state=0x%lX protect=0x%lX\n",
+                    (unsigned long long)g_mclaMemWindowBase, g_mclaMemWindowBranch,
+                    g_mclaMemWindowState, g_mclaMemWindowProtect);
+        }
         if (ep->ContextRecord) {
-            // 2026-11-10: the raw RIP is useless without the module base, which
-            // moves under ASLR. Print the RVA so tools/host_rva_resolve.py can
-            // name the owner from build/mcla.map.
+
             const uintptr_t modBase = (uintptr_t)GetModuleHandle(nullptr);
             const uintptr_t rip = (uintptr_t)ep->ContextRecord->Rip;
             fprintf(f, "RIP=0x%llX RSP=0x%llX\n",
@@ -25,7 +38,7 @@ static LONG WINAPI EarlyVeh(EXCEPTION_POINTERS* ep) {
             fprintf(f, "  module_base=0x%llX rva=0x%llX tid=%lu\n",
                     (unsigned long long)modBase,
                     (unsigned long long)(rip - modBase), GetCurrentThreadId());
-            // Caller chain, resolved to RVAs so build/mcla.map names each frame.
+
             void* frames[24];
             const USHORT nf = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
             for (USHORT i = 0; i < nf; ++i) {
@@ -52,12 +65,7 @@ struct EarlyCrashInit {
         _set_invalid_parameter_handler(EarlyInvalidParam);
         signal(SIGABRT, EarlyAbortSignal);
         AddVectoredExceptionHandler(1, EarlyVeh);
-        // T43.18 (2026-10-13, taken from LARecomp's pacing notes): process
-        // timer granularity to 1 ms for the life of the process. Windows
-        // defaults to ~15.6 ms, which turns every short host sleep (the 1 ms
-        // semaphore poll slices, vsync pacing) into a 15 ms stall. Host-only
-        // (winmm.lib, already linked); no guest behavior changes. Never
-        // paired with timeEndPeriod: the requirement outlives every scope.
+
         timeBeginPeriod(1);
     }
 } g_earlyCrashInit;

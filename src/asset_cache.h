@@ -1,30 +1,3 @@
-// Host-side "ready file" cache for decoded RSC5 resource bodies.
-//
-// WHY (2026-10-31). Every RSC5 member the guest opens is decoded at serve time
-// (src/xmem_lzx.h, the frame-chain rule). Since the non-UI decode was admitted
-// (RSC5-DECODE-NONUI), a boot serves thousands of members, and the same
-// container is decoded again on every open attempt -- measured in
-// build/rsc5a.log: 8,538 successful decodes for 2,845 DISTINCT members.
-//
-// WHAT THIS IS. A cache of the DECODED BODY, keyed by the member path ALONE
-// (owner decision 2026-10-31: path-only key, no hash of the archive). The
-// decoded body is a pure function of the container bytes, and the container is
-// fixed retail content, so a path identifies it. The blob's length is checked
-// against the container's own declared length on every load, and a mismatch is
-// a MISS (logged ASSET-CACHE-BAD), never a served body: a stale or truncated
-// file cannot reach the guest.
-//
-// WHAT IT IS NOT. Not a substitute for the container, not a guest-visible
-// allocation, and not a new source of truth: on a miss the decode runs exactly
-// as before and the result is written here for the next open. First launch is
-// therefore a self-populating pass; later launches serve from disk.
-//
-// LAYOUT.  <cache dir>/blobs/<sanitised path>.bin
-// The sanitiser is the SAME rule tools/rsc5_precache.py uses, so a cache built
-// offline is byte-identical to one built by a boot:
-//   runs of characters outside [A-Za-z0-9._-]  ->  "__"
-// The cache dir is resolved at call time, in this order:
-//   $MCLA_ASSET_CACHE  ->  <exe dir>/asset_cache  ->  build/asset_cache
 #ifndef MCLA_ASSET_CACHE_H_
 #define MCLA_ASSET_CACHE_H_
 
@@ -49,8 +22,6 @@ inline const char* DirOverride() {
   return (e && *e) ? e : nullptr;
 }
 
-// Directory the cache lives in. Resolved once (the answer cannot change during
-// a run) and created if missing.
 inline const std::string& Directory() {
   static std::string dir = []() -> std::string {
     std::string d;
@@ -82,7 +53,6 @@ inline const std::string& Directory() {
   return dir;
 }
 
-// Same rule as tools/rsc5_precache.py:sanitise().
 inline std::string Sanitise(const char* path) {
   std::string out;
   const char* p = path ? path : "";
@@ -126,8 +96,6 @@ inline void EnsureDirs() {
   MakeDir(Directory() + "\\blobs");
 }
 
-// Load a cached body. `expected` is the container's own declared length; a blob
-// of any other size is refused and reported, so the caller decodes instead.
 inline bool Load(const char* path, uint32_t expected, std::vector<uint8_t>& out,
                  bool* sizeMismatch = nullptr) {
   if (sizeMismatch)
@@ -168,8 +136,6 @@ inline bool Load(const char* path, uint32_t expected, std::vector<uint8_t>& out,
   return true;
 }
 
-// Store a decoded body. Best effort: a read-only or full disk must never affect
-// the boot, so the result is only used for the marker.
 inline bool Store(const char* path, const std::vector<uint8_t>& body) {
   if (!path || body.empty())
     return false;
@@ -217,6 +183,6 @@ inline bool Ready() {
 #endif
 }
 
-}  // namespace mcla_asset_cache
+}
 
-#endif  // MCLA_ASSET_CACHE_H_
+#endif

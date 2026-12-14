@@ -9,20 +9,36 @@ This eliminates F-023 (IDA guessing wrong function starts on the raw bin).
 
 Run INSIDE the idalib venv python (the server process must be STOPPED first
 - idalib allows only one database handle):
-  idamcp-venv/Scripts/python.exe ida_import_functions.py
+  <venv>/Scripts/python.exe tools/ida_import_functions.py
+
+Paths are derived from this file and the system temp dir, never from a home
+directory. IDA_IMAGE overrides the guest image, IDA_FUNCS_FILE the mapping file.
 """
+import os
+import tempfile
+from pathlib import Path
+
 import idapro
 import ida_auto
 import ida_funcs
 import ida_name
 import ida_kernwin
 
-FUNC_FILE = r"C:\Users\abdul\AppData\Local\Temp\opencode\ida_funcs.txt"
-INPUT = r"C:\Users\abdullah\OneDrive\Documents\mcla pc\build\cache\mcla_pe.bin"
+REPO = Path(__file__).resolve().parent.parent
+INPUT = Path(os.environ.get("IDA_IMAGE")
+             or REPO / "build" / "cache" / "mcla_pe.bin")
+FUNC_FILE = Path(os.environ.get("IDA_FUNCS_FILE")
+                 or Path(tempfile.gettempdir()) / "opencode" / "ida_funcs.txt")
 
 
 def main() -> int:
-    if idapro.open_database(INPUT, run_auto_analysis=False):
+    if not INPUT.is_file():
+        print("image not found: %s" % INPUT)
+        return 1
+    if not FUNC_FILE.is_file():
+        print("function map not found: %s" % FUNC_FILE)
+        return 1
+    if idapro.open_database(str(INPUT), run_auto_analysis=False):
         print("open failed")
         return 1
 

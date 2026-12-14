@@ -1,9 +1,5 @@
 #pragma once
 
-// P0-02 observation-only audit core. This header deliberately has no rendering
-// dependencies: classifiers are pure and the log sink is injectable so the
-// offline test can prove every verdict without creating a D3D12 device.
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -125,6 +121,7 @@ struct P0AllocatorSnapshot {
     int32_t finalHresult = 0;
     bool retried = false;
     bool fenceKnown = false;
+    bool submissionFenced = true;
     uint64_t targetFence = 0;
     uint64_t completedBefore = 0;
     bool recordingAtFinal = false;
@@ -149,6 +146,11 @@ struct P0ResolvedSnapshot {
     bool formatCompatible = true;
     bool winnerIsLastColour = true;
     bool depthFetch = false;
+    bool barrierAttempted = false;
+    bool barrierFailure = false;
+    bool orderEligible = true;
+    uint64_t drawOrder = 0;
+    uint64_t lastWriteOrder = 0;
     uint32_t fetchWidth = 0;
     uint32_t fetchHeight = 0;
     uint32_t resolvedWidth = 0;
@@ -204,6 +206,8 @@ inline Verdict ClassifyAllocator(const P0AllocatorSnapshot& snapshot) {
         return Verdict::Recovered("allocator-reset-retry-recovered", "recovered");
     if (snapshot.recordingAtFinal)
         return Verdict::Attention("command-list-recording-at-reset", "unsafe");
+    if (!snapshot.submissionFenced)
+        return Verdict::Attention("submission-not-fenced", "unsafe");
     if (!snapshot.fenceKnown || snapshot.targetFence == 0)
         return Verdict::Unknown("fence-evidence-unavailable", "fence-unknown");
     if (snapshot.completedBefore < snapshot.targetFence)
@@ -212,14 +216,20 @@ inline Verdict ClassifyAllocator(const P0AllocatorSnapshot& snapshot) {
 }
 
 inline Verdict ClassifyResolved(const P0ResolvedSnapshot& snapshot) {
+    if (snapshot.barrierAttempted)
+        return snapshot.barrierFailure
+            ? Verdict::Attention("resolve-barrier-failed", "barrier-failed")
+            : Verdict::Ok("resolve-barrier-complete", "barrier-ok");
     if (!snapshot.candidateKnown) return Verdict::Unknown("no-known-resolve-candidate", "metadata-unknown");
     if (!snapshot.metadataKnown) return Verdict::Unknown("resolve-metadata-unknown", "metadata-unknown");
     if (snapshot.frameUnderflow) return Verdict::Unknown("resolve-frame-underflow", "frame-underflow");
     if (!snapshot.selected) {
+        if (!snapshot.orderEligible) return Verdict::Ok("future-resolve-rejected", "order-rejected");
         if (snapshot.agePolicyEnabled && snapshot.ageFrames > snapshot.ageLimitFrames)
             return Verdict::Attention("enabled-age-stale", "stale");
         return Verdict::Attention("known-candidate-rejected", "rejected");
     }
+    if (!snapshot.orderEligible) return Verdict::Attention("resolve-order-violation", "order-violation");
     if (snapshot.resolvedWidth != snapshot.fetchWidth || snapshot.resolvedHeight != snapshot.fetchHeight)
         return Verdict::Attention("fallback-dim", "fallback-dim");
     if (snapshot.agePolicyEnabled && snapshot.ageFrames > snapshot.ageLimitFrames)
@@ -326,8 +336,7 @@ public:
     void Emit(uint32_t domainMask, const char* domain, const Verdict& verdict,
               const std::vector<Detail>& details = {}, bool fixture = false) {
         if (!Enabled(domainMask)) return;
-        // One lock makes global seq assignment, per-domain counter advancement,
-        // cadence selection, and sink order agree across worker threads.
+
         std::lock_guard<std::mutex> lock(sinkMutex_);
         DomainCounters& counters = counters_[DomainIndex(domainMask)];
         const uint64_t domainSeq = counters.domainSeq.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -512,4 +521,4 @@ inline uint32_t RunBuiltInFixtures(const LogSink& sink) {
     return passed;
 }
 
-}  // namespace mcla::p0_audit
+}

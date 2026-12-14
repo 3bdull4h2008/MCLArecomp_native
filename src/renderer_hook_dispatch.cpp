@@ -29,7 +29,7 @@ void TestObserverTwo(mcla::native::PPCContext&, uint8_t*) {
     g_testOrder = g_testOrder * 10 + 2;
 }
 
-}  // namespace
+}
 
 bool AddBeforeSubmitObserver(SubmitObserver observer) {
     if (!observer) return false;
@@ -73,4 +73,4 @@ bool VerifySubmitObserverOrderingForTests() {
     return g_testOrder == 12;
 }
 
-}  // namespace mcla::renderer::hooks
+}

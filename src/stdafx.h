@@ -34,14 +34,9 @@ using Microsoft::WRL::ComPtr;
 #include "ppc_context.h"
 #include "generated/ppc_xenon/ppc_recomp_shared.h"
 #include <toml++/toml.hpp>
-// #include <zstd.h>  // TODO: install zstd
-// #include <stb_image.h>
-// #include <blockingconcurrentqueue.h>
+
 #include <SDL3/SDL.h>
-// #include <SDL3/SDL_mixer.h>
-// #include <imgui.h>
-// #include <imgui_internal.h>
-// #include <backends/imgui_impl_sdl2.h>
+
 #include <kernel/o1heap.h>
 #include <cstddef>
 #include <smolv.h>

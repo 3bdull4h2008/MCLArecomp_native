@@ -18,5 +18,5 @@ bool NotePrecompiledShaderLookup(uint64_t, bool) {
 void DumpShaderContainer(uint64_t, const uint8_t*, std::size_t, const uint8_t*, std::size_t) {
 }
 
-} // namespace renderer
-} // namespace mcla
+}
+}

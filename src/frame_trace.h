@@ -46,7 +46,6 @@ private:
     std::vector<DrawPacket> m_packets;
 };
 
-// Unit test / self-test for trace serialization and validation.
 bool VerifyTraceFileForTests();
 
-} // namespace mcla::native
+}

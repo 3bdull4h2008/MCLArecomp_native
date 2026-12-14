@@ -1,3 +1,6 @@
+#ifdef MCLA_PGO_GEN
+extern "C" int __llvm_profile_write_file(void);
+#endif
 #include "diag_threads.h"
 #include <cpu/ppc_context.h>
 #include "app.h"
@@ -12,14 +15,20 @@
 #include "kernel/memory.h"
 #include "kernel/xam.h"
 #include "apu/audio.h"
-#include "hooks/hooks.h"   // Wave 3: MclaApplyAspectRatio (env-gated no-op by default)
+#include "hooks/hooks.h"
+#include "common/generated_settings_manifest.h"
+#include "renderer/mod_textures.h"
+#include "race/race_runtime.h"
 
-// Forward declaration for GPU context poller (Phase 4)
 void StartGpuContextPoller();
-// Exported from kernel/xam.cpp and kernel/imports.cpp for clean save-drain on shutdown.
+void MclaApplyLaunchFpsSettings();
+bool MclaOptionsPointerAvailable();
+void MclaOptionsPointer(float x, float y, int width, int height, bool activate);
+void MclaClearOptionsPointer();
+
 bool McHasUnclosedSaveBackups();
 bool McHasOpenContentWriteHandles();
-// Exported from hooks/frame_timing_ports.cpp to unblock ring/pump waiters on shutdown.
+
 extern "C" void MclaPumpWakeShutdownBegins();
 
 #include <fmt/format.h>
@@ -35,16 +44,10 @@ extern "C" void MclaPumpWakeShutdownBegins();
 
 namespace mcla {
 
-// Wave 3 (§2.4): cursor auto-hide toggle. Default true preserves the spec's
-// intended behaviour; false restores an always-visible cursor.
 MCLA_CVAR_BOOL(mcla_hide_cursor, true, "Controls", "Auto-hide the mouse cursor after idle / on gamepad input");
 
-// Wave 3 (§1.4): the gate worker 1's wave3_menu.cpp:69 requires (Has && true).
-// Default true is the spec's menu default; MCLA_NO_WAVE3_MENU=1 remains the
-// owner's opt-out. Registering it here is what makes the Wave 3 menu live.
 MCLA_CVAR_BOOL(mcla_settings_menu, true, "UI", "In-game PC settings menu");
-// These were read (wave3_guards.cpp DevSwitchEnabled) and listed in the menu but never registered, so GetBool()
-// returned false and the game's dev switches noraceshadows / noimpostors / nofsblur were ON by default.
+
 MCLA_CVAR_BOOL(mcla_race_shadows, true, "Display", "Dynamic race shadows (game dev switch noraceshadows when off)");
 MCLA_CVAR_BOOL(mcla_fast_car_shadows, false, "Display", "Fast (cheaper) car shadows");
 MCLA_CVAR_BOOL(mcla_foliage_impostors, true, "Display", "Foliage impostors for distant trees");
@@ -52,9 +55,6 @@ MCLA_CVAR_BOOL(mcla_fullscreen_blur, true, "Display", "Fullscreen blur post effe
 MCLA_CVAR_BOOL(mcla_ambient_occlusion, true, "Display", "Ambient occlusion (game dev switch noao when off)");
 MCLA_CVAR_BOOL(mcla_shadows, true, "Display", "Guest shadows (game dev switch noshadows when off)");
 
-// Launcher/menu settings whose readers already exist but whose registrations did not.
-// Defaults reproduce the current no-env behaviour; the launcher's env values are
-// bridged into these CVars before the window/render thread start.
 MCLA_CVAR_STRING(mcla_profile_name, "SWA", "Profile", "Synthetic local profile name (startup only)");
 MCLA_CVAR_BOOL(mcla_depth_of_field, true, "Display", "Depth of field (live toggle)");
 MCLA_CVAR_STRING(display_mode, "windowed", "Display", "Window mode: windowed | fullscreen | borderless | borderless_fullscreen");
@@ -62,11 +62,50 @@ MCLA_CVAR_BOOL(fullscreen, false, "Display", "Fullscreen window (live toggle)");
 MCLA_CVAR_BOOL(vsync, false, "Display", "D3D12 present vsync (live toggle)");
 MCLA_CVAR_INT(resolution_scale, 1, "Display", "Internal render scale 1..3 (next start)");
 MCLA_CVAR_FLOAT(mcla_lod_scale, 1.0f, "Display", "Guest LOD distance scale (next start)");
+MCLA_CVAR_INT(mcla_texture_cache_soft_mb, 3072, "Performance", "Texture cache soft budget in MB (next start)");
+MCLA_CVAR_INT(mcla_texture_cache_hard_mb, 3584, "Performance", "Texture cache hard budget in MB (next start)");
 MCLA_CVAR_STRING(mcla_button_prompts, "auto", "Controls", "Button prompts: auto (Xbox fallback) | xbox | playstation");
 MCLA_CVAR_STRING(mcla_intro, "normal", "Controls", "Intro: normal | skip (next start)");
 MCLA_CVAR_BOOL(mcla_render_2stage, true, "Performance", "Two-stage render pipeline (next start)");
 MCLA_CVAR_BOOL(mcla_lean_census, true, "Performance", "Lean shared census counters (next start)");
 MCLA_CVAR_BOOL(mcla_lean_copy, true, "Performance", "Lean per-draw copy path (next start)");
+MCLA_CVAR_STRING(mcla_quality_preset, "custom", "Display", "Quality preset: custom | low | medium | high | ultra (writes the rows it covers)");
+MCLA_CVAR_INT(mcla_anisotropic_filter, 0, "Display", "Anisotropic filtering: 0 = game decides, 2 | 4 | 8 | 16 = forced on trilinear samplers (live)");
+MCLA_CVAR_BOOL(mcla_widescreen_hud, true, "Display", "Widescreen: keep swf HUD/menus in a centred 16:9 area (live)");
+
+struct QualityPreset {
+    const char* name;
+    int scale;
+    bool motionBlur, dof, ao, shadows, raceShadows, fastCarShadows;
+    float lod;
+    int aniso;
+};
+static const QualityPreset kQualityPresets[] = {
+    {"low", 1, false, false, false, false, false, true, 0.75f, 0},
+    {"medium", 1, true, true, false, true, true, true, 1.0f, 4},
+    {"high", 1, true, true, true, true, true, false, 1.0f, 8},
+    {"ultra", 2, true, true, true, true, true, false, 1.5f, 16},
+};
+
+static void ApplyQualityPreset(std::string_view name) {
+    for (const auto& p : kQualityPresets) {
+        if (name != p.name) continue;
+        auto& cv = mcla::cvar::CVarSystem::Instance();
+        (void)cv.SetInt("resolution_scale", p.scale);
+        (void)cv.SetBool("mcla_motion_blur", p.motionBlur);
+        (void)cv.SetBool("mcla_depth_of_field", p.dof);
+        (void)cv.SetBool("mcla_ambient_occlusion", p.ao);
+        (void)cv.SetBool("mcla_shadows", p.shadows);
+        (void)cv.SetBool("mcla_race_shadows", p.raceShadows);
+        (void)cv.SetBool("mcla_fast_car_shadows", p.fastCarShadows);
+        (void)cv.SetFloat("mcla_lod_scale", p.lod);
+        (void)cv.SetInt("mcla_anisotropic_filter", p.aniso);
+        MCLA_LOG_ERROR("SETTINGS-MENU: quality preset {} -> scale={} motion_blur={} dof={} ao={} shadows={} race_shadows={} fast_car_shadows={} lod={:.2f} aniso={}",
+                       p.name, p.scale, p.motionBlur, p.dof, p.ao, p.shadows, p.raceShadows,
+                       p.fastCarShadows, p.lod, p.aniso);
+        return;
+    }
+}
 
 static bool MenuEnvBridgeDisabled() {
     static const bool disabled = [] {
@@ -92,8 +131,11 @@ static std::string SanitizeProfileName(std::string_view value) {
     return out;
 }
 
+static int s_envRenderScale = 0;
+
 static void SetProcessEnv(const char* name, const char* value) {
     (void)SetEnvironmentVariableA(name, value);
+    (void)_putenv_s(name, value ? value : "");
 }
 
 static bool UnquoteTomlValue(std::string_view value, std::string& out) {
@@ -116,9 +158,6 @@ static bool UnquoteTomlValue(std::string_view value, std::string& out) {
     return true;
 }
 
-// The standalone launcher writes TOML strings with quotes. CVarSystem's loader
-// deliberately does not parse TOML, so normalize only quoted values for CVars
-// that are actually registered. Numeric/boolean values remain untouched.
 static void NormalizeQuotedMenuConfig(const std::filesystem::path& path) {
     std::ifstream in(path);
     if (!in.is_open()) return;
@@ -144,6 +183,13 @@ static void NormalizeQuotedMenuConfig(const std::filesystem::path& path) {
 static void BridgeLauncherEnvToCvars() {
     if (MenuEnvBridgeDisabled()) return;
     auto& cv = mcla::cvar::CVarSystem::Instance();
+
+    if (const char* e = std::getenv("MCLA_QUALITY_PRESET"); e && *e) {
+        (void)cv.SetString("mcla_quality_preset", e);
+        ApplyQualityPreset(e);
+    }
+    if (const char* e = std::getenv("MCLA_DEPTH_OF_FIELD"); e && *e)
+        (void)cv.SetBool("mcla_depth_of_field", e[0] != '0');
 
     if (const char* e = std::getenv("MCLA_PROFILE_NAME"); e && e[0] != '\0') {
         const std::string name = SanitizeProfileName(e);
@@ -175,8 +221,10 @@ static void BridgeLauncherEnvToCvars() {
     if (const char* e = std::getenv("MCLA_RENDER_SCALE"); e && e[0] != '\0') {
         char* end = nullptr;
         const unsigned long v = std::strtoul(e, &end, 10);
-        if (end != e && *end == '\0' && v >= 1ul && v <= 3ul)
+        if (end != e && *end == '\0' && v >= 1ul && v <= 3ul && cv.GetInt("resolution_scale") != static_cast<int>(v)) {
             (void)cv.SetInt("resolution_scale", static_cast<int>(v));
+            s_envRenderScale = static_cast<int>(v);
+        }
     }
     SetProcessEnv("MCLA_RENDER_SCALE", std::to_string(cv.GetInt("resolution_scale")).c_str());
 
@@ -192,42 +240,25 @@ static void BridgeLauncherEnvToCvars() {
         MCLA_LOG_INFO("SETTINGS-WIRE: MCLA_SHADOWS={} -> mcla_shadows={}",
                       e, on ? "true" : "false");
     }
-    // wave3_guards.cpp reads these keys during guest dev-switch registration.
-    // Seed them here because callbacks are installed after this startup bridge.
+
     SetProcessEnv("MCLA_DEV_NOAO", cv.GetBool("mcla_ambient_occlusion") ? nullptr : "1");
     SetProcessEnv("MCLA_DEV_NOSHADOWS", cv.GetBool("mcla_shadows") ? nullptr : "1");
+
+    if (const char* e = std::getenv("MCLA_WIDESCREEN"); e && *e) {
+        (void)cv.SetString("mcla_widescreen", e[0] == '1' ? "on" : e[0] == '0' ? "off" : "auto");
+        MCLA_LOG_INFO("SETTINGS-WIRE: MCLA_WIDESCREEN={} -> mcla_widescreen={}", e, cv.GetString("mcla_widescreen"));
+    }
+    if (const char* e = std::getenv("MCLA_WIDESCREEN_HUD"); e && *e)
+        (void)cv.SetBool("mcla_widescreen_hud", e[0] != '0');
+    if (const char* e = std::getenv("MCLA_ANISOTROPIC_FILTER"); e && *e)
+        (void)cv.SetInt("mcla_anisotropic_filter", std::atoi(e));
 
     if (const char* e = std::getenv("MCLA_MOTION_BLUR"); e && e[0] != '\0') {
         const bool on = e[0] != '0';
         (void)cv.SetBool("mcla_motion_blur", on);
-        // wave3_menu.cpp now owns the live decision. Removing the startup env
-        // lets the in-game row turn blur back on after a launcher set it off.
+
         SetProcessEnv("MCLA_MOTION_BLUR", nullptr);
         MCLA_LOG_INFO("SETTINGS-WIRE: MCLA_MOTION_BLUR={} -> mcla_motion_blur={}", e, on ? "true" : "false");
-    }
-
-    if (const char* e = std::getenv("MCLA_FPS_CAP"); e && e[0] != '\0') {
-        const char* noUnlock = std::getenv("MCLA_NO_FPS_UNLOCK");
-        if (!(noUnlock && noUnlock[0] == '1')) {
-            int32_t target = -1;
-            if (std::strcmp(e, "uncapped") == 0) {
-                target = 0;
-            } else {
-                char* end = nullptr;
-                const long v = std::strtol(e, &end, 10);
-                if (end != e && *end == '\0') {
-                    if (v < 0) target = 0;
-                    else if (v > 0) target = static_cast<int32_t>(std::min(v, 240l));
-                }
-            }
-            if (target >= 0) {
-                (void)cv.SetInt("mcla_fps", target);
-                MCLA_LOG_INFO("SETTINGS-WIRE: MCLA_FPS_CAP={} -> mcla_fps={}", e, target);
-            }
-            // EffectiveFpsTarget caches MCLA_FPS_CAP on first use. Consume it
-            // into the live CVar so the menu can change the cap during play.
-            SetProcessEnv("MCLA_FPS_CAP", nullptr);
-        }
     }
 
     if (const char* e = std::getenv("MCLA_LOD_SCALE"); e && e[0] != '\0') {
@@ -238,6 +269,23 @@ static void BridgeLauncherEnvToCvars() {
         MCLA_LOG_INFO("SETTINGS-WIRE: MCLA_LOD_SCALE={} -> mcla_lod_scale={}", e, safe);
     }
     SetProcessEnv("MCLA_LOD_SCALE", std::to_string(cv.GetFloat("mcla_lod_scale")).c_str());
+
+    auto readCacheMb = [](const char* name, int fallback) {
+        if (const char* e = std::getenv(name); e && e[0] != '\0') {
+            char* end = nullptr;
+            const unsigned long v = std::strtoul(e, &end, 10);
+            if (end != e && *end == '\0' && v >= 256ul && v <= 8192ul) return static_cast<int>(v);
+        }
+        return fallback;
+    };
+    int softMb = readCacheMb("MCLA_TEXTURE_CACHE_SOFT_MB", cv.GetInt("mcla_texture_cache_soft_mb"));
+    int hardMb = readCacheMb("MCLA_TEXTURE_CACHE_HARD_MB", cv.GetInt("mcla_texture_cache_hard_mb"));
+    if (hardMb < softMb) hardMb = softMb;
+    (void)cv.SetInt("mcla_texture_cache_soft_mb", softMb);
+    (void)cv.SetInt("mcla_texture_cache_hard_mb", hardMb);
+    SetProcessEnv("MCLA_TEXTURE_CACHE_SOFT_MB", std::to_string(softMb).c_str());
+    SetProcessEnv("MCLA_TEXTURE_CACHE_HARD_MB", std::to_string(hardMb).c_str());
+    MCLA_LOG_INFO("SETTINGS-WIRE: texture cache budgets soft={}MB hard={}MB", softMb, hardMb);
 
     if (const char* e = std::getenv("MCLA_BTN_PROMPTS_PS"); e && e[0] != '\0')
         (void)cv.SetString("mcla_button_prompts", e[0] == '1' ? "ps" : "xbox");
@@ -277,7 +325,35 @@ static void BridgeLauncherEnvToCvars() {
     SetProcessEnv("MCLA_NO_LEAN_COPY", cv.GetBool("mcla_lean_copy") ? "0" : "1");
 }
 
-static std::atomic<int> s_pendingFullscreen{-1};
+enum class WindowDisplayMode { None, Windowed, Borderless, Fullscreen, BorderlessFullscreen };
+
+static std::atomic<WindowDisplayMode> s_pendingDisplayMode{WindowDisplayMode::None};
+
+static WindowDisplayMode ParseWindowDisplayMode(std::string_view mode) {
+    if (mode == "borderless") return WindowDisplayMode::Borderless;
+    if (mode == "fullscreen") return WindowDisplayMode::Fullscreen;
+    if (mode == "borderless_fullscreen") return WindowDisplayMode::BorderlessFullscreen;
+    return WindowDisplayMode::Windowed;
+}
+
+static bool ApplyWindowDisplayMode(SDL_Window* window, WindowDisplayMode mode, int width, int height) {
+    const bool fullscreen = (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0;
+    const bool exclusive = mode == WindowDisplayMode::Fullscreen;
+    if (exclusive || mode == WindowDisplayMode::BorderlessFullscreen) {
+        const bool currentExclusive = SDL_GetWindowFullscreenMode(window) != nullptr;
+        if (!fullscreen || exclusive != currentExclusive) {
+            SDL_DisplayMode displayMode{};
+            if (exclusive && !SDL_GetClosestFullscreenDisplayMode(
+                    SDL_GetDisplayForWindow(window), width, height, 0.0f, true, &displayMode)) {
+                return false;
+            }
+            if (!SDL_SetWindowFullscreenMode(window, exclusive ? &displayMode : nullptr)) return false;
+        }
+        return fullscreen || SDL_SetWindowFullscreen(window, true);
+    }
+    if (fullscreen && (!SDL_SetWindowFullscreen(window, false) || !SDL_SyncWindow(window))) return false;
+    return SDL_SetWindowBordered(window, mode == WindowDisplayMode::Windowed);
+}
 
 static void InstallMenuCvarCallbacks() {
     auto& cv = mcla::cvar::CVarSystem::Instance();
@@ -295,7 +371,9 @@ static void InstallMenuCvarCallbacks() {
             (void)cvSys.SetString("display_mode", targetMode);
             SetProcessEnv("MCLA_DISPLAY_MODE", std::string(targetMode).c_str());
         }
-        if (!MenuDisplayApplyDisabled()) s_pendingFullscreen.store(on ? 1 : 0);
+        if (!MenuDisplayApplyDisabled()) {
+            s_pendingDisplayMode.store(ParseWindowDisplayMode(cvSys.GetString("display_mode")));
+        }
     });
     cv.AddChangeCallback("display_mode", [](std::string_view, std::string_view value) {
         const bool on = value == "fullscreen" || value == "borderless_fullscreen" || value == "borderless";
@@ -304,7 +382,7 @@ static void InstallMenuCvarCallbacks() {
             (void)cvSys.SetBool("fullscreen", on);
         }
         SetProcessEnv("MCLA_DISPLAY_MODE", std::string(value).c_str());
-        if (!MenuDisplayApplyDisabled()) s_pendingFullscreen.store(on ? 1 : 0);
+        if (!MenuDisplayApplyDisabled()) s_pendingDisplayMode.store(ParseWindowDisplayMode(value));
     });
     cv.AddChangeCallback("vsync", [](std::string_view, std::string_view value) {
         const bool on = value == "true" || value == "1" || value == "yes" || value == "on";
@@ -324,9 +402,20 @@ static void InstallMenuCvarCallbacks() {
         SetProcessEnv("MCLA_RENDER_SCALE", std::string(value).c_str());
         MCLA_LOG_INFO("SETTINGS-MENU: resolution scale saved; takes effect next start");
     });
+    cv.AddChangeCallback("mcla_quality_preset", [](std::string_view, std::string_view value) {
+        ApplyQualityPreset(value);
+    });
     cv.AddChangeCallback("mcla_lod_scale", [](std::string_view, std::string_view value) {
         SetProcessEnv("MCLA_LOD_SCALE", std::string(value).c_str());
         MCLA_LOG_INFO("SETTINGS-MENU: LOD scale saved; takes effect next start");
+    });
+    cv.AddChangeCallback("mcla_texture_cache_soft_mb", [](std::string_view, std::string_view value) {
+        SetProcessEnv("MCLA_TEXTURE_CACHE_SOFT_MB", std::string(value).c_str());
+        MCLA_LOG_INFO("SETTINGS-MENU: texture cache soft budget saved; takes effect next start");
+    });
+    cv.AddChangeCallback("mcla_texture_cache_hard_mb", [](std::string_view, std::string_view value) {
+        SetProcessEnv("MCLA_TEXTURE_CACHE_HARD_MB", std::string(value).c_str());
+        MCLA_LOG_INFO("SETTINGS-MENU: texture cache hard budget saved; takes effect next start");
     });
     cv.AddChangeCallback("mcla_ambient_occlusion", [](std::string_view, std::string_view value) {
         const bool on = value == "true" || value == "1" || value == "yes" || value == "on";
@@ -368,11 +457,6 @@ static void InstallMenuCvarCallbacks() {
     });
 }
 
-// Wave 3 (§2.4 / §1.4): relaunch hand-off. A restarted process is launched with
-// `--mcla_wait_pid=<hex>` (by MclaRelaunchGame in the settings-menu worker); it
-// waits for that PID to exit before touching SDL/D3D12, so the old instance has
-// released the window, device and audio endpoint. No argument = no wait, i.e.
-// byte-for-byte the previous startup path.
 struct RelaunchWaitResult {
     bool          hadArg = false;
     unsigned long pid = 0;
@@ -400,7 +484,7 @@ static void MclaWaitForLauncherPid()
         return;
     }
     MCLA_LOG_INFO("RELAUNCH-WAIT pid={} waiting for previous instance to exit", pidValue);
-    // Bounded: a wedged parent must not hold the new instance hostage forever.
+
     constexpr DWORD kWaitStepMs = 100;
     constexpr DWORD kWaitLimitMs = 30000;
     for (DWORD waited = 0; waited < kWaitLimitMs; waited += kWaitStepMs) {
@@ -432,42 +516,44 @@ App* GetApp() {
     return g_appInstance;
 }
 
+std::vector<std::string> ConfigSaveNames() {
+    std::vector<std::string> names = kGeneratedMenuSaveNames;
+    if (mcla::cvar::CVarSystem::Instance().GetSource("mcla_mouse_look") != mcla::cvar::CVarSystem::Source::Default)
+        names.emplace_back("mcla_mouse_look");
+    if (s_envRenderScale != 0 && mcla::cvar::CVarSystem::Instance().GetInt("resolution_scale") == s_envRenderScale)
+        names.erase(std::remove(names.begin(), names.end(), "resolution_scale"), names.end());
+    return names;
+}
+
 bool App::Initialize() {
-    // Wave 3 (§2.4): a relaunch waits for its predecessor before any SDL/D3D12
-    // state is created. No flag -> immediate no-op.
+
     MclaWaitForLauncherPid();
 
-    // Initialize logging first so all subsequent log calls have a sink.
-    // InitPaths() must run first to compute m_cacheRoot for the log file path.
-    // Lines emitted before this point (InitSDL logs; InitPaths does not) are not
-    // dropped: spdlog's default logger is a stdout sink -> they miss mcla.log.
     if (!InitSDL()) return false;
     if (!InitPaths()) return false;
 
+    const char* noLogFile = std::getenv("MCLA_LOG_NO_FILE");
+    const std::string logPath = (m_cacheRoot / "mcla.log").string();
     mcla::log::Initialize(m_name.c_str(), mcla::log::Level::Info,
-                      (m_cacheRoot / "mcla.log").string().c_str());
-    // Quiet by default: a boot logged 1.7M lines / 400 MB and held Legals on screen for minutes.
-    // MCLA_LOG_LEVEL=2 restores the full census for diagnosis (0..6 = trace..off).
-    // When unset (normal playable launch), default to Level::Off so zero log I/O or formatting occurs.
+                          noLogFile && std::strcmp(noLogFile, "1") == 0 ? nullptr : logPath.c_str());
+
     const char* logLevel = std::getenv("MCLA_LOG_LEVEL");
     mcla::log::SetLevel(logLevel && logLevel[0] >= '0' && logLevel[0] <= '6'
                             ? static_cast<mcla::log::Level>(logLevel[0] - '0')
                             : mcla::log::Level::Off);
 
     MCLA_LOG_INFO("Initializing {}...", m_name);
-    // Re-emit the wait outcome now that mcla.log has a sink (the pre-init rows
-    // at the top of Initialize only reach the console).
+
     if (s_relaunchWaitResult.hadArg)
         MCLA_LOG_INFO("RELAUNCH-WAIT-SUM pid={} completed={} timedOut={}",
                       s_relaunchWaitResult.pid, s_relaunchWaitResult.completed ? 1 : 0,
                       s_relaunchWaitResult.timedOut ? 1 : 0);
 
-    // The PPC ABI load/store macros route through the checked guest-memory view.
     SetActiveGuestMemoryView(&m_guestMemoryView);
 
-    // Load CVars before the window (display_mode) and before InitD3D12 (renderer_mode).
     mcla::cvar::CVarSystem::Instance().LoadConfig(m_cacheRoot / "mcla.toml");
     NormalizeQuotedMenuConfig(m_cacheRoot / "mcla.toml");
+    MclaApplyLaunchFpsSettings();
     BridgeLauncherEnvToCvars();
     InstallMenuCvarCallbacks();
     if (!CreateSDLWindow()) return false;
@@ -477,23 +563,12 @@ bool App::Initialize() {
     MCLA_LOG_INFO("Game data root: {}", m_gameDataRoot.string());
     MCLA_LOG_INFO("Cache root: {}", m_cacheRoot.string());
 
-    // M5: open the SDL3 audio stream (48 kHz stereo s16). Failure is non-fatal
-    // — the game must keep booting even with no output device.
+    mcla::race::Configure(m_cacheRoot);
+
     apu::Init();
 
-    // F-609: open whatever controllers are already attached and take the
-    // first sample BEFORE the guest boot worker is started below. SDL_Init
-    // queued SDL_EVENT_GAMEPAD_ADDED for anything already plugged in, but
-    // those events are not processed until MainLoop runs - and the guest
-    // thread would otherwise poll XamInputGetState against a snapshot that
-    // had never been filled, getting DEVICE_NOT_CONNECTED for port 0 during
-    // exactly the window in which a title decides whether it has a pad.
     XamInputInit();
 
-    // Phase 5 (BOOT_REBUILD_PLAN.md - retired, cf. src/boot_host.cpp:5): load
-    // the game image into the 4 GiB guest window and prepare the boot context.
-    // Must run after logging + paths (boot diagnostics need a sink) and before
-    // mcla_ApplyPatches (guest-memory hooks need a live window).
     const std::filesystem::path xexPath = m_gameDataRoot / "default.xex";
     if (std::filesystem::exists(xexPath) && boot::LoadAndPrepare(xexPath.string(), m_bootEntry)) {
         MCLA_LOG_INFO("Guest image loaded; entry @0x{:08X}", m_bootEntry);
@@ -501,34 +576,18 @@ bool App::Initialize() {
         MCLA_LOG_WARN("Boot host not started: {} missing or load failed", xexPath.string());
     }
 
-    // Wave 3 (§2.3): write the guest's 16:9 constant at 0x8201E7EC. Worker 2's
-    // MclaApplyAspectRatio() is itself gated on MCLA_ASPECT_FIX=1 and uses
-    // call_once, so with no env set this is a no-op. It must run AFTER
-    // boot::LoadAndPrepare adopted GuestMemoryHeap, otherwise the checked read
-    // of that guest VA cannot see the image (wave3_polish.cpp:160-164).
     MclaApplyAspectRatio();
 
-    // Apply patches (installs PPC hooks). The dispatcher was never
-    // instantiated before 2026-08-23 - mcla_ApplyPatches silently no-op'd on
-    // every boot, leaving CP MMIO routing (doorbell consumer) and the whole
-    // patch layer dead. Found via doorbell-never-drains trace.
     m_dispatcher = std::make_unique<FunctionDispatcher>();
     if (m_dispatcher) {
         mcla_ApplyPatches(m_dispatcher.get());
-        // renderer_mode comes solely from the CVar system: the previous hard-coded
-        // SetString("renderer_mode","native") is gone - the only writer left is the
-        // LoadConfig() above. Compiled default is "native" (src/renderer_mode.cpp:8);
-        // config/mcla_manifest.toml:16's "legacy" is inert - no src/ reader (F-053).
+
         mcla::native::InstallNativeRenderer(m_dispatcher.get());
     }
 
-    // Initialize the RPF VFS: back-end for guest file IO (Nt*File hooks, RSC tab)
     mcla::vfs::RpfVirtualFileSystem& vfs = mcla::vfs::RpfVirtualFileSystem::Instance();
     std::filesystem::path extractedRoot = m_gameDataRoot / "mcla extracted cache";
-    // T43.18 (2026-10-13): init UNCONDITIONALLY. The extracted dir is our
-    // invention, not a game requirement: Initialize() no longer fails when
-    // it is absent (warns, indexes game_data only) and nothing here creates
-    // it. A missing dir must change nothing about the boot.
+
     if (vfs.Initialize(extractedRoot.string())) {
         vfs.Mount();
         MCLA_LOG_INFO("VFS initialized and mounted");
@@ -540,21 +599,10 @@ bool App::Initialize() {
 
 m_running = true;
 
-    // Start GPU context poller (Phase 4) - waits for game to allocate GPU context
     StartGpuContextPoller();
 
-    // P4.5': Start the dedicated render thread before boot::Start() (which blocks
-    // in its 5-min watchdog loop; W0 below runs it on a detached thread). It
-    // inits D3D12 on entry, then pops - kept awake by its own 33 ms heartbeat.
     mcla::native::g_renderThread.start();
 
-    // Start the guest boot worker once the host services it will touch (VFS,
-    // kernel stubs, logging) are up. The worker parks in the game main loop;
-    // its outcome is reported in mcla.log by the boot watchdog.
-    // NOTE: boot::Start blocks (watchdog loop) — render thread must already be up.
-    // W0: do not block Initialize on the boot watchdog — the SDL main loop
-    // must keep pumping events so the window stays visible even if the guest
-    // hits a fatal and parks.
     if (m_bootEntry != 0) {
         std::thread([entry = m_bootEntry]() { mcla::diag::NameThisThread("boot-launcher");
             boot::Start(entry);
@@ -597,49 +645,21 @@ void App::Shutdown() {
     MclaPumpWakeShutdownBegins();
     WaitForSavesBeforeShutdown();
 
-    // Close audio before tearing down SDL so the stream/device goes away
-    // cleanly and does not race SDL_Quit.
     apu::Shutdown();
 
-    // P4.5': Stop the render thread before tearing down D3D12/window.
-    // The render thread owns D3D12 and shuts it down in stop().
     mcla::native::g_renderThread.stop();
 
-    // Wave 3 (§1.1): selective save. Only the menu-owned CVar names are
-    // rewritten; every other line in mcla.toml (comments, [tables],
-    // game_data_root / cache_root / renderer_mode from the launcher) is kept
-    // verbatim by SaveConfigValues (cvar.h:186). Names that were never
-    // registered are simply skipped, so this is safe across build variants.
-    static const std::vector<std::string> kMenuSaveNames = {
-        "mcla_settings_menu", "mcla_profile_name", "display_mode", "renderer_mode",
-        "mcla_motion_blur", "mcla_depth_of_field", "mcla_display_gamma", "mcla_aspect_ratio",
-        "mcla_lod_scale", "mcla_fps", "mcla_dt_max",
-        "mcla_vibration", "mcla_left_stick_deadzone", "mcla_right_stick_deadzone",
-        "mcla_script_pad_latch_ms", "mcla_hide_cursor",
-        "mcla_fullscreen_blur", "mcla_race_shadows", "mcla_fast_car_shadows",
-        "mcla_foliage_impostors", "mcla_ambient_occlusion", "mcla_shadows",
-        "mcla_float_clock", "mcla_swap_unlock", "mcla_pace_at_swap",
-        "mcla_physics_continuous", "mcla_checkpoint_sweep", "mcla_poll_wait",
-        "mcla_poll_spin_us", "mcla_poll_tail_us", "mcla_pump_wake_on_demand",
-        "mcla_pump_sleep_max_ms", "mcla_pump_wake_pause_s", "mcla_patch_groups",
-        "mcla_render_2stage", "mcla_lean_census", "mcla_lean_copy",
-        // Kept for build variants that register these rows; absent CVars are skipped.
-        "mcla_ui_interpolate", "mcla_button_prompts", "mcla_intro",
-        "vsync", "fullscreen", "resolution_scale"
-    };
-    if (!mcla::cvar::CVarSystem::Instance().SaveConfigValues(GetConfigPath(), kMenuSaveNames)) {
+    if (!mcla::cvar::CVarSystem::Instance().SaveConfigValues(GetConfigPath(), ConfigSaveNames())) {
         MCLA_LOG_WARN("CONFIG-SAVE: no registered menu CVars to save at {}",
                       GetConfigPath().string());
     }
 
-    // Unmount VFS
     mcla::vfs::RpfVirtualFileSystem::Instance().Unmount();
 
-    // F-609: stop the motors and release every SDL_Gamepad* before SDL_Quit -
-    // SDL_CloseGamepad must run while the joystick subsystem is still alive.
+    mcla::race::Shutdown();
+
     XamInputShutdown();
 
-    // Destroy window
     if (m_window) {
         SDL_DestroyWindow(m_window);
         m_window = nullptr;
@@ -662,12 +682,11 @@ bool App::InitSDL() {
 }
 
 bool App::InitPaths() {
-    // Get executable directory
+
     char exePath[MAX_PATH];
     GetModuleFileNameA(nullptr, exePath, MAX_PATH);
     std::filesystem::path exeDir = std::filesystem::path(exePath).parent_path();
 
-    // Game data root: cvar undeclared in src/ (reads "") -> exe_dir/game_data
     std::string gameDataCvar(MCLA_CVAR_GET_STRING(game_data_root));
     if (!gameDataCvar.empty()) {
         m_gameDataRoot = gameDataCvar;
@@ -678,7 +697,6 @@ bool App::InitPaths() {
         }
     }
 
-    // Cache root: cvar undeclared in src/ (reads "") -> exe_dir/cache
     std::string cacheCvar(MCLA_CVAR_GET_STRING(cache_root));
     if (!cacheCvar.empty()) {
         m_cacheRoot = cacheCvar;
@@ -688,13 +706,13 @@ bool App::InitPaths() {
 
     std::error_code ec;
     std::filesystem::create_directories(m_cacheRoot, ec);
+    mcla::renderer::ModTextureManager::Instance().Configure(m_gameDataRoot, m_cacheRoot);
 
     return true;
 }
 
 bool App::CreateSDLWindow() {
-    // Not resizable (no drag-resize / maximize). Display mode: mcla.toml `display_mode = windowed | fullscreen |
-    // borderless | borderless_fullscreen` (env MCLA_DISPLAY_MODE overrides; legacy `fullscreen = true` = borderless_fullscreen).
+
     Uint32 flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_HIGH_PIXEL_DENSITY;
     std::string mode(MCLA_CVAR_GET_STRING(display_mode));
     if (const char* e = std::getenv("MCLA_DISPLAY_MODE")) mode = e;
@@ -703,7 +721,6 @@ bool App::CreateSDLWindow() {
     if (exclusive || borderlessFs) flags |= SDL_WINDOW_FULLSCREEN;
     if (mode == "borderless") flags |= SDL_WINDOW_BORDERLESS;
 
-    // MCLA_WINDOW_W/H: initial window size (guest output is still 1280x720, scaled at present). Range-checked like run_mcla.bat.
     if (const char* ew = std::getenv("MCLA_WINDOW_W")) if (const char* eh = std::getenv("MCLA_WINDOW_H")) {
         const long w = std::strtol(ew, nullptr, 10), h = std::strtol(eh, nullptr, 10);
         if (w >= 640 && w <= 7680 && h >= 480 && h <= 4320) { m_width = uint32_t(w); m_height = uint32_t(h); }
@@ -713,16 +730,15 @@ bool App::CreateSDLWindow() {
         MCLA_LOG_ERROR("SDL_CreateWindow failed: {}", SDL_GetError());
         return false;
     }
-    if (exclusive) {  // exclusive fullscreen at the closest display mode to the requested size; borderless_fullscreen = desktop mode (null)
+    if (exclusive) {
         SDL_DisplayMode dm{};
         if (!SDL_GetClosestFullscreenDisplayMode(SDL_GetDisplayForWindow(m_window), int(m_width), int(m_height), 0.0f, true, &dm)) {
             MCLA_LOG_ERROR("FS-DISPLAY-FIX closest-mode FAILED req={}x{} sdlerr={}", m_width, m_height, SDL_GetError());
         } else if (!SDL_SetWindowFullscreenMode(m_window, &dm)) {
-            // Previously unchecked: when this fails the window silently stays in desktop
-            // (borderless) mode and no ERROR reached the log. P6 round 2.
+
             MCLA_LOG_ERROR("FS-DISPLAY-FIX SetWindowFullscreenMode FAILED mode={}x{} sdlerr={}", dm.w, dm.h, SDL_GetError());
         } else {
-            SDL_SyncWindow(m_window);  // mode switch is async on some backends; make it immediate
+            SDL_SyncWindow(m_window);
             const SDL_DisplayMode* stored = SDL_GetWindowFullscreenMode(m_window);
             MCLA_LOG_ERROR("FS-DISPLAY-FIX exclusive OK req={}x{} mode={}x{} stored={}x{}",
                            m_width, m_height, dm.w, dm.h, stored ? stored->w : 0, stored ? stored->h : 0);
@@ -730,7 +746,6 @@ bool App::CreateSDLWindow() {
     }
     MCLA_LOG_ERROR("DISPLAY-MODE {} ({}x{})", mode.empty() ? "windowed" : mode, m_width, m_height);
 
-    // Get HWND for D3D12
     SDL_PropertiesID props = SDL_GetWindowProperties(m_window);
     m_hwnd = (HWND)SDL_GetPointerProperty(props, SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
     if (!m_hwnd) {
@@ -738,22 +753,17 @@ bool App::CreateSDLWindow() {
         return false;
     }
 
-    // Get actual drawable size
     int w, h;
     SDL_GetWindowSizeInPixels(m_window, &w, &h);
     m_width = static_cast<uint32_t>(w);
     m_height = static_cast<uint32_t>(h);
 
     SDL_ShowWindow(m_window);
-    // Keyboard input: the guest's menus read SDL keyboard state, so the game
-    // window must own focus. Ask the OS for foreground (Windows may refuse if
-    // another process holds it — the user can click the game window).
+
     SDL_RaiseWindow(m_window);
 #if defined(_WIN32)
     {
-        // Windows refuses SetForegroundWindow from a background process. Attach
-        // to the foreground thread briefly so the game can claim focus when it
-        // is launched from a terminal/launcher. Opt out with MCLA_NO_FORCE_FOCUS=1.
+
         static const bool s_forceFocus = [] {
             const char* e = std::getenv("MCLA_NO_FORCE_FOCUS");
             return !(e && e[0] == '1');
@@ -773,22 +783,17 @@ bool App::CreateSDLWindow() {
     }
 #endif
     MCLA_LOG_ERROR("WINDOW-FOCUS requested focused={}", SDL_GetKeyboardFocus() == m_window ? 1 : 0);
-    // Definitive post-show state: SDL's own fullscreen flag + actual drawable pixels.
-    // This is the marker a boot checks to prove the window fills the display with
-    // no title bar/taskbar (fullscreen=1 and size = requested display mode).
+
     MCLA_LOG_ERROR("FS-DISPLAY-FIX window visible fullscreen={} size={}x{}",
                    (SDL_GetWindowFlags(m_window) & SDL_WINDOW_FULLSCREEN) ? 1 : 0, m_width, m_height);
-    // Hand the SDL flags to the D3D12 render thread so its FULLSCREEN-STATE line
-    // can correlate the DXGI transition with the window state.
+
     mcla::native::SetSdlWindowFlags(static_cast<uint64_t>(SDL_GetWindowFlags(m_window)));
     MCLA_LOG_INFO("Window created: {}x{} HWND=0x{:X}", m_width, m_height, reinterpret_cast<uintptr_t>(m_hwnd));
     return true;
 }
 
 bool App::InitD3D12() {
-    // D3D12 initialization is deferred to the render thread (P4′ Step 3).
-    // The render thread owns all D3D12 calls. We just store the window params
-    // and the render thread will initialize D3D12 when it starts.
+
     if (mcla::renderer::GetRendererMode() == mcla::renderer::RendererMode::Native) {
         mcla::native::g_renderThread.SetWindowParams(m_hwnd, m_width, m_height);
         MCLA_LOG_INFO("D3D12 deferred to render thread (HWND=0x{:X} {}x{})",
@@ -803,30 +808,27 @@ void App::MainLoop() {
     MCLA_LOG_INFO("Entering main loop");
 
     while (m_running) {
-        // CVar callbacks may run on a guest thread. Apply the SDL window change
-        // here, on the SDL/main thread, and resize the swap chain through the
-        // existing render-command path.
-        const int fullscreen = s_pendingFullscreen.exchange(-1);
-        if (fullscreen >= 0 && m_window && !MenuDisplayApplyDisabled()) {
-            const bool current = (SDL_GetWindowFlags(m_window) & SDL_WINDOW_FULLSCREEN) != 0;
-            if (current != (fullscreen != 0)) {
-                if (fullscreen != 0) (void)SDL_SetWindowFullscreenMode(m_window, nullptr);
-                if (!SDL_SetWindowFullscreen(m_window, fullscreen != 0)) {
-                    MCLA_LOG_ERROR("SETTINGS-MENU: fullscreen change failed: {}", SDL_GetError());
-                } else {
-                    SDL_SyncWindow(m_window);
-                    int w = 0, h = 0;
-                    SDL_GetWindowSizeInPixels(m_window, &w, &h);
-                    if (w > 0 && h > 0) OnResize(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
-                    mcla::native::SetSdlWindowFlags(static_cast<uint64_t>(SDL_GetWindowFlags(m_window)));
-                    MCLA_LOG_INFO("SETTINGS-MENU: fullscreen={} size={}x{}", fullscreen != 0, w, h);
+
+        const auto mode = s_pendingDisplayMode.exchange(WindowDisplayMode::None);
+        if (mode != WindowDisplayMode::None && m_window && !MenuDisplayApplyDisabled()) {
+            if (!ApplyWindowDisplayMode(m_window, mode, static_cast<int>(m_width), static_cast<int>(m_height)) ||
+                !SDL_SyncWindow(m_window)) {
+                MCLA_LOG_ERROR("SETTINGS-MENU: display mode change failed: {}", SDL_GetError());
+            } else {
+                int w = 0, h = 0;
+                SDL_GetWindowSizeInPixels(m_window, &w, &h);
+                if (w > 0 && h > 0 &&
+                    (static_cast<uint32_t>(w) != m_width || static_cast<uint32_t>(h) != m_height)) {
+                    OnResize(static_cast<uint32_t>(w), static_cast<uint32_t>(h));
                 }
+                const auto flags = SDL_GetWindowFlags(m_window);
+                mcla::native::SetSdlWindowFlags(static_cast<uint64_t>(flags));
+                MCLA_LOG_INFO("SETTINGS-MENU: fullscreen={} borderless={} size={}x{}",
+                              (flags & SDL_WINDOW_FULLSCREEN) != 0, (flags & SDL_WINDOW_BORDERLESS) != 0, w, h);
             }
         }
         HandleEvents();
 
-        // MCLA_LEGALS_STATE=1 (swarm p2-analyze): log the boot legal-SWF object
-        // global and its countdown/visibility fields at title. Read-only.
         {
             static const bool s_legalsState = [] {
                 const char* e = std::getenv("MCLA_LEGALS_STATE");
@@ -845,14 +847,7 @@ void App::MainLoop() {
                         (void)mem.ReadU32BE(obj + 12u, &vis);
                     }
                     MCLA_LOG_ERROR("LEGALS-STATE obj={:08X} count={} vis={} ok={}", obj, count, vis, ok ? 1 : 0);
-                    // Swarm p2-analyze root cause: the legal-SWF object's +8 countdown
-                    // starts at 10000 but the guest pump only decrements it while
-                    // <=1000, so the object is never unloaded and its glyph draws
-                    // bleed into the title. After the legal screen's normal window,
-                    // write 0 via the checked helper so the GUEST's own per-frame
-                    // unloader (sub_821FAA98) frees it. MCLA_NO_LEGALS_FIX=1 opts out.
-                    // OPT-IN only: zeroing the whole object also removes the title
-                    // logo (same SWF), so this is a diagnostic, not a default fix.
+
                     static const bool s_legalsFix = [] {
                         const char* e = std::getenv("MCLA_LEGALS_FIX");
                         return e && e[0] == '1';
@@ -867,10 +862,20 @@ void App::MainLoop() {
 
         if (!m_running) break;
 
-        // Wave 3 (§2.4): cursor auto-hide. SDL cursor APIs are main-thread-only,
-        // so this stays in the event loop. With mcla_hide_cursor off the cursor
-        // is simply shown and no timer/gamepad query is consulted.
-        if (!MCLA_CVAR_GET_BOOL(mcla_hide_cursor)) {
+        if (m_window) {
+            const bool captured = SDL_GetWindowRelativeMouseMode(m_window);
+            const bool wantsCapture = MclaMouseLookEnabled() && !m_isMinimized &&
+                (SDL_GetWindowFlags(m_window) & SDL_WINDOW_INPUT_FOCUS) &&
+                (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_RMASK) && MclaMouseLookAvailable();
+            if (captured != wantsCapture && SDL_SetWindowRelativeMouseMode(m_window, wantsCapture)) {
+                m_lastMouseMs = SDL_GetTicks();
+                m_cursorHidden = false;
+            }
+            MclaMouseLookCapture(wantsCapture && SDL_GetWindowRelativeMouseMode(m_window));
+        }
+        if (m_window && SDL_GetWindowRelativeMouseMode(m_window)) {
+            m_cursorHidden = false;
+        } else if (!MCLA_CVAR_GET_BOOL(mcla_hide_cursor)) {
             if (m_cursorHidden) {
                 SDL_ShowCursor();
                 m_cursorHidden = false;
@@ -885,12 +890,12 @@ void App::MainLoop() {
             }
         }
 
-        // Optional frame callback: never set today (no SetFrameCallback caller)
         if (m_frameCallback) {
             m_frameCallback();
         }
 
-        // Small sleep to prevent 100% CPU when idle
+        mcla::race::Tick(m_hwnd);
+
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
@@ -922,12 +927,6 @@ void App::HandleEvents() {
                 m_running = false;
                 break;
 
-            // F-609: hot-plug. SDL_Init(SDL_INIT_GAMEPAD) is set at
-            // src/app.cpp:179 but nothing ever opened a controller, so pads
-            // that were attached at launch and pads attached later were both
-            // invisible to the guest. The main thread owns every SDL_Gamepad*
-            // and does all of the sampling (see the threading model in
-            // kernel/xam.cpp).
             case SDL_EVENT_GAMEPAD_ADDED:
                 XamInputGamepadAdded(event.gdevice.which);
                 break;
@@ -936,10 +935,27 @@ void App::HandleEvents() {
                 XamInputGamepadRemoved(event.gdevice.which);
                 break;
 
-            // Wave 3 (§2.4): any mouse activity or focus gain restarts the idle
-            // timer and brings a hidden cursor straight back.
             case SDL_EVENT_MOUSE_MOTION:
-            case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                if (m_window && event.motion.windowID == SDL_GetWindowID(m_window) &&
+                    SDL_GetWindowRelativeMouseMode(m_window)) {
+                    MclaMouseLookMotion(event.motion.xrel, event.motion.yrel);
+                    break;
+                }
+                [[fallthrough]];
+            case SDL_EVENT_MOUSE_BUTTON_DOWN: {
+                const bool motion = event.type == SDL_EVENT_MOUSE_MOTION;
+                if (MclaOptionsPointerAvailable() && m_window &&
+                    (motion ? event.motion.windowID : event.button.windowID) == SDL_GetWindowID(m_window) &&
+                    (SDL_GetWindowFlags(m_window) & SDL_WINDOW_INPUT_FOCUS) &&
+                    !SDL_GetWindowRelativeMouseMode(m_window) &&
+                    (motion || event.button.button == SDL_BUTTON_LEFT)) {
+                    int width = 0, height = 0;
+                    SDL_GetWindowSize(m_window, &width, &height);
+                    MclaOptionsPointer(motion ? event.motion.x : event.button.x,
+                                       motion ? event.motion.y : event.button.y, width, height, !motion);
+                }
+                [[fallthrough]];
+            }
             case SDL_EVENT_MOUSE_WHEEL:
             case SDL_EVENT_WINDOW_FOCUS_GAINED:
                 m_lastMouseMs = SDL_GetTicks();
@@ -949,17 +965,17 @@ void App::HandleEvents() {
                 }
                 break;
 
-            // Never leave the cursor hidden once focus has left the window.
             case SDL_EVENT_WINDOW_FOCUS_LOST:
+                MclaMouseLookCapture(false);
+                [[fallthrough]];
             case SDL_EVENT_WINDOW_MOUSE_LEAVE:
+                MclaClearOptionsPointer();
                 if (m_cursorHidden) {
                     SDL_ShowCursor();
                     m_cursorHidden = false;
                 }
                 break;
 
-            // F9 owner pixel probe: record every draw covering the pixel under the cursor
-            // (owner_reports/f9_*). MCLA_NO_F9_PROBE=1 disables the key.
             case SDL_EVENT_KEY_DOWN:
                 if (event.key.key == SDLK_F9 && !event.key.repeat && !F9ProbeDisabled()) {
                     float mx = 0.0f, my = 0.0f;
@@ -969,16 +985,51 @@ void App::HandleEvents() {
                     if (ww > 0 && wh > 0)
                         mcla::native::D3D12Backend::F9RequestCapture(mx / static_cast<float>(ww), my / static_cast<float>(wh));
                 }
+                if (!event.key.repeat) {
+                    const bool shift = (event.key.mod & SDL_KMOD_SHIFT) != 0;
+                    switch (event.key.key) {
+                        case SDLK_F6:
+                            mcla::race::OnCommand(shift ? mcla::race::Command::RemoveLastGate
+                                                        : mcla::race::Command::AddGate);
+                            break;
+                        case SDLK_F7:
+                            mcla::race::OnCommand(shift ? mcla::race::Command::ClearCourse
+                                                        : mcla::race::Command::StartOrRestart);
+                            break;
+                        case SDLK_F10:
+                            mcla::race::OnCommand(mcla::race::Command::ToggleOverlay);
+                            break;
+                        default:
+                            break;
+                    }
+                }
                 break;
 
             default:
                 break;
         }
     }
-    // TEST-ONLY: MCLA_F9_AUTO_MS=<ms since SDL init> fires one F9 at window PIXEL (MCLA_F9_AUTO_X, MCLA_F9_AUTO_Y).
+
     {
+#ifdef MCLA_PGO_GEN
+        static const uint64_t s_pgoAtMs = [] { const char* e = std::getenv("MCLA_PGO_DUMP_AT"); return e && *e ? std::strtoull(e, nullptr, 10) * 1000ull : 0ull; }();
+        static bool s_pgoDone = false;
+        if (s_pgoAtMs && !s_pgoDone && SDL_GetTicks() >= s_pgoAtMs) {
+            s_pgoDone = true;
+            MCLA_LOG_ERROR("PGO-DUMP rc={}", __llvm_profile_write_file());
+        }
+#endif
+#ifdef MCLA_STACK_VERIFY
+        {
+            static uint64_t s_stkNext = 30000;
+            if (SDL_GetTicks() >= s_stkNext) {
+                s_stkNext += 10000;
+                MCLA_LOG_ERROR("STACK-VERIFY slow={}", mcla::native::g_stackSlowCount.load(std::memory_order_relaxed));
+            }
+        }
+#endif
         static const uint64_t s_autoMs = [] { const char* e = std::getenv("MCLA_F9_AUTO_MS"); return e && *e ? std::strtoull(e, nullptr, 10) : 0ull; }();
-        // MCLA_F9_AUTO_EVERY_MS=<ms> repeats it (max 40); X/Y may be comma lists, cycled per fire.
+
         static const uint64_t s_everyMs = [] { const char* e = std::getenv("MCLA_F9_AUTO_EVERY_MS"); return e && *e ? std::strtoull(e, nullptr, 10) : 0ull; }();
         static uint64_t s_nextMs = s_autoMs;
         static uint32_t s_fires = 0;
@@ -1002,9 +1053,6 @@ void App::HandleEvents() {
         }
     }
 
-    // Sample the input snapshot only AFTER the drain: SDL_PollEvent is what
-    // runs SDL_UpdateGamepads, so anything read before it is a frame behind.
-    // The guest thread copies this snapshot under a lock and never calls SDL.
     XamInputPoll();
 }
 
@@ -1026,40 +1074,22 @@ void App::OnResize(uint32_t width, uint32_t height) {
     MCLA_LOG_INFO("Window resized to {}x{}", width, height);
 }
 
-// FunctionDispatcher implementation
-//
-// DESIGN NOTE: the recompiled guest dispatch table lives in
-// Memory::InsertFunction / PPC_LOOKUP_FUNC (src/kernel/memory.h:170-176).
-// The dispatcher map (m_functions) is written by SetFunction and AllocateThunk
-// but read only by GetFunction – never at dispatch time, so SetFunction was
-// dead code on its own.  This fix also writes the real dispatch table so that
-// hooks installed via the dispatcher actually intercept guest calls.
-// GetFunction falls back to the dispatch table so the original can be
-// retrieved before the hook overwrites it.
-
 App::FunctionDispatcher::PPCFunc App::FunctionDispatcher::GetFunction(uint32_t addr) const {
-    // 1. Check the override map first (SetFunction registrations).
+
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         auto it = m_functions.find(addr);
         if (it != m_functions.end())
             return it->second;
     }
-    // 2. Fall back to the real dispatch table so the original generated
-    //    function can be retrieved before we overwrite it with a hook.
+
     return kernel::g_memory.FindFunction(addr);
 }
 
 void App::FunctionDispatcher::SetFunction(uint32_t addr, PPCFunc func) {
     std::lock_guard<std::mutex> lock(m_mutex);
     m_functions[addr] = func;
-    // Also install in the real dispatch table so guest calls actually
-    // reach the hook (or replacement) at runtime.
-    //
-    // F-952: only a VA inside the recompiled code range has a table row
-    // (PPC_LOOKUP_FUNC has no bound check, src/ppc_context.h:124). Writing a
-    // row for anything else lands at an unchecked offset inside the 4 GiB
-    // guest window and corrupts unrelated guest RAM, so refuse loudly instead.
+
     if (addr < static_cast<uint32_t>(PPC_CODE_BASE) ||
         addr >= static_cast<uint32_t>(PPC_CODE_BASE + PPC_CODE_SIZE)) {
         static std::atomic<uint32_t> s_refused{0};
@@ -1077,11 +1107,7 @@ void App::FunctionDispatcher::SetFunction(uint32_t addr, PPCFunc func) {
 
 uint32_t App::FunctionDispatcher::AllocateThunk(PPCFunc func, uint32_t originalAddr) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    // F-952: the thunk address must be dispatchable by the guest, so it comes
-    // from the in-code-range allocator (kernel/memory.h) instead of the old
-    // m_nextThunkAddr = 0x83000000 counter, which sat above the 4 GiB guest
-    // image and had no function-table row: a guest `bctrl` to it indexed the
-    // table out of bounds.
+
     const uint32_t thunkAddr =
         kernel::AllocateSyntheticGuestThunk(func, "dispatcher-thunk");
     if (thunkAddr == 0)
@@ -1091,5 +1117,4 @@ uint32_t App::FunctionDispatcher::AllocateThunk(PPCFunc func, uint32_t originalA
     return thunkAddr;
 }
 
-} // namespace mcla
-
+}

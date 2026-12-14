@@ -13,4 +13,4 @@ size_t BeforeSubmitObserverCount();
 
 bool VerifySubmitObserverOrderingForTests();
 
-}  // namespace mcla::renderer::hooks
+}

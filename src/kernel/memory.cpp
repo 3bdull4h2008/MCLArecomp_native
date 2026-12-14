@@ -1,7 +1,7 @@
 #include <stdafx.h>
 #include "memory.h"
 #include "heap.h"
-#include <intrin.h>  // F-374b mirror: _ReturnAddress() for caller_rva (as in guest_memory.cpp)
+#include <intrin.h>
 #include <atomic>
 #include <mutex>
 #include <vector>
@@ -9,35 +9,10 @@
 #include <unordered_map>
 #include "logging.h"
 
-// --- GUEST-LOAD-REFUSED / GUEST-REFUSED-SUM ----------------------------------
-// INSTRUMENT ONLY. It records refusals; it never writes *outVal, never changes a
-// return value, and never touches a caller.
-//
-// WHY. Every GuestMemoryHeap::Read* below refuses by `return false` WITHOUT
-// writing *outVal, and callers that drop the bool turn that into a silent 0
-// (src/gpu_cp.cpp:2096 and :2816 are `(void)...ReadU32BE(...)`). A refused read
-// is then indistinguishable from a guest word that really is 0. This is the
-// discriminator for the two competing causes of the current boot's only
-// C0000005 (guest 0x825FB348; host generated/ppc_xenon/ppc_recomp.121.cpp:25113
-// PPC_CALL_INDIRECT_FUNC(ctr.u32) reached with ctr==0):
-//   #1 the guest's *(obj+12) really is 0  -> GUEST-REFUSED-SUM total=0
-//   #2 the host fabricated that 0         -> GUEST-REFUSED-SUM total>0
-//
-// FLOOD CONTROL. These reads sit in the host hot path (gpu_cp.cpp:4078 and :2821
-// call ReadU32BE per loop element), so one persistently out-of-range pointer can
-// refuse thousands of times per frame. F-054: a marker that fires 2,000,000
-// times poisons the log. So the first 16 refusals print, then every 4096th, and
-// GUEST-REFUSED-SUM prints on that SAME cadence carrying the true `total` and the
-// number of rows deliberately dropped (`dropped`). That is the F-379/F-631
-// cap-shape rule: a short burst stays complete, a long one stays visible, and
-// total/dropped stop a reader mistaking the sample for the whole (F-630).
-// lo_va/hi_va bound the refused addresses, so "is the va inside the crashing
-// object's vtable chain" is answerable from the log without a re-run.
-// Because both markers are emission-only, ABSENCE of both across a full soak is
-// itself the measurement: total == 0.
-//
-// `why` is the check that refused: range = !IsValid(), av = the __try guard
-// caught an access violation, nullout = null out-pointer.
+extern "C" uintptr_t g_mclaMemWindowBase = 0;
+extern "C" unsigned long g_mclaMemWindowBranch = 0;
+extern "C" unsigned long g_mclaMemWindowState = 0;
+extern "C" unsigned long g_mclaMemWindowProtect = 0;
 
 namespace {
 
@@ -48,18 +23,13 @@ enum RefusedSite {
 constexpr uint64_t kRefPrintFirst = 16;
 constexpr uint64_t kRefPrintEvery = 4096;
 
-std::atomic<uint64_t> g_refusedTotal{0};  // every refusal, printed or not
-std::atomic<uint64_t> g_refusedRows{0};   // rows actually printed
+std::atomic<uint64_t> g_refusedTotal{0};
+std::atomic<uint64_t> g_refusedRows{0};
 std::atomic<uint64_t> g_refusedBySite[kRefSiteCount]{};
 std::atomic<uint32_t> g_refusedLo{0};
 std::atomic<uint32_t> g_refusedHi{0};
 std::atomic<bool> g_refusedAny{false};
 
-// Captured inside the SEH filter, formatted OUTSIDE the handler: allocating for
-// fmt/spdlog while an access violation is being handled can itself fault.
-// A filter expression must be a constant expression, so this is a named
-// function (it cannot be written as an inline-parameter call) and is invoked as
-// __except (GuestLoadAvFilter(GetExceptionInformation(), &fault), EXCEPTION_EXECUTE_HANDLER).
 struct GuestLoadFault {
     unsigned long code = 0;
     unsigned long long addr = 0;
@@ -69,7 +39,7 @@ int GuestLoadAvFilter(EXCEPTION_POINTERS* ep, void* ctx) {
     auto* f = static_cast<GuestLoadFault*>(ctx);
     if (ep && ep->ExceptionRecord) {
         f->code = ep->ExceptionRecord->ExceptionCode;
-        // Information[1] is the faulting DATA address; [0] is the access type.
+
         if (ep->ExceptionRecord->NumberParameters >= 2)
             f->addr = ep->ExceptionRecord->ExceptionInformation[1];
     }
@@ -87,17 +57,14 @@ void LogGuestLoadRefused(const char* fn, uint32_t va, size_t size, const char* w
     const uint64_t n = g_refusedTotal.fetch_add(1, std::memory_order_relaxed) + 1;
     g_refusedBySite[site].fetch_add(1, std::memory_order_relaxed);
     if (n > kRefPrintFirst && (n % kRefPrintEvery) != 0)
-        return;  // sampled out; the sum line below carries the true total
+        return;
 
     const uint64_t rows = g_refusedRows.fetch_add(1, std::memory_order_relaxed) + 1;
     const uint64_t total = g_refusedTotal.load(std::memory_order_relaxed);
     const uint32_t lo = g_refusedAny.load(std::memory_order_relaxed)
                             ? g_refusedLo.load(std::memory_order_relaxed) : 0;
     const uint32_t hi = g_refusedHi.load(std::memory_order_relaxed);
-    // Mirror ReportGuestViewU32Refused (src/guest_memory.cpp): caller_rva pinpoints
-    // the host frame (here the Read* wrapper, one frame shallower than the guest
-    // caller -- fn= above names the site), view_base/view_size name the live window.
-    // Instrument-only; IsValid guard unchanged (<0x1000 stays).
+
     const uintptr_t mbase = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     const uintptr_t cabs = reinterpret_cast<uintptr_t>(_ReturnAddress());
     const uint64_t caller_rva = (mbase && cabs > mbase) ? (cabs - mbase) : cabs;
@@ -134,7 +101,7 @@ static bool WriteWatchDisabledByEnv() {
 }
 #endif
 
-}  // namespace
+}
 
 std::atomic<bool> mcla::kernel::g_writeWatchActive{false};
 alignas(64) std::atomic<uint32_t> mcla::kernel::g_guestPageEpoch[mcla::kernel::kGuestPageCount]{};
@@ -146,7 +113,7 @@ uint64_t s_writeWatchSize = 0;
 bool s_writeWatchInitialized = false;
 UINT s_writeWatchInitRc = 0;
 DWORD s_writeWatchInitGran = 0;
-}  // namespace
+}
 
 void mcla::kernel::InitGuestWriteWatch(uint8_t* base, uint64_t size)
 {
@@ -214,6 +181,9 @@ void mcla::kernel::HarvestDirtyGuestPages()
     }
     if (!g_writeWatchActive.load(std::memory_order_acquire))
         return;
+    static thread_local std::vector<uint32_t> s_pageIdx;
+    s_pageIdx.clear();
+    {
     std::lock_guard<std::mutex> lock(s_writeWatchMutex);
     if (!g_writeWatchActive.load(std::memory_order_relaxed) || !s_writeWatchBase ||
         s_writeWatchSize <= kNullGuardBytes)
@@ -226,10 +196,16 @@ void mcla::kernel::HarvestDirtyGuestPages()
     {
         ULONG_PTR count = kScratchCap;
         DWORD granularity = 0;
+        static const SIZE_T s_spanBytes = [] {
+            const char* e = std::getenv("MCLA_WW_SPAN_MB");
+            return e ? static_cast<SIZE_T>(static_cast<uint32_t>(std::atoi(e)) << 20) : 0ull;
+        }();
+        const SIZE_T fullBytes = static_cast<SIZE_T>(s_writeWatchSize - kNullGuardBytes);
+        const SIZE_T rangeBytes = (s_spanBytes != 0 && s_spanBytes < fullBytes) ? s_spanBytes : fullBytes;
         const UINT rc = GetWriteWatch(
             WRITE_WATCH_FLAG_RESET,
             s_writeWatchBase + kNullGuardBytes,
-            static_cast<SIZE_T>(s_writeWatchSize - kNullGuardBytes),
+            rangeBytes,
             s_scratch.data(),
             &count,
             &granularity);
@@ -248,52 +224,81 @@ void mcla::kernel::HarvestDirtyGuestPages()
             const uint64_t off = static_cast<uint64_t>(addr - baseAddr);
             const uint32_t pageIdx = static_cast<uint32_t>(off >> kGuestPageShift);
             if (pageIdx < kGuestPageCount)
-            {
-                g_guestPageEpoch[pageIdx].fetch_add(1u, std::memory_order_release);
-            }
+                s_pageIdx.push_back(pageIdx);
         }
         if (count < kScratchCap)
             break;
     }
-    std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
+    if (!s_pageIdx.empty())
+    {
+        for (uint32_t p : s_pageIdx) g_guestPageEpoch[p].fetch_add(1u, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
 #endif
 }
 
 mcla::kernel::Memory::Memory()
 {
 #ifdef _WIN32
-    // First check if memory is already reserved or committed at the target address
+
     MEMORY_BASIC_INFORMATION mbi;
-    if (VirtualQuery((void*)0x100000000ull, &mbi, sizeof(mbi)) == sizeof(mbi) && 
+    if (VirtualQuery((void*)0x100000000ull, &mbi, sizeof(mbi)) == sizeof(mbi) &&
         (mbi.State == MEM_RESERVE || mbi.State == MEM_COMMIT))
     {
         base = (uint8_t*)0x100000000ull;
+        g_mclaMemWindowBranch = 1;
+        g_mclaMemWindowState = mbi.State;
+        g_mclaMemWindowProtect = mbi.Protect;
+        MCLA_LOG_WARN("MEM-WINDOW-ADOPT base=100000000 state={} protect={:X}",
+                      static_cast<uint32_t>(mbi.State), static_cast<uint32_t>(mbi.Protect));
     }
     else
     {
         const DWORD wwFlags = WriteWatchDisabledByEnv() ? 0u : MEM_WRITE_WATCH;
         base = (uint8_t*)VirtualAlloc((void*)0x100000000ull, PPC_MEMORY_SIZE, MEM_COMMIT | MEM_RESERVE | wwFlags, PAGE_READWRITE);
+        g_mclaMemWindowBranch = 2;
 
         if (base == nullptr)
+        {
             base = (uint8_t*)VirtualAlloc(nullptr, PPC_MEMORY_SIZE, MEM_COMMIT | MEM_RESERVE | wwFlags, PAGE_READWRITE);
+            g_mclaMemWindowBranch = 3;
+        }
 
         if (base == nullptr && wwFlags != 0u)
         {
             base = (uint8_t*)VirtualAlloc((void*)0x100000000ull, PPC_MEMORY_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            g_mclaMemWindowBranch = 4;
             if (base == nullptr)
+            {
                 base = (uint8_t*)VirtualAlloc(nullptr, PPC_MEMORY_SIZE, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                g_mclaMemWindowBranch = 5;
+            }
         }
+        MCLA_LOG_WARN("MEM-WINDOW-ALLOC base={:X} err={}",
+                      reinterpret_cast<uintptr_t>(base), GetLastError());
     }
 
     if (base == nullptr)
         return;
 
+    {
+        MEMORY_BASIC_INFORMATION wq{};
+        const uintptr_t probe = reinterpret_cast<uintptr_t>(base) + 0x829E0000ull;
+        const SIZE_T qs = VirtualQuery(reinterpret_cast<void *>(probe), &wq, sizeof(wq));
+        g_mclaMemWindowBase = reinterpret_cast<uintptr_t>(base);
+        g_mclaMemWindowState = wq.State;
+        g_mclaMemWindowProtect = wq.Protect;
+        MCLA_LOG_WARN("MEM-WINDOW base={:X} size={} probe={:X} q={} state={} protect={:X} type={:X}",
+                      reinterpret_cast<uintptr_t>(base), size, probe, qs, wq.State, wq.Protect, wq.Type);
+        spdlog::default_logger()->flush();
+    }
+
     DWORD oldProtect;
     VirtualProtect(base, mcla::kernel::kNullGuardBytes, PAGE_NOACCESS, &oldProtect);
     mcla::kernel::InitGuestWriteWatch(base, PPC_MEMORY_SIZE);
 #else
-    // MAP_FIXED_NOREPLACE below *is* the "already mapped there?" check: no
-    // /proc/self/maps parse needed. The two fallbacks omit it and may relocate.
+
     base = (uint8_t*)mmap((void*)0x100000000ull, PPC_MEMORY_SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
 
     if (base == (uint8_t*)MAP_FAILED)
@@ -308,8 +313,6 @@ mcla::kernel::Memory::Memory()
     mprotect(base, mcla::kernel::kNullGuardBytes, PROT_NONE);
 #endif
 
-    // Record the window size: IsInMemoryRange and boot_host's full-4GiB reuse
-    // test (boot_host.cpp:560) read it. Memory::Translate only asserts on it.
     size = PPC_MEMORY_SIZE;
 
     for (size_t i = 0; PPCFuncMappings[i].guest != 0; i++)
@@ -338,7 +341,7 @@ uint32_t mcla::kernel::AllocateSyntheticGuestThunk(PPCFunc* host, const char* ta
     {
         s_cursor -= 4;
         if (g_memory.FindFunction(s_cursor) != nullptr)
-            continue;  // a recompiled function owns this table row
+            continue;
         g_memory.InsertFunction(s_cursor, host);
         const uint32_t n = s_allocated.fetch_add(1, std::memory_order_relaxed) + 1;
         MCLA_LOG_WARN("THUNK-ALLOC #{} va={:08X} tag={} - synthetic guest VA inside "
@@ -356,12 +359,9 @@ uint32_t mcla::kernel::AllocateSyntheticGuestThunk(PPCFunc* host, const char* ta
     return 0;
 }
 
-// Checked, endian-explicit read/write helpers for GuestMemoryHeap
 bool mcla::kernel::GuestMemoryHeap::ReadU8(uint32_t guestAddr, uint8_t* outVal) const
 {
-    // No __try here (and none in ReadU16BE): a bad pointer AVs instead of
-    // refusing, so `why=av` can never originate from these two -- a silent zero
-    // is impossible from ReadU8/ReadU16BE.
+
     if (!IsValid(guestAddr, sizeof(uint8_t)))
     {
         LogGuestLoadRefused("ReadU8", guestAddr, sizeof(uint8_t), "range", kRefU8, 0, 0);
@@ -407,7 +407,7 @@ bool mcla::kernel::GuestMemoryHeap::ReadU32BE(uint32_t guestAddr, uint32_t* outV
     }
     const uint8_t* ptr = static_cast<const uint8_t*>(Translate(guestAddr));
     bool ok = false;
-    GuestLoadFault fault;  // filled by the filter, formatted outside the handler
+    GuestLoadFault fault;
     __try
     {
         const uint32_t beVal = *reinterpret_cast<const uint32_t*>(ptr);
@@ -416,8 +416,7 @@ bool mcla::kernel::GuestMemoryHeap::ReadU32BE(uint32_t guestAddr, uint32_t* outV
     }
     __except (GuestLoadAvFilter(GetExceptionInformation(), &fault), EXCEPTION_EXECUTE_HANDLER)
     {
-        // The filter already recorded the code and the faulting address; nothing
-        // is formatted while the exception is being handled.
+
     }
     if (!ok)
     {
@@ -461,10 +460,7 @@ bool mcla::kernel::GuestMemoryHeap::ReadU64BE(uint32_t guestAddr, uint64_t* outV
 
 bool mcla::kernel::GuestMemoryHeap::ReadF32BE(uint32_t guestAddr, float* outVal) const
 {
-    // Instrumented too: if this guard refuses, the inner ReadU32BE is never
-    // reached, so without its own line the event would be invisible. The two
-    // paths are mutually exclusive, so `total` still counts each refused load
-    // exactly once.
+
     if (!IsValid(guestAddr, sizeof(float)))
     {
         LogGuestLoadRefused("ReadF32BE", guestAddr, sizeof(float), "range", kRefF32, 0, 0);
@@ -477,7 +473,7 @@ bool mcla::kernel::GuestMemoryHeap::ReadF32BE(uint32_t guestAddr, float* outVal)
     }
     uint32_t beVal;
     if (!ReadU32BE(guestAddr, &beVal))
-        return false;  // already reported by ReadU32BE with why=av
+        return false;
     *outVal = *reinterpret_cast<const float*>(&beVal);
     return true;
 }
@@ -579,9 +575,9 @@ bool mcla::kernel::GuestMemoryHeap::Initialize()
         return true;
 
 #ifdef _WIN32
-    // First check if memory is already reserved/committed at the target address
+
     MEMORY_BASIC_INFORMATION mbi;
-    if (VirtualQuery((void*)kBaseAddress, &mbi, sizeof(mbi)) == sizeof(mbi) && 
+    if (VirtualQuery((void*)kBaseAddress, &mbi, sizeof(mbi)) == sizeof(mbi) &&
         (mbi.State == MEM_RESERVE || mbi.State == MEM_COMMIT))
     {
         m_base = (uint8_t*)kBaseAddress;
@@ -609,7 +605,7 @@ bool mcla::kernel::GuestMemoryHeap::Initialize()
     VirtualProtect(m_base, mcla::kernel::kNullGuardBytes, PAGE_NOACCESS, &oldProtect);
     mcla::kernel::InitGuestWriteWatch(m_base, kSize);
 #else
-    // On Linux, check if memory is already mapped at the target address
+
     m_base = (uint8_t*)mmap((void*)kBaseAddress, kSize, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE | MAP_FIXED_NOREPLACE, -1, 0);
 
     if (m_base == (uint8_t*)MAP_FAILED)
@@ -706,15 +702,6 @@ bool mcla::kernel::GuestMemoryHeap::IsValid(uint32_t guestAddr, size_t size) con
     if (!m_initialized || guestAddr == 0 || size == 0)
         return false;
 
-    // The first `kNullGuardBytes` of the heap are a deliberate PAGE_NOACCESS null guard (armed in
-    // Initialize and Adopt, and in the free-function window setup above -- grep the constant, the
-    // line numbers rotate), and the rest of the 4 GB is committed read/write. Without this
-    // clause a "checked" helper passes IsValid for a near-null guest pointer and
-    // then faults inside memcpy - which is what F-122 measured: 50 AVs in
-    // MemoryStreamServeRead's ReadBytes at wrapped src 0x00000C61 (#6: 0x0).
-    // F-782: the same collision recurred in code that bypassed this helper entirely -- heap.cpp's
-    // NotePhysLive swept the window with a raw `base + pos` from pos 0, and one of the five
-    // C0000005s in every boot was that sweep, not the guest.
     if (guestAddr < mcla::kernel::kNullGuardBytes)
         return false;
 
@@ -740,12 +727,6 @@ uint32_t mcla::kernel::GuestMemoryHeap::Alloc(size_t size, size_t alignment)
     return MapVirtual(ptr);
 }
 
-// Decompressed file bodies are the host's own copies, but they used to come from the
-// guest's physical pool: they exhausted it ~38s into boot, and the guest's own allocations
-// then failed (F-920). The range is reserved in the guest-virtual tracker on first use, so
-// NtAllocateVirtualMemory (including its top-down arm) can never hand it to the guest.
-// Starts above the RSC pseudo-virtual base 0x60000000's measured extent (0x60150000).
-// shortcut: bump-only, never reclaimed (433 MiB; a boot stages >383 MiB); stage lazily if it fills.
 namespace {
 struct HostBodyChunk {
     uint32_t addr;
@@ -801,13 +782,11 @@ static void InsertHostBodyFreeChunkLocked(uint32_t guestAddr, uint32_t chunkSize
         return;
     }
 
-    // Binary search for insertion point in address-sorted free list
     auto it = std::lower_bound(s_hostBodyFreeList.begin(), s_hostBodyFreeList.end(), guestAddr,
         [](const HostBodyChunk& chunk, uint32_t val) {
             return chunk.addr < val;
         });
 
-    // Guard against double-free or overlapping entries in free list
     if (it != s_hostBodyFreeList.end() && chunkEnd > it->addr) {
         MCLA_LOG_WARN("FreeHostBody: double-free or overlap at 0x{:08X} (overlaps next free chunk 0x{:08X})",
                       guestAddr, it->addr);
@@ -822,7 +801,6 @@ static void InsertHostBodyFreeChunkLocked(uint32_t guestAddr, uint32_t chunkSize
         }
     }
 
-    // Coalesce only within the owning extent so unrelated or non-contiguous extents stay isolated.
     const bool mergeLeft = (it != s_hostBodyFreeList.begin() &&
                             std::prev(it)->addr >= extent.base &&
                             (static_cast<uint64_t>(std::prev(it)->addr) + std::prev(it)->size == guestAddr));
@@ -831,7 +809,7 @@ static void InsertHostBodyFreeChunkLocked(uint32_t guestAddr, uint32_t chunkSize
                              (chunkEnd == it->addr));
 
     if (mergeLeft && mergeRight) {
-        // Complete 3-way coalescing: bridge predecessor and successor into one unified block
+
         auto prev = std::prev(it);
         prev->size += chunkSize + it->size;
         s_hostBodyFreeList.erase(it);
@@ -845,7 +823,7 @@ static void InsertHostBodyFreeChunkLocked(uint32_t guestAddr, uint32_t chunkSize
         s_hostBodyFreeList.insert(it, {guestAddr, chunkSize});
     }
 }
-} // namespace
+}
 
 uint32_t mcla::kernel::GuestMemoryHeap::AllocHostBody(size_t size)
 {
@@ -862,7 +840,6 @@ uint32_t mcla::kernel::GuestMemoryHeap::AllocHostBody(size_t size)
     std::lock_guard<std::mutex> lock(s_hostBodyMutex);
     RegisterHostBodyExtentLocked(kHostArenaVa, kHostArenaEnd);
 
-    // 1. Search free list for best fit / first fit
     for (size_t i = 0; i < s_hostBodyFreeList.size(); ++i) {
         if (s_hostBodyFreeList[i].size >= need) {
             uint32_t allocAddr = s_hostBodyFreeList[i].addr;
@@ -880,12 +857,9 @@ uint32_t mcla::kernel::GuestMemoryHeap::AllocHostBody(size_t size)
         }
     }
 
-    // 2. Bump pointer within the current extent
     if (need > s_hostBodyEnd - s_hostBodyBump) {
-        // The fixed 432 MiB arena fills ~3 min into a boot with distinct
-        // members alone (city4.log); grow by tracked guest-virtual extents so
-        // a growth can never overlap a guest allocation.
-        constexpr uint32_t kGrow = 256u << 20;  // owner: grow generously now, trim later
+
+        constexpr uint32_t kGrow = 256u << 20;
         const uint32_t grow = need > kGrow ? ((need + 0xFFFFu) & ~0xFFFFu) : kGrow;
         uint32_t base = 0;
         if (AllocVirtualAny(grow, false, true, false, &base)) {
@@ -965,17 +939,11 @@ mcla::kernel::GuestMemoryHeap& mcla::kernel::GuestMemoryHeap::Instance()
     return instance;
 }
 
-// --- Guest-virtual region tracking -------------------------------------------
-// Coarse, allocation-granular bookkeeping (not page-granular): enough to make
-// NtAllocateVirtualMemory/NtFreeVirtualMemory/NtQueryVirtualMemory honest
-// without inventing a second allocator model. The flat window remains
-// identity-mapped; only STATE is tracked.
-
 namespace {
 constexpr uint32_t kVirtPage = mcla::kernel::GuestMemoryHeap::kGuestVirtualPageSize;
 
 uint32_t RoundUpPage(uint32_t v) { return (v + kVirtPage - 1) & ~(kVirtPage - 1); }
-} // namespace
+}
 
 bool mcla::kernel::GuestMemoryHeap::QueryVirtualRegion(uint32_t addr, VirtualRegionInfo* out) const
 {
@@ -994,7 +962,7 @@ bool mcla::kernel::GuestMemoryHeap::QueryVirtualRegion(uint32_t addr, VirtualReg
             return true;
         }
     }
-    // Untracked: report FREE within the window (page-granular slice).
+
     if (addr < kGuestVirtualBase || addr >= kGuestVirtualEnd)
         return false;
     uint32_t nextBound = kGuestVirtualEnd;
@@ -1025,7 +993,6 @@ bool mcla::kernel::GuestMemoryHeap::AllocVirtualFixed(uint32_t base, uint32_t si
     std::lock_guard<std::mutex> lock(m_virtualMutex);
     const uint32_t end = base + size;
 
-    // 1) Exact-match re-commit / upgrade / reserve-no-op.
     for (auto& r : m_virtualRegions)
     {
         if (r.base == base && r.size == size)
@@ -1044,10 +1011,6 @@ bool mcla::kernel::GuestMemoryHeap::AllocVirtualFixed(uint32_t base, uint32_t si
         }
     }
 
-    // 2) Contained within ONE existing region: legal reserve->commit /
-    //    sub-commit (Xenia allows page-granular commit inside reservations;
-    //    our bookkeeping is region-granular, so we upgrade the whole region
-    //    but zero only the freshly-committed sub-range).
     const VirtualRegion* containing = nullptr;
     for (const auto& r : m_virtualRegions)
     {
@@ -1059,7 +1022,7 @@ bool mcla::kernel::GuestMemoryHeap::AllocVirtualFixed(uint32_t base, uint32_t si
     }
     if (containing)
     {
-        // Re-scan for the same element to get a non-const ref (search used const&).
+
         for (auto& r : m_virtualRegions)
         {
             if (&r == containing)
@@ -1079,11 +1042,10 @@ bool mcla::kernel::GuestMemoryHeap::AllocVirtualFixed(uint32_t base, uint32_t si
         }
     }
 
-    // 3) Otherwise the whole range must be free of any region.
     for (const auto& r : m_virtualRegions)
     {
         if (r.base < end && base < r.base + r.size)
-            return false; // partial overlap = real conflict
+            return false;
     }
 
     if (commit && zeroFresh)
@@ -1106,7 +1068,7 @@ bool mcla::kernel::GuestMemoryHeap::AllocVirtualAny(uint32_t size, bool topDown,
 
     if (!topDown)
     {
-        // Walk regions in order; first gap before/between/after them wins.
+
         uint32_t cursor = kGuestVirtualBase;
         for (const auto& r : m_virtualRegions)
         {
@@ -1127,14 +1089,13 @@ bool mcla::kernel::GuestMemoryHeap::AllocVirtualAny(uint32_t size, bool topDown,
         {
             if (commit && zeroFresh)
                 memset(Base() + cursor, 0, size);
-            m_virtualRegions.emplace_back(VirtualRegion{cursor, size, commit}); // append at end
+            m_virtualRegions.emplace_back(VirtualRegion{cursor, size, commit});
             *outBase = cursor;
             return true;
         }
         return false;
     }
 
-    // Top-down: last gap near the window end.
     uint32_t hi = kGuestVirtualEnd;
     for (auto it = m_virtualRegions.rbegin(); it != m_virtualRegions.rend(); ++it)
     {
@@ -1171,9 +1132,7 @@ bool mcla::kernel::GuestMemoryHeap::DecommitVirtual(uint32_t base, uint32_t size
     {
         if (base >= r.base && base < r.base + r.size)
         {
-            // MCLA_TEMP_MEMSEM_DECOMMIT=1: a decommit of a sub-range must not flip the WHOLE reservation to uncommitted
-            // (Xenia tracks pages; MmQueryAddressProtect/NtQueryVM read this flag). Zero the range now so a later
-            // re-commit still sees fresh pages (the commit path only zeroes when the region flag was clear).
+
             static const bool s_dc = [] { const char* e = std::getenv("MCLA_TEMP_MEMSEM_DECOMMIT"); return !(e && e[0] == '0'); }();
             if (s_dc && size != 0)
             {

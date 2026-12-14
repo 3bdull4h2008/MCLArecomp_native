@@ -206,4 +206,4 @@ bool VerifyTraceFileForTests() {
     return true;
 }
 
-} // namespace mcla::native
+}

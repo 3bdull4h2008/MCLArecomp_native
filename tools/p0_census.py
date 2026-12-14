@@ -27,14 +27,14 @@ DOMAIN_LABELS = {
     },
     "ALLOCATOR": {
         "ok": {"ok", "safe"},
-        "attention": {"attention", "unsafe", "reset-failed"},
+        "attention": {"attention", "unsafe", "reset-failed", "signal-failed"},
         "unknown": {"unknown", "fence-unknown"},
         "recovered": {"recovered"},
     },
     "RESOLVED": {
-        "ok": {"ok", "exact", "not-stale", "exact-depth"},
+        "ok": {"ok", "exact", "not-stale", "exact-depth", "barrier-ok", "order-rejected"},
         "attention": {"attention", "fallback-dim", "stale", "rejected", "format-mismatch",
-                      "format-fallback", "non-last-winner", "fallback-srv"},
+                      "format-fallback", "non-last-winner", "fallback-srv", "barrier-failed", "order-violation"},
         "unknown": {"unknown", "metadata-unknown", "frame-underflow", "staging-unknown"},
         "not-applicable": {"not-applicable", "depth-fallback"},
     },

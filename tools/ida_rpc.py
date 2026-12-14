@@ -1,30 +1,25 @@
-﻿"""Client for the local IDA idalib server (headless decompiler / xrefs).
+"""Client for a local IDA idalib MCP server (headless decompiler / xrefs).
 
-Three things about this endpoint cost real time repeatedly. All three are encoded
-here, which is why this file exists in two revisions (F-350 audit):
+Start the server yourself before using this module, against the raw guest
+image rather than the .xex: idalib dies on the .xex with
+`RuntimeError: failed to analyze input file`, while the decompressed guest
+image opens normally. The endpoint defaults to http://127.0.0.1:8745/mcp and
+is overridden by IDA_RPC_URL.
 
-1. Start it against the RAW GUEST IMAGE, not the .xex.
-   `idalib-mcp.exe "build\\game_data\\default.xex"` dies with
-   `RuntimeError: failed to analyze input file`. The working database is
-   `build/cache/mcla_pe.bin` (per `get_metadata`: base 0x82000000, size 0xad3000):
+RISK: this module never starts or stops the server. If one is already
+listening, ATTACH to it -- never run a helper that does `taskkill /F /IM
+idalib-mcp.exe`, which destroys another session's database (rule 11).
 
-     "C:/Users/abdul/.local/share/mcp/idamcp-venv/Scripts/idalib-mcp.exe" \
-         -v "C:/Users/abdullah/OneDrive/Documents/mcla pc/build/cache/mcla_pe.bin"
+Protocol requirements (each has cost real time; both are encoded below):
 
-   Check first: `tasklist | grep -i idalib`. If a server is already listening,
-   ATTACH â€” never run ida-bridge.py in that case; its `taskkill /F /IM
-   idalib-mcp.exe` destroys another session's database (rule 11).
-
-2. The request must advertise BOTH media types. Without
-   `Accept: application/json, text/event-stream` the server answers
-   `406 Not Acceptable`, including for `tools/call` routed through the stdio
-   proxy â€” `ida-pro-mcp.exe --transport stdio` forwards without that header (its
-   `tools/list` succeeds, so it looks alive); NOT a workaround â€” use this module.
-
-3. The JSON-RPC result does not arrive in the HTTP body's first bytes; it is
+1. Accept must carry both media types, `application/json, text/event-stream`.
+   Without it the server answers `406 Not Acceptable`, including for
+   `tools/call` routed through the stdio proxy, which forwards requests
+   without that header (its `tools/list` still succeeds, so it looks alive).
+2. The JSON-RPC result does not arrive in the HTTP body's first bytes; it is
    streamed as server-sent events on the same response. A client that calls
-   `read()` gets an empty string and concludes IDA is broken. Read lines until a
-   `data:` payload appears (implemented below).
+   `read()` gets an empty string and concludes IDA is broken. Read lines until
+   a `data:` payload appears (implemented below).
 
 Usage:
   python tools/ida_rpc.py list
@@ -32,18 +27,19 @@ Usage:
   python tools/ida_rpc.py call decompile_function '{"address":"0x821BC140"}'
   python tools/ida_rpc.py call get_xrefs_to      '{"address":"0x82461378"}'
 
-Remember docs/PROGRAM_GUIDE.md Â§4/Â§10: an IDA xref list is a hypothesis until the
-raw words at build/cache/mcla_pe.bin (offset = VA - 0x82000000, big-endian) agree,
-and generated/ppc_xenon/*.cpp is ground truth for function bodies.
+An IDA xref list is a hypothesis until the raw guest-image words agree
+(offset = VA - 0x82000000, big-endian), and generated/ppc_xenon/*.cpp is
+ground truth for function bodies.
 """
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
 
-URL = "http://127.0.0.1:8745/mcp"
+URL = os.environ.get("IDA_RPC_URL") or "http://127.0.0.1:8745/mcp"
 PROTOCOL = "2024-11-05"
-# Accept must carry both media types; see point 2 in the module docstring.
+# Accept must carry both media types; see protocol requirement 1 above.
 BASE_HEADERS = {"Content-Type": "application/json",
                 "Accept": "application/json, text/event-stream"}
 

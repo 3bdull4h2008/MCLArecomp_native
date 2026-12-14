@@ -8,8 +8,26 @@
 #include <cstdint>
 
 #include "gpu_cp.h"
+#include "ppc_config.h"
+#include "ppc_context.h"
+#include "kernel/memory.h"
+
+thread_local bool t_inSafeExcept = false;
+void MclaSetGuestAspect(float) {}
+void MclaFeProbeTick() {}
+bool MclaGameplayHudRecent() { return false; }
+
+namespace mcla::kernel {
+std::atomic<bool> g_writeWatchActive{false};
+std::atomic<uint32_t> g_guestPageEpoch[kGuestPageCount]{};
+}
+
+namespace mcla::gnh {
+float LastGuestZClear() { return 1.0f; }
+}
 
 namespace mcla::gpu {
+uint32_t CpGammaLut256(uint32_t[256]) { return 0; }
 void PageWatchOnWrite(uint32_t guestAddr, uint32_t value) {
     (void)guestAddr;
     (void)value;
@@ -71,6 +89,9 @@ CpGuestRenderTarget CpGuestRenderTargetInfo() { return CpGuestRenderTarget{}; }
 }  // namespace mcla::gpu
 
 namespace mcla::native {
+std::atomic<bool> g_moviePhase{false};
+std::atomic<size_t> g_memUntileBytes{0}, g_memVsCache{0}, g_memPsCache{0};
+void PerfOnPresent() {}
 // d3d12_backend.cpp calls this when it stamps a guest render target. The real
 // table lives in src/renderer/, which this validator does not link; 0 is the
 // documented "unknown format" answer callers already handle.

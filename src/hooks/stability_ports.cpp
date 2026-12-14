@@ -1,12 +1,3 @@
-// Wave 1 stability & performance ports (2026-11-18).
-//
-// All guest offsets and ABI contracts in this TU were directly verified against
-// generated/ppc_xenon/*.cpp and build/cache/mcla_pe.bin:
-//   - sub_8221BE98 (ppc_recomp.25.cpp:16112) : camera-flight warp recovery
-//   - sub_822BC658 (ppc_recomp.43.cpp:6921)  : racing AI brain reset null guard
-//   - sub_821E1598 (ppc_recomp.19.cpp:20458) : AES-NI 16-round ECB script decrypt
-//   - sub_821E4B20 (ppc_recomp.19.cpp:28944) : zlib 1.2.3 inflate_fast
-
 #include "hooks/hooks.h"
 #include "generated/ppc_xenon/ppc_recomp_shared.h"
 #include "cpu/ppc_context.h"
@@ -36,17 +27,6 @@ bool EnvEnabled(const char *name) {
   return e != nullptr && e[0] == '1';
 }
 
-// ===========================================================================
-// 1. Camera-flight warp recovery (sub_8221BE98)
-//
-// Verified against generated/ppc_xenon/ppc_recomp.25.cpp:
-//   sub_8221BE98 (:16112) : kCineScriptPtr = 0x8286D8F0 (:16534-16538),
-//     kCineGpsInterlock = 293 (:16540), kWarperDone = 276 (:16542),
-//     kWarperState = 288 (:16544), kWarperTransition = 296 (:16436),
-//     kStateWaitTimed = 19, kStateWaitCinematic = 20, kStateIdle = 29.
-//   sub_8221B8C8 (:15208) : kWarperEventId = 256 (:15231),
-//     kWarperPending = 300 (:15249), calls sub_8221B790 (:15332).
-// ===========================================================================
 constexpr uint32_t kCineScriptPtr = 0x8286D8F0u;
 constexpr uint32_t kCineGpsInterlock = 293u;
 
@@ -226,9 +206,6 @@ void WatchWarper(PPCContext &ctx, uint8_t *base, uint32_t warper, float dt) {
   }
 }
 
-// ===========================================================================
-// 2. Native AES-NI 16-round ECB script decrypt (sub_821E1598 + sub_821E0FF0)
-// ===========================================================================
 bool HostHasAesNi() {
   static const bool s_has = []() {
     int info[4] = {};
@@ -259,27 +236,9 @@ void AesDecrypt16xBlocksAesNi(uint8_t *buf, uint32_t len, const uint8_t *rkBytes
 }
 
 std::mutex g_aesCheckMtx;
-// 0 = untested, 1 = passed, -1 = failed
+
 std::atomic<int> g_aesSelfCheckState{0};
 
-// ===========================================================================
-// 3. Native zlib 1.2.3 inflate_fast (sub_821E4B20)
-//
-// All struct offsets verified directly against generated/ppc_xenon/ppc_recomp.19.cpp:
-//   z_stream (r3):
-//     +0  next_in    +4  avail_in   +12 next_out   +16 avail_out
-//     +24 msg        +28 state
-//   inflate_state (r30):
-//     +0  mode       +40 wsize      +44 whave      +48 wnext (write)
-//     +52 window     +56 hold       +60 bits
-//     +76 lencode    +80 distcode   +84 lenbits    +88 distbits
-//   code entry (BE 4 bytes):
-//     +0 op (u8), +1 bits (u8), +2..+3 val (BE u16)
-//   Error strings in build/cache/mcla_pe.bin:
-//     0x820168B0 = "invalid literal/length code"
-//     0x820168CC = "invalid distance code"
-//     0x82016938 = "invalid distance too far back"
-// ===========================================================================
 constexpr uint32_t kZlibMsgBadLitLen = 0x820168B0u;
 constexpr uint32_t kZlibMsgBadDist   = 0x820168CCu;
 constexpr uint32_t kZlibMsgTooFar    = 0x82016938u;
@@ -307,7 +266,6 @@ bool RunNativeInflateFast(uint32_t strmVa, uint32_t start) {
     return false;
   }
 
-  // inflate_fast preconditions in inflate() (sub_821DEE40:17296-17303)
   if (availIn < 6u || availOut < 258u || start < availOut) {
     return false;
   }
@@ -364,7 +322,7 @@ bool RunNativeInflateFast(uint32_t strmVa, uint32_t start) {
 
   uint32_t inIdx = 0;
   const uint32_t lastIdx = availIn - 5u;
-  uint32_t outIdx = outPrefix; // relative to begBase
+  uint32_t outIdx = outPrefix;
   const uint32_t endIdx = outPrefix + (availOut - 257u);
 
   const uint32_t lmask = (1u << lenbits) - 1u;
@@ -437,7 +395,7 @@ bool RunNativeInflateFast(uint32_t strmVa, uint32_t start) {
               len -= fromWin;
               std::memcpy(begBase + outIdx, windowBase + winPos, fromWin);
               outIdx += fromWin;
-              // Rest comes from current output buffer at outIdx - dist
+
               for (uint32_t i = 0; i < len; ++i) {
                 begBase[outIdx + i] = begBase[outIdx + i - dist];
               }
@@ -485,7 +443,7 @@ bool RunNativeInflateFast(uint32_t strmVa, uint32_t start) {
             outIdx += len;
           }
         } else {
-          // Copy from output buffer (may overlap when dist < len)
+
           for (uint32_t i = 0; i < len; ++i) {
             begBase[outIdx + i] = begBase[outIdx + i - dist];
           }
@@ -536,11 +494,7 @@ bool RunNativeInflateFast(uint32_t strmVa, uint32_t start) {
   return true;
 }
 
-} // namespace
-
-// ===========================================================================
-// Global C++-linkage hook definitions (declared in src/hooks/hooks.h)
-// ===========================================================================
+}
 
 PPC_FUNC(sub_8221BE98) {
   const uint32_t warper = ctx.r3.u32;
@@ -673,3 +627,4 @@ PPC_FUNC(sub_821E4B20) {
   }
   __imp__sub_821E4B20(ctx, base);
 }
+

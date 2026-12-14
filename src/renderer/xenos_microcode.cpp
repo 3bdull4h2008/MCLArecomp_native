@@ -12,7 +12,7 @@ const char* EnumName(const std::array<const char*, N>& names, E value) {
     return idx < names.size() ? names[idx] : "?";
 }
 
-}  // namespace
+}
 
 bool ControlFlowInstruction::IsExec() const {
     switch (opcode) {
@@ -56,18 +56,9 @@ ControlFlowInstruction DecodeControlFlow(uint32_t word0, uint16_t word1) {
 }
 
 size_t ComputeControlFlowByteBound(const uint8_t* code, size_t code_size) {
-    // Sequential, self-limiting walk that mirrors the XenosRecomp pass-1
-    // clamp (.research/XenosRecomp/XenosRecomp/shader_recompiler.cpp
-    // 1508-1560, where instrSize shrinks to min(instrSize, address * 12)):
-    // the loop limit is the evolving bound, so decode stops at the first
-    // executable region instead of scanning the whole payload (where
-    // instruction data can decode as a bogus exec with a tiny address and
-    // truncate the program to ~1 block).
+
     size_t bound = code_size;
-    // Only walk fully-contained 12-byte blocks. A malformed stream whose
-    // shaderSize is not a multiple of 12 would otherwise read up to 11 bytes
-    // past the end on the final partial block. Exec-derived bounds are always
-    // multiples of 12, so this only ever trims the initial code_size guard.
+
     for (size_t instr_addr = 0; instr_addr + 12 <= bound; instr_addr += 12) {
         const uint8_t* blk = code + instr_addr;
         uint32_t w0 = AssembleBE32(blk);
@@ -126,11 +117,7 @@ DecodedInstruction DecodeInstruction(uint32_t word0, uint32_t word1,
     DecodedInstruction instr;
 
     if (isFetch) {
-        // FetchInstruction (XenosRecomp shader_code.h):
-        //   word0: opcode:5, srcReg:6, srcRegAm:1, dstReg:6, dstRegAm:1,
-        //          (vfetch: mustBeOne:1 / tfetch: fetchValidOnly:1),
-        //          constIndex:5, (vfetch: constIndexSelect:2 / tfetch: texCoordDenorm:1),
-        //          srcSwizzle:(vfetch 2 / tfetch 6)
+
         instr.kind = (word0 & 0x1F) == 0 ? InstructionKind::VertexFetch
                                          : InstructionKind::TextureFetch;
         instr.fetchOpcode = static_cast<FetchOpcode>(word0 & 0x1F);
@@ -141,21 +128,7 @@ DecodedInstruction DecodeInstruction(uint32_t word0, uint32_t word1,
         instr.constIndex = (word0 >> 20) & 0x1F;
 
         if (instr.kind == InstructionKind::VertexFetch) {
-            // VertexFetchInstruction:
-            //   word0: ... constIndexSelect:2 (bits 25-26), prefetchCount:3 (27-29),
-            //          srcSwizzle:2 (30-31)
-            //   word1: dstSwizzle:12, formatCompAll:1(12), numFormatAll:1(13),
-            //          signedRfModeAll:1(14), isIndexRounded:1(15),
-            //          format:6(16-21), reserved2:2(22-23), expAdjust:6(24-29),
-            //          isMiniFetch:1(30), isPredicated:1(31)
-            //   word2: stride:8, offset:23, predCondition:1
-            // Below, all fields match this layout: isSigned/isNormalized
-            // are formatCompAll/numFormatAll (signedRfModeAll at bit 14
-            // has no DecodedInstruction field and is not read), and
-            // expAdjust is bits 24-29, AFTER the 2 reserved2 bits at
-            // 22-23. Reading it two bits low (>>22) folds reserved2 into
-            // the low end of the value, i.e. reports 4x the true
-            // adjustment on any word where expAdjust != 0.
+
             instr.constIndexSelect = (word0 >> 25) & 0x3;
             instr.prefetchCount = (word0 >> 27) & 0x7;
             instr.srcSwizzle = (word0 >> 30) & 0x3;
@@ -175,32 +148,7 @@ DecodedInstruction DecodeInstruction(uint32_t word0, uint32_t word1,
             if (instr.offset >= (1 << 22)) instr.offset -= (1 << 23);
             instr.predicateCondition = ((word2 >> 31) & 0x1) != 0;
         } else {
-            // TextureFetchInstruction:
-            //   word0: ... fetchValidOnly:1(19), constIndex:5(20-24),
-            //          texCoordDenorm:1(25), srcSwizzle:6(26-31)
-            //   word1: dstSwizzle:12, mag/min/mip/vol filters, aniso, arbitrary,
-            //          useCompLod, useRegLod, unk, isPredicated (bit 31)
-            //   word2: useRegGradients:1, sampleLocation:1, lodBias:7, :5,
-            //          dimension:2 (bits 14-15), offsetX/Y/Z:5 each,
-            //          predCondition:1
-            //
-            // F-900 (2026-10-27): THE dimension SHIFT IS 14, NOT 13 -- MEASURED,
-            // settling F-898(h). The old read took bits 13-14 (the comment above
-            // even admitted the discrepancy against its own bitfield line). Raw
-            // word from the live psB=48 program's tfetch (CP-SHADER-BODY in
-            // build/g944.log and g945.log, body
-            // [00000000 2001c400 22000009 10080001 1f1ff688 00004000 ...],
-            // fetch instr at dwords 3-5): word2 = 0x00004000.
-            //   (0x4000 >> 13) & 3 = 2  -> translator chose tCube (t3)
-            //   (0x4000 >> 14) & 3 = 1  -> t2D (t1)
-            // The descriptor for the SAME texture decodes dimension = 1 (2D,
-            // TEX-SLOT-DECIDE rows: dim=1 fmt=19 256x256) and the bind lands at
-            // heap slot 1 (t1), so the CORRECT shader resource is t2D/t1 -- the
-            // reference read agrees with both independent facts, and the old read
-            // made the shader sample tCube/t3 (a NULL SRV) while the real texture
-            // sat at t1: the black screen. ucode.h:868-874 places dimension:2 at
-            // bits 14-15 (fields: use_reg_gradients:1, sample_location:1,
-            // lod_bias:7, unused:5, dimension:2) -- the reference layout holds.
+
             instr.srcSwizzle = (word0 >> 26) & 0x3F;
             instr.dstSwizzle = word1 & 0xFFF;
             instr.magFilter = (word1 >> 12) & 0x3;
@@ -213,8 +161,7 @@ DecodedInstruction DecodeInstruction(uint32_t word0, uint32_t word1,
             instr.useRegGradients = (word2 & 0x1) != 0;
             instr.dimension = (word2 >> 14) & 0x3;
             instr.predicateCondition = ((word2 >> 31) & 0x1) != 0;
-            // ucode.h:832-838, 868-878: lod_bias:7 (2-8, x 1/16), dimension:2 (14-15),
-            // offset_x:5 (16-20), offset_y:5 (21-25), offset_z:5 (26-30), all signed two's complement.
+
             const auto sext = [](uint32_t v, uint32_t bits) -> int32_t {
                 const uint32_t signBit = 1u << (bits - 1u);
                 const uint32_t mask = (1u << bits) - 1u;
@@ -227,28 +174,13 @@ DecodedInstruction DecodeInstruction(uint32_t word0, uint32_t word1,
             instr.texOffsetZ = static_cast<float>(sext(word2 >> 26, 5)) * 0.5f;
             instr.texCoordDenorm = ((word0 >> 25) & 0x1) != 0;
         }
-        // Known fetch opcodes are the sparse FetchOpcode enum members
-        // {0,1,16,17,18,19,24,25,26}; the rest are the "f?N" placeholders in
-        // FetchOpcodeName and are flagged unknown here. Lowering keys on the
-        // VertexFetch/TextureFetch kind only, so without this flag an
-        // unfilled opcode would be emitted as a plain fetch instead of
-        // failing the Phase 5 unknown-opcode gate.
+
         const uint32_t fo = static_cast<uint32_t>(instr.fetchOpcode);
         instr.unknown = !(fo == 0 || fo == 1 || (fo >= 16 && fo <= 19) ||
                           (fo >= 24 && fo <= 26));
         return instr;
     }
 
-    // ALU (XenosRecomp AluInstruction):
-    //   word0: vectorDest:6, vectorDestRelative:1, absConstants:1, scalarDest:6,
-    //          scalarDestRelative:1, exportData:1, vectorWriteMask:4,
-    //          scalarWriteMask:4, vectorSaturate:1, scalarSaturate:1,
-    //          scalarOpcode:6
-    //   word1: src3Swizzle:8, src2Swizzle:8, src1Swizzle:8, src3Negate:1,
-    //          src2Negate:1, src1Negate:1, predicateCondition:1, isPredicated:1,
-    //          constAddressRegisterRelative:1, const1Relative:1, const0Relative:1
-    //   word2: src3Register:8, src2Register:8, src1Register:8,
-    //          vectorOpcode:5, src3Select:1, src2Select:1, src1Select:1
 instr.kind = InstructionKind::Alu;
     instr.vectorDest = word0 & 0x3F;
     instr.vectorDestRelative = ((word0 >> 6) & 0x1) != 0;
@@ -290,4 +222,4 @@ instr.kind = InstructionKind::Alu;
     return instr;
 }
 
-}  // namespace mcla::renderer
+}

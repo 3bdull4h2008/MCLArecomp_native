@@ -77,7 +77,9 @@ private:
 
 // Helper to create a mock pipeline state
 inline Microsoft::WRL::ComPtr<ID3D12PipelineState> MakeMockPipeline(uint64_t) {
-    return Microsoft::WRL::ComPtr<ID3D12PipelineState>(new MockPipelineState());
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+    pipeline.Attach(new MockPipelineState());
+    return pipeline;
 }
 
 namespace fs = std::filesystem;
@@ -235,6 +237,7 @@ static bool ExercisePipelineKeys() {    bool ok = true;
     s1.depthStencilState = 0x9abc;
     s1.topology = 3; // triangle list
     s1.sampleCount = 1;
+    s1.derivation = kStateDerivedExplicit;
 
     PipelineKey k1 = ComputePipelineKey(0xA, 0xB, 0xC, s1);
     PipelineKey k2 = ComputePipelineKey(0xA, 0xB, 0xC, s1); // same
@@ -248,22 +251,27 @@ static bool ExercisePipelineKeys() {    bool ok = true;
     // Bounded FIFO eviction.
     PipelineCache cache(3);
     cache.Insert(k1, MakeMockPipeline(1));
-    cache.Insert(k3, MakeMockPipeline(2));
+    const auto original = MakeMockPipeline(2);
+    cache.Insert(k3, original);
     PipelineKey k4 = ComputePipelineKey(1, 2, 3, s1);
     PipelineKey k5 = ComputePipelineKey(4, 5, 6, s1);
     cache.Insert(k4, MakeMockPipeline(3));
     cache.Insert(k5, MakeMockPipeline(4)); // evicts k1
 
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> handle;
-    if (cache.Find(k1, handle)) { std::printf("  !! evicted key still present\n"); ok = false; }
-    if (!cache.Find(k3, handle)) { std::printf("  !! k3 lookup failed\n"); ok = false; }
-    if (!cache.Find(k4, handle)) { std::printf("  !! k4 lookup failed\n"); ok = false; }
-    if (!cache.Find(k5, handle)) { std::printf("  !! k5 lookup failed\n"); ok = false; }
+    const auto lookup = [&](const PipelineKey& key) {
+        return cache.GetOrCompile(key, {}, {}, {}, "shader_pipeline_validator", nullptr, false);
+    };
+    if (lookup(k1)) { std::printf("  !! evicted key still present\n"); ok = false; }
+    if (!lookup(k3)) { std::printf("  !! k3 lookup failed\n"); ok = false; }
+    if (!lookup(k4)) { std::printf("  !! k4 lookup failed\n"); ok = false; }
+    if (!lookup(k5)) { std::printf("  !! k5 lookup failed\n"); ok = false; }
     if (cache.Size() != 3) { std::printf("  !! cache size %zu != 3\n", cache.Size()); ok = false; }
 
-    // Update existing key handle.
     cache.Insert(k3, MakeMockPipeline(99));
-    if (!cache.Find(k3, handle)) { std::printf("  !! insert-update failed\n"); ok = false; }
+    if (lookup(k3).Get() != original.Get() || cache.Size() != 3) {
+        std::printf("  !! duplicate insert changed the original cache entry\n");
+        ok = false;
+    }
 
     return ok;
 }

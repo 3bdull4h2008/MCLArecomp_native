@@ -6,7 +6,7 @@ This is the tool. Agents read the FILES it writes -- they do not hammer one IDA 
     python tools/ida_dump.py <out_dir> 0x821378B8 0x821CCEA0 ...
 
 Requires the bridge:
-    idalib-mcp.exe --verbose 'C:\\Users\\abdullah\\OneDrive\\Documents\\mcla pc\build\\game_data\\default.xex'
+    idalib-mcp.exe --verbose '<workspace>\build\\game_data\\default.xex'
 and it listening on http://127.0.0.1:8745/mcp
 
 Base address is 0x82000000 (matches the raw-byte rule: offset = VA - 0x82000000).

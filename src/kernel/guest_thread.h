@@ -2,7 +2,6 @@
 
 #include <kernel/xdm.h>
 
-// Use pthreads directly on macOS to be able to increase default stack size.
 #ifdef __APPLE__
 #define USE_PTHREAD 1
 #endif
@@ -48,7 +47,6 @@ struct GuestThreadHandle : KernelObject
     uint32_t Wait(uint32_t timeout) override;
 };
 bool GuestThreadSetCpu(const GuestThreadHandle* h, uint8_t cpu, uint8_t* prevCpu);
-
 
 struct GuestThread
 {

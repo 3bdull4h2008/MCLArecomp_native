@@ -1,55 +1,31 @@
-// GENERATED FILE -- do not hand-edit.
-//
-// Regenerate with:  py -3 build/agents/_gen_ntstatus.py
-//
-// SOURCE: .research/xenia/src/xenia/kernel/xboxkrnl/xboxkrnl_error.cc
-//   * the per-base value arrays : lines 33-952
-//   * the (base_code, count, entries) index : MAKE_ENTRY list at :963-971
-//   * the lookup algorithm                    : xeRtlNtStatusToDosError at :974-1012
-//
-// The values are PARSED out of that reference by the generator, never typed
-// by hand.  Total entries copied: 888 across 14 base codes.
-//
-// The Xbox 360 RtlNtStatusToDosError maps an NTSTATUS to a Win32 error code;
-// the guest stores that code straight into its thread last-error cell
-// (generated/ppc_xenon/ppc_recomp.0.cpp:18628 `stw r3,352(r11)`), so the
-// number that lands there must be a DOS code and not the NTSTATUS.
-
 #pragma once
 
 #include <cstdint>
 
 namespace mcla::kernel {
 
-// One (base_code, count, entries) row of the reference's lookup table
-// (xboxkrnl_error.cc:26-30).
 struct NtStatusDosErrorRow {
   uint32_t base_code;
   uint32_t count;
   const uint32_t *entries;
 };
 
-// xboxkrnl_error.cc: base 0x00000103, 11 entries
 inline constexpr uint32_t kNtStatusDosError_0x00000103[] = {
     0x000003E5, 0x00000000, 0x000000EA, 0x00000514, 0x00000515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x000003FE, 0x00000516,
 };
 
-// xboxkrnl_error.cc: base 0x40000002, 12 entries
 inline constexpr uint32_t kNtStatusDosError_0x40000002[] = {
     0x00000057, 0x00000000, 0x00000000, 0x00000000, 0x00000517, 0x00000000, 0x00000460, 0x000003F6, 0x00000000, 0x00000000, 0x00000461, 0x00000518,
 };
 
-// xboxkrnl_error.cc: base 0x40020056, 1 entries
 inline constexpr uint32_t kNtStatusDosError_0x40020056[] = {
     0x00000720,
 };
 
-// xboxkrnl_error.cc: base 0x400200AF, 1 entries
 inline constexpr uint32_t kNtStatusDosError_0x400200AF[] = {
     0x00000779,
 };
 
-// xboxkrnl_error.cc: base 0x80000001, 37 entries
 inline constexpr uint32_t kNtStatusDosError_0x80000001[] = {
     0x80000001, 0x000003E6, 0x80000003, 0x80000004, 0x000000EA, 0x00000012, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x0000056F, 0x00000000,
     0x0000012B, 0x0000001C, 0x00000015, 0x00000015, 0x000000AA, 0x00000103, 0x000000FE, 0x000000FF, 0x000000FF, 0x00000456, 0x00000000, 0x00000000,
@@ -57,12 +33,10 @@ inline constexpr uint32_t kNtStatusDosError_0x80000001[] = {
     0x00000962,
 };
 
-// xboxkrnl_error.cc: base 0x80000288, 2 entries
 inline constexpr uint32_t kNtStatusDosError_0x80000288[] = {
     0x0000048D, 0x0000048E,
 };
 
-// xboxkrnl_error.cc: base 0x80090300, 50 entries
 inline constexpr uint32_t kNtStatusDosError_0x80090300[] = {
     0x000005AA, 0x00000006, 0x00000001, 0x00000035, 0x0000054F, 0x00000554, 0x00000120, 0x00000554, 0x00000057, 0x00000057, 0x00000032, 0x00000558,
     0x0000052E, 0x00000057, 0x00000520, 0x00000005, 0x00000005, 0x0000051F, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000554, 0x00000000,
@@ -71,7 +45,6 @@ inline constexpr uint32_t kNtStatusDosError_0x80090300[] = {
     0x00001771, 0x00000001,
 };
 
-// xboxkrnl_error.cc: base 0xC0000001, 411 entries
 inline constexpr uint32_t kNtStatusDosError_0xC0000001[] = {
     0x0000001F, 0x00000001, 0x00000057, 0x00000018, 0x000003E6, 0x000003E7, 0x000005AE, 0x00000006, 0x000003E9, 0x000000C1, 0x00000057, 0x00000000,
     0x00000057, 0x00000002, 0x00000002, 0x00000001, 0x00000026, 0x00000022, 0x00000015, 0x000006F9, 0x0000001B, 0x000000EA, 0x00000008, 0x000001E7,
@@ -110,7 +83,6 @@ inline constexpr uint32_t kNtStatusDosError_0xC0000001[] = {
     0x00000710, 0x00000711, 0x00000712,
 };
 
-// xboxkrnl_error.cc: base 0xC0000202, 233 entries
 inline constexpr uint32_t kNtStatusDosError_0xC0000202[] = {
     0x00000572, 0x0000003B, 0x00000717, 0x0000046A, 0x000006F8, 0x000004BE, 0x000004BE, 0x00000044, 0x00000034, 0x00000040, 0x00000040, 0x00000040,
     0x00000044, 0x0000003B, 0x0000003B, 0x0000003B, 0x0000003B, 0x0000003B, 0x0000003B, 0x0000003B, 0x00000032, 0x00000032, 0x00000000, 0x00000000,
@@ -134,7 +106,6 @@ inline constexpr uint32_t kNtStatusDosError_0xC0000202[] = {
     0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000052,
 };
 
-// xboxkrnl_error.cc: base 0xC0020001, 99 entries
 inline constexpr uint32_t kNtStatusDosError_0xC0020001[] = {
     0x000006A4, 0x000006A5, 0x00000006, 0x000006A7, 0x000006A8, 0x000006A9, 0x000006AA, 0x000006AB, 0x000006AC, 0x000006AD, 0x000006AE, 0x000006AF,
     0x000006B0, 0x000006B1, 0x000006B2, 0x000006B3, 0x000006B4, 0x000006B5, 0x000006B6, 0x000006B7, 0x000006B8, 0x000006B9, 0x000006BA, 0x000006BB,
@@ -147,29 +118,22 @@ inline constexpr uint32_t kNtStatusDosError_0xC0020001[] = {
     0x00000000, 0x0000077A, 0x0000077B,
 };
 
-// xboxkrnl_error.cc: base 0xC0030001, 12 entries
 inline constexpr uint32_t kNtStatusDosError_0xC0030001[] = {
     0x000006EC, 0x000006ED, 0x000006EE, 0x00000006, 0x00000006, 0x000006F1, 0x000006F2, 0x000006F3, 0x000006F4, 0x000006F5, 0x000006F6, 0x000006F7,
 };
 
-// xboxkrnl_error.cc: base 0xC0030059, 9 entries
 inline constexpr uint32_t kNtStatusDosError_0xC0030059[] = {
     0x00000723, 0x00000724, 0x00000725, 0x00000726, 0x00000000, 0x00000728, 0x0000077C, 0x0000077D, 0x0000077E,
 };
 
-// xboxkrnl_error.cc: base 0xC0050003, 2 entries
 inline constexpr uint32_t kNtStatusDosError_0xC0050003[] = {
     0x0000045D, 0x00000456,
 };
 
-// xboxkrnl_error.cc: base 0xC0980001, 8 entries
 inline constexpr uint32_t kNtStatusDosError_0xC0980001[] = {
     0x00000037, 0x00000037, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000037,
 };
 
-// The index, in the reference's own order (xboxkrnl_error.cc:965-971).  The
-// reference walks it linearly and stops at the first base_code > status, so
-// the order is load-bearing and is reproduced exactly.
 inline constexpr NtStatusDosErrorRow kNtStatusDosErrorRows[] = {
     {0x00000103, 11, kNtStatusDosError_0x00000103},
     {0x40000002, 12, kNtStatusDosError_0x40000002},
@@ -187,4 +151,4 @@ inline constexpr NtStatusDosErrorRow kNtStatusDosErrorRows[] = {
     {0xC0980001, 8, kNtStatusDosError_0xC0980001},
 };
 
-}  // namespace mcla::kernel
+}

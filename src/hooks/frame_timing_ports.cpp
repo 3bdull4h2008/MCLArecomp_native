@@ -1,20 +1,3 @@
-// Wave 2 frame pacing, ring wake-on-demand, continuous physics/input timing,
-// and checkpoint sweep ports (2026-11-19).
-//
-// Zero rex:: APIs and zero unchecked raw guest-memory pointer casts: all guest
-// memory accesses go through mcla::kernel::GuestMemoryHeap::Instance().
-//
-// Env opt-outs / controls (override CVars when set):
-//   MCLA_NO_FPS_UNLOCK=1       -> restore stock 30 Hz timing & swap interval (-1)
-//   MCLA_FPS_LIMIT=<N>         -> target FPS cap (-1 = stock 30 Hz, 0 = uncapped, 1..240)
-//   MCLA_NO_RING_WAKE=1        -> disable poll_wait & pump wake-on-demand
-//   MCLA_NO_PHYSICS_DT=1       -> disable continuous-time camera/chassis/bike/clock scaling
-//   MCLA_NO_CHECKPOINT_SWEEP=1 -> disable checkpoint & trigger-line segment sweep
-//   MCLA_NO_CHECKPOINT_FADE=1  -> restore the guest's frame-rate-dependent checkpoint smoke fade
-//   MCLA_NO_BTN_LATCH=1        -> disable script pad button latch
-//   MCLA_CAMERA_TRACE=1        -> log camera-tick timing, published matrix delta and vehicle speed
-//   MCLA_CAMERA_FREEZE=1       -> seed the camera once at race-ready, then skip camera-system updates
-
 #include "hooks/hooks.h"
 #include "generated/ppc_xenon/ppc_recomp_shared.h"
 #include "cpu/ppc_context.h"
@@ -25,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <climits>
 #include <cmath>
 #include <chrono>
@@ -34,6 +18,7 @@
 #include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -45,17 +30,15 @@
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
 
-// Cross-TU contracts
 extern "C" uint64_t mcla_guest_timebase_49875();
 
 namespace apu {
 uint64_t SteadyUnderruns();
-} // namespace apu
+}
 namespace mcla::apu {
 using ::apu::SteadyUnderruns;
-} // namespace mcla::apu
+}
 
-// Original recompiled guest bodies (__imp__sub_*)
 PPC_FUNC_IMPL(__imp__sub_821BDA90);
 PPC_FUNC_IMPL(__imp__sub_824199B0);
 PPC_FUNC_IMPL(__imp__sub_825EE188);
@@ -65,8 +48,331 @@ PPC_FUNC_IMPL(__imp__sub_822C8AF8);
 PPC_FUNC_IMPL(__imp__sub_822C7FC8);
 PPC_FUNC_IMPL(__imp__sub_82614D30);
 PPC_FUNC_IMPL(__imp__sub_8247A8D0);
+PPC_FUNC_IMPL(__imp__sub_822E5188);
+PPC_FUNC_IMPL(__imp__sub_82202EC0);
+PPC_FUNC_IMPL(__imp__sub_823228F0);
 
-// CVars (configurable in cache/mcla.toml; overridden by MCLA_* env vars)
+namespace {
+std::atomic<int64_t> g_mouseLookReadyMs{0};
+std::atomic<bool> g_mouseLookCaptured{false};
+std::atomic<uint32_t> g_mouseLookCaptureEpoch{0};
+std::atomic<float> g_mouseLookX{0.0f};
+std::atomic<float> g_mouseLookY{0.0f};
+
+int64_t MouseLookNowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+bool MouseLookOnRoad(const mcla::kernel::GuestMemoryHeap& memory) {
+  uint32_t game = 0, vtable = 0, tail = 0, top = 0;
+  if (!MclaGameplayHudRecent() || MclaPauseScreenRecent() ||
+      !memory.ReadU32BE(0x8286D8D4u, &game) || !game) return false;
+  const uint32_t form = game + 0x13F80u;
+  if (!memory.ReadU32BE(form, &vtable) || vtable != 0x82097214u ||
+      !memory.ReadU32BE(form + 216u, &tail)) return false;
+  return !tail || (memory.ReadU32BE(tail, &top) && top == form + 78672u);
+}
+
+struct MouseAngles {
+  float yaw;
+  float pitch;
+  bool moved;
+};
+
+MouseAngles ConsumeMouseAngles() {
+  static thread_local uint32_t lastEpoch = 0;
+  static thread_local float yaw = 0.0f, pitch = 0.0f;
+  const uint32_t epoch = g_mouseLookCaptureEpoch.load(std::memory_order_relaxed);
+  if (lastEpoch != epoch) {
+    lastEpoch = epoch;
+    yaw = pitch = 0.0f;
+  }
+  const float dx = g_mouseLookX.exchange(0.0f, std::memory_order_relaxed);
+  const float dy = g_mouseLookY.exchange(0.0f, std::memory_order_relaxed);
+  if (!std::isfinite(dx) || !std::isfinite(dy)) return {yaw, pitch, false};
+  yaw = std::remainder(yaw - dx * 0.004f, 6.2831853f);
+  pitch = std::clamp(pitch - dy * 0.004f, -0.8f, 0.8f);
+  return {yaw, pitch, dx != 0.0f || dy != 0.0f};
+}
+
+bool MouseOrbitOn() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MCLA_MOUSE_ORBIT");
+    return !value || std::strcmp(value, "0") != 0;
+  }();
+  return enabled;
+}
+
+bool MouseOrbitProbeOn() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MCLA_MOUSE_ORBIT_PROBE");
+    return value && std::strcmp(value, "1") == 0;
+  }();
+  return enabled;
+}
+
+using OrbitVector = std::array<float, 3>;
+
+float Dot(const OrbitVector& a, const OrbitVector& b) {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+OrbitVector Cross(const OrbitVector& a, const OrbitVector& b) {
+  return {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+}
+
+bool Normalize(OrbitVector& v) {
+  const float length = std::sqrt(Dot(v, v));
+  if (!std::isfinite(length) || length < 0.0001f) return false;
+  for (float& component : v) component /= length;
+  return true;
+}
+
+OrbitVector RotateOrbitVector(const OrbitVector& v, const OrbitVector& axis, float angle) {
+  const float cosine = std::cos(angle), sine = std::sin(angle);
+  const float projected = Dot(axis, v) * (1.0f - cosine);
+  const auto side = Cross(axis, v);
+  return {v[0] * cosine + side[0] * sine + axis[0] * projected,
+          v[1] * cosine + side[1] * sine + axis[1] * projected,
+          v[2] * cosine + side[2] * sine + axis[2] * projected};
+}
+
+bool ReadCameraVector(const mcla::kernel::GuestMemoryHeap& memory, uint32_t address, OrbitVector& value) {
+  for (uint32_t i = 0; i < value.size(); ++i)
+    if (!memory.ReadF32BE(address + i * 4u, &value[i]) || !std::isfinite(value[i])) return false;
+  return true;
+}
+
+bool WriteCameraVector(mcla::kernel::GuestMemoryHeap& memory, uint32_t address, const OrbitVector& value) {
+  bool written = true;
+  for (uint32_t i = 0; i < value.size(); ++i)
+    written &= memory.WriteU32BE(address + i * 4u, std::bit_cast<uint32_t>(value[i]));
+  return written;
+}
+
+bool OrbitTrackView(mcla::kernel::GuestMemoryHeap& memory, uint32_t state, MouseAngles angles) {
+  if (angles.yaw == 0.0f && angles.pitch == 0.0f) return false;
+  std::array<OrbitVector, 3> basis{};
+  OrbitVector position{}, target{};
+  for (uint32_t i = 0; i < basis.size(); ++i)
+    if (!ReadCameraVector(memory, state + 16u + i * 16u, basis[i])) return false;
+  if (!ReadCameraVector(memory, state + 64u, position) ||
+      !ReadCameraVector(memory, state + 320u, target)) return false;
+  const OrbitVector arm{position[0] - target[0], position[1] - target[1], position[2] - target[2]};
+  const float radiusSquared = Dot(arm, arm);
+  OrbitVector axis = basis[1];
+  if (!(radiusSquared >= 0.01f && radiusSquared <= 10000.0f) || !Normalize(axis)) return false;
+  OrbitVector turned = RotateOrbitVector(arm, axis, angles.yaw);
+  auto right = Cross(axis, turned);
+  const bool pitchValid = Normalize(right);
+  if (pitchValid) turned = RotateOrbitVector(turned, right, angles.pitch);
+  const OrbitVector newPosition{target[0] + turned[0], target[1] + turned[1], target[2] + turned[2]};
+  bool written = WriteCameraVector(memory, state + 64u, newPosition);
+  for (uint32_t i = 0; i < basis.size(); ++i) {
+    auto direction = RotateOrbitVector(basis[i], axis, angles.yaw);
+    if (pitchValid) direction = RotateOrbitVector(direction, right, angles.pitch);
+    written &= WriteCameraVector(memory, state + 16u + i * 16u, direction);
+  }
+  if (written && angles.moved && MouseOrbitProbeOn()) {
+    MCLA_LOG_ERROR("MOUSE-ORBIT: track state={:08X} stockRadius={:.3f} newRadius={:.3f} target={:.3f},{:.3f},{:.3f}",
+                   state, std::sqrt(radiusSquared), std::sqrt(Dot(turned, turned)), target[0], target[1], target[2]);
+  }
+  return written;
+}
+
+bool OrbitDrivingView(mcla::kernel::GuestMemoryHeap& memory, uint32_t positionAddress,
+                      uint32_t backAddress, uint32_t upAddress, MouseAngles angles) {
+  if (angles.yaw == 0.0f && angles.pitch == 0.0f) return false;
+  OrbitVector position{}, back{}, up{};
+  for (uint32_t i = 0; i < 3u; ++i) {
+    const uint32_t byte = i * 4u;
+    if (!memory.ReadF32BE(positionAddress + byte, &position[i]) ||
+        !memory.ReadF32BE(backAddress + byte, &back[i]) || !memory.ReadF32BE(upAddress + byte, &up[i]) ||
+        !std::isfinite(position[i]) || !std::isfinite(back[i]) || !std::isfinite(up[i])) {
+      if (MouseOrbitProbeOn()) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true, std::memory_order_relaxed))
+          MCLA_LOG_ERROR("MOUSE-ORBIT-PROBE: unreadable inputs position={:08X} back={:08X} up={:08X}",
+                         positionAddress, backAddress, upAddress);
+      }
+      return false;
+    }
+  }
+  const float radiusSquared = Dot(back, back);
+  if (radiusSquared < 0.01f || radiusSquared > 10000.0f || !Normalize(up)) {
+    if (MouseOrbitProbeOn()) {
+      static std::atomic<bool> reported{false};
+      if (!reported.exchange(true, std::memory_order_relaxed))
+        MCLA_LOG_ERROR("MOUSE-ORBIT-PROBE: rejected backLengthSquared={} upLengthSquared={}",
+                       radiusSquared, Dot(up, up));
+    }
+    return false;
+  }
+  auto rotated = RotateOrbitVector(back, up, angles.yaw);
+  auto right = Cross(up, rotated);
+  if (Normalize(right)) rotated = RotateOrbitVector(rotated, right, angles.pitch);
+  OrbitVector pivot{}, newPosition{};
+  for (uint32_t i = 0; i < 3u; ++i) {
+    pivot[i] = position[i] - back[i];
+    newPosition[i] = pivot[i] + rotated[i];
+  }
+  const bool positionWritten = WriteCameraVector(memory, positionAddress, newPosition);
+  const bool backWritten = WriteCameraVector(memory, backAddress, rotated);
+  if (!positionWritten || !backWritten) return false;
+  if (angles.moved) {
+    static std::atomic<uint32_t> samples{0};
+    if (samples.fetch_add(1, std::memory_order_relaxed) < 8) {
+      const OrbitVector newBack{newPosition[0] - pivot[0], newPosition[1] - pivot[1], newPosition[2] - pivot[2]};
+      MCLA_LOG_ERROR("MOUSE-ORBIT: chase yaw={:.3f} pitch={:.3f} stockRadius={:.3f} newRadius={:.3f} pivot={:.3f},{:.3f},{:.3f} cameraDelta={:.3f},{:.3f},{:.3f}",
+                     angles.yaw, angles.pitch, std::sqrt(radiusSquared), std::sqrt(Dot(newBack, newBack)),
+                     pivot[0], pivot[1], pivot[2], newPosition[0] - position[0],
+                     newPosition[1] - position[1], newPosition[2] - position[2]);
+    }
+  }
+  return true;
+}
+
+void RotateDrivingView(mcla::kernel::GuestMemoryHeap& memory, uint32_t matrix) {
+  const auto [yaw, pitch, moved] = ConsumeMouseAngles();
+  if (yaw == 0.0f && pitch == 0.0f) return;
+
+  std::array<std::array<float, 3>, 3> basis{};
+  const float yawSin = std::sin(yaw), yawCos = std::cos(yaw);
+  for (uint32_t row = 0; row < basis.size(); ++row) {
+    std::array<float, 3> stock{};
+    for (uint32_t col = 0; col < stock.size(); ++col) {
+      if (!memory.ReadF32BE(matrix + row * 16u + col * 4u, &stock[col]) ||
+          !std::isfinite(stock[col])) return;
+    }
+    basis[row] = {stock[0] * yawCos + stock[2] * yawSin,
+                  stock[1], stock[2] * yawCos - stock[0] * yawSin};
+  }
+  const float pitchSin = std::sin(pitch), pitchCos = std::cos(pitch);
+  const auto up = basis[1];
+  const auto back = basis[2];
+  for (uint32_t col = 0; col < up.size(); ++col) {
+    basis[1][col] = up[col] * pitchCos + back[col] * pitchSin;
+    basis[2][col] = back[col] * pitchCos - up[col] * pitchSin;
+  }
+  for (uint32_t row = 0; row < basis.size(); ++row)
+    for (uint32_t col = 0; col < basis[row].size(); ++col)
+      (void)memory.WriteU32BE(matrix + row * 16u + col * 4u, std::bit_cast<uint32_t>(basis[row][col]));
+  if (moved) {
+    static std::atomic<uint32_t> samples{0};
+    if (samples.fetch_add(1, std::memory_order_relaxed) < 8)
+      MCLA_LOG_INFO("MOUSE-LOOK: publish yaw={:.3f} pitch={:.3f}", yaw, pitch);
+  }
+}
+}
+
+MCLA_CVAR_BOOL(mcla_mouse_look, ([] {
+  const char* value = std::getenv("MCLA_MOUSE_LOOK");
+  return value && std::strcmp(value, "1") == 0;
+}()), "Controls", "Hold the right mouse button to look around while driving");
+
+bool MclaMouseLookEnabled() {
+  return MCLA_CVAR_GET_BOOL(mcla_mouse_look);
+}
+
+bool MclaMouseLookAvailable() {
+  const int64_t ready = g_mouseLookReadyMs.load(std::memory_order_relaxed);
+  return ready && MouseLookNowMs() - ready < 200;
+}
+
+void MclaMouseLookCapture(bool captured) {
+  if (g_mouseLookCaptured.load(std::memory_order_relaxed) == captured) return;
+  if (!captured) g_mouseLookCaptured.store(false, std::memory_order_release);
+  g_mouseLookX.store(0.0f, std::memory_order_relaxed);
+  g_mouseLookY.store(0.0f, std::memory_order_relaxed);
+  g_mouseLookCaptureEpoch.fetch_add(1, std::memory_order_relaxed);
+  if (captured) g_mouseLookCaptured.store(true, std::memory_order_release);
+  MCLA_LOG_INFO("MOUSE-LOOK: capture={}", captured);
+}
+
+void MclaMouseLookMotion(float x, float y) {
+  if (!g_mouseLookCaptured.load(std::memory_order_relaxed)) return;
+  g_mouseLookX.fetch_add(x, std::memory_order_relaxed);
+  g_mouseLookY.fetch_add(y, std::memory_order_relaxed);
+}
+
+PPC_FUNC(sub_822E5188) {
+  if (MouseOrbitProbeOn() && ctx.lr == 0x822C08B4u) {
+    static std::atomic<bool> reported{false};
+    if (MclaGameplayHudRecent() && !reported.exchange(true, std::memory_order_relaxed))
+      MCLA_LOG_ERROR("MOUSE-ORBIT-PROBE: view publish matrix={:08X} mouseLook={} orbit={}",
+                     ctx.r4.u32, MclaMouseLookEnabled(), MouseOrbitOn());
+  }
+  if (ctx.lr == 0x822C08B4u && ctx.r4.u32 && MclaMouseLookEnabled() && !MouseOrbitOn()) {
+    auto& memory = mcla::kernel::GuestMemoryHeap::Instance();
+    const bool available = MouseLookOnRoad(memory);
+    g_mouseLookReadyMs.store(available ? MouseLookNowMs() : 0, std::memory_order_relaxed);
+    if (available && g_mouseLookCaptured.load(std::memory_order_acquire))
+      RotateDrivingView(memory, ctx.r4.u32);
+  }
+  __imp__sub_822E5188(ctx, base);
+}
+
+PPC_FUNC(sub_82202EC0) {
+  const bool probe = MouseOrbitProbeOn();
+  if (probe && MclaGameplayHudRecent()) {
+    static std::atomic<unsigned> reported{0};
+    const unsigned bit = ctx.lr == 0x8232133Cu ? 1u : 2u;
+    if (!(reported.fetch_or(bit, std::memory_order_relaxed) & bit))
+      MCLA_LOG_ERROR("MOUSE-ORBIT-PROBE: basis caller={:08X} mouseLook={} orbit={} dst={:08X}",
+                     static_cast<uint32_t>(ctx.lr), MclaMouseLookEnabled(), MouseOrbitOn(), ctx.r3.u32);
+  }
+  if (ctx.lr == 0x8232133Cu && ctx.r3.u32 && ctx.r4.u32 && ctx.r5.u32 &&
+      MclaMouseLookEnabled() && MouseOrbitOn()) {
+    auto& memory = mcla::kernel::GuestMemoryHeap::Instance();
+    const bool available = MouseLookOnRoad(memory);
+    g_mouseLookReadyMs.store(available ? MouseLookNowMs() : 0, std::memory_order_relaxed);
+    if (probe && MclaGameplayHudRecent()) {
+      static std::atomic<unsigned> reported{0};
+      const unsigned bit = available ? 1u : 2u;
+      if (!(reported.fetch_or(bit, std::memory_order_relaxed) & bit))
+        MCLA_LOG_ERROR("MOUSE-ORBIT-PROBE: chase road={} pause={}", available, MclaPauseScreenRecent());
+    }
+    if (available) {
+      if (probe) {
+        static std::atomic<bool> tested{false};
+        if (!tested.load(std::memory_order_relaxed) && !tested.exchange(true, std::memory_order_relaxed) &&
+            !OrbitDrivingView(memory, ctx.r3.u32 + 48u, ctx.r4.u32, ctx.r5.u32, {0.65f, 0.2f, true}))
+          tested.store(false, std::memory_order_relaxed);
+      } else if (g_mouseLookCaptured.load(std::memory_order_acquire)) {
+        OrbitDrivingView(memory, ctx.r3.u32 + 48u, ctx.r4.u32, ctx.r5.u32, ConsumeMouseAngles());
+      }
+    }
+  }
+  __imp__sub_82202EC0(ctx, base);
+}
+
+PPC_FUNC(sub_823228F0) {
+  const bool orbit = ctx.lr == 0x8231CEB0u && ctx.r3.u32 && MclaMouseLookEnabled() && MouseOrbitOn();
+  const uint32_t state = ctx.r3.u32;
+  __imp__sub_823228F0(ctx, base);
+  if (!orbit) return;
+  auto& memory = mcla::kernel::GuestMemoryHeap::Instance();
+  const bool probe = MouseOrbitProbeOn();
+  const bool available = MouseLookOnRoad(memory);
+  if (probe && MclaGameplayHudRecent()) {
+    static std::atomic<unsigned> reported{0};
+    const unsigned bit = available ? 1u : 2u;
+    if (!(reported.fetch_or(bit, std::memory_order_relaxed) & bit))
+      MCLA_LOG_ERROR("MOUSE-ORBIT-PROBE: track road={} pause={} state={:08X}", available, MclaPauseScreenRecent(), state);
+  }
+  if (!available) return;
+  g_mouseLookReadyMs.store(MouseLookNowMs(), std::memory_order_relaxed);
+  if (probe) {
+    static std::atomic<bool> tested{false};
+    if (!tested.load(std::memory_order_relaxed) && !tested.exchange(true, std::memory_order_relaxed) &&
+        !OrbitTrackView(memory, state, {0.65f, 0.2f, true}))
+      tested.store(false, std::memory_order_relaxed);
+  } else if (g_mouseLookCaptured.load(std::memory_order_acquire)) {
+    OrbitTrackView(memory, state, ConsumeMouseAngles());
+  }
+}
+
 MCLA_CVAR_INT(mcla_fps, 60, "MCLA",
               "Target FPS (-1 = stock 30 Hz timing, 0 = uncapped, 1..240 = FPS cap)");
 MCLA_CVAR_FLOAT(mcla_dt_max, 0.125f, "MCLA",
@@ -98,9 +404,6 @@ MCLA_CVAR_INT(mcla_script_pad_latch_ms, 100, "MCLA",
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// 0. Env / CVar helpers & checked guest memory accessors
-// ---------------------------------------------------------------------------
 bool EnvEnabled(const char *name) {
   const char *e = std::getenv(name);
   return e != nullptr && e[0] == '1';
@@ -120,37 +423,13 @@ bool TryEnvInt(const char *name, int32_t *outVal) {
   return true;
 }
 
+bool StockFpsTimingForced() {
+  static const bool forced = EnvEnabled("MCLA_NO_FPS_UNLOCK");
+  return forced;
+}
+
 int32_t EffectiveFpsTarget() {
-  if (EnvEnabled("MCLA_NO_FPS_UNLOCK")) {
-    return -1;
-  }
-  // MCLA_FPS_CAP=<n> (owner option): 0/unset = existing default; 1..240 = cap;
-  // negative or "uncapped" = no limiter. Same pacing path as MCLA_FPS_LIMIT; the
-  // guest frame delta comes from the 49.875 MHz timebase (sub_821BDA90), so
-  // game speed does not depend on the rate.
-  static const int32_t s_cap = [] {
-    const char *e = std::getenv("MCLA_FPS_CAP");
-    int32_t v = 0;
-    if (e && std::strcmp(e, "uncapped") == 0) {
-      v = -1;
-    } else if (!TryEnvInt("MCLA_FPS_CAP", &v)) {
-      v = 0;
-    }
-    const int32_t eff = v < 0 ? 0 : std::min(v, 240);
-    if (v != 0) {
-      MCLA_LOG_INFO("FPS-CAP: active MCLA_FPS_CAP={} -> limiter target {} ({})", e, eff,
-                    eff == 0 ? "uncapped" : "fps");
-    }
-    return v == 0 ? INT32_MIN : eff;
-  }();
-  if (s_cap != INT32_MIN) {
-    return s_cap;
-  }
-  int32_t envFps = 0;
-  if (TryEnvInt("MCLA_FPS_LIMIT", &envFps)) {
-    return std::clamp(envFps, -1, 240);
-  }
-  return std::clamp(MCLA_CVAR_GET_INT(mcla_fps), -1, 240);
+  return StockFpsTimingForced() ? -1 : std::clamp(MCLA_CVAR_GET_INT(mcla_fps), -1, 240);
 }
 
 bool OriginalTiming() {
@@ -227,26 +506,261 @@ inline int64_t SteadyNowNs() {
       .count();
 }
 
-// Guest constants & globals (verified against generated/ppc_xenon & mcla_pe.bin)
 constexpr uint32_t kGuestTimerBase = 0x827D7500u;
-constexpr uint32_t kGuestFrameDelta = 0x827D7508u; // scaled dt (+8)
-constexpr uint32_t kGuestFrameRate = 0x827D750Cu;  // 1/dt (+12)
+constexpr uint32_t kGuestFrameDelta = 0x827D7508u;
+constexpr uint32_t kGuestFrameRate = 0x827D750Cu;
 constexpr uint32_t kZeroFloatAddr = 0x82000ED4u;
 constexpr uint32_t kOneFloatAddr = 0x82001D14u;
-constexpr uint32_t kInvTimebaseFreqAddr = 0x82011110u; // 1 / 49,875,000
-constexpr uint32_t kMsPerSecFloatAddr = 0x82002C64u;   // 1000.0f
-constexpr uint32_t kBikeGyroLowRateScale = 0x82040E94u; // 2.0f
+constexpr uint32_t kInvTimebaseFreqAddr = 0x82011110u;
+constexpr uint32_t kMsPerSecFloatAddr = 0x82002C64u;
+constexpr uint32_t kBikeGyroLowRateScale = 0x82040E94u;
 constexpr uint32_t kCurrentScriptThread = 0x828DA3BCu;
 constexpr uint32_t kScriptThreadProgram = 8u;
 constexpr uint32_t kScriptThreadPc = 16u;
 
-// ---------------------------------------------------------------------------
-// 1. Frame Pacing + FloatClock + sub_821BDA90 / sub_824199B0
-// ---------------------------------------------------------------------------
 std::atomic<bool> g_limiterRanSinceSwap{false};
 std::atomic<bool> g_engineTimerStarted{false};
 
 enum PaceSite { kPaceAtTimer, kPaceAtSwap };
+
+struct PaceWaitTimer {
+  HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr,
+                                         CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                         TIMER_MODIFY_STATE | SYNCHRONIZE);
+  ~PaceWaitTimer() {
+    if (handle) {
+      CloseHandle(handle);
+    }
+  }
+};
+
+bool PaceHighResolutionEnabled() {
+  static const bool on = [] {
+    const char* e = std::getenv("MCLA_NO_HR_PACE");
+    return !(e && e[0] == '1');
+  }();
+  return on;
+}
+
+thread_local uint32_t g_paceFallbacks[2] = {0, 0};
+
+template <PaceSite kSite>
+void PaceWaitUntil(uint64_t deadlineUs) {
+  constexpr uint64_t kSpinMicros = 1500;
+  const uint64_t now = NowMicros();
+  if (now < deadlineUs && deadlineUs - now > kSpinMicros + 500) {
+    const uint64_t waitUs = deadlineUs - now - kSpinMicros;
+    bool timed = false;
+    if (PaceHighResolutionEnabled()) {
+      static thread_local PaceWaitTimer timer;
+      if (timer.handle) {
+        LARGE_INTEGER due;
+        due.QuadPart = -static_cast<LONGLONG>(waitUs) * 10;
+        timed = SetWaitableTimer(timer.handle, &due, 0, nullptr, nullptr, FALSE) != FALSE;
+        if (timed) {
+          timed = WaitForSingleObject(timer.handle, INFINITE) == WAIT_OBJECT_0;
+        }
+      }
+    }
+    if (!timed) {
+      const uint64_t afterWait = NowMicros();
+      const uint64_t left = deadlineUs > afterWait ? deadlineUs - afterWait : 0;
+      if (left > kSpinMicros) {
+        ++g_paceFallbacks[kSite];
+        std::this_thread::sleep_for(std::chrono::microseconds(left - kSpinMicros));
+      }
+    }
+  }
+  while (NowMicros() < deadlineUs) {
+    _mm_pause();
+  }
+}
+
+template <PaceSite kSite>
+void NotePacedFrame(bool waited, uint64_t lateUs, int32_t fps) {
+  struct Window {
+    uint64_t startUs;
+    uint64_t sumUs;
+    uint64_t maxUs;
+    uint32_t waited;
+    uint32_t woke1;
+    uint32_t missed;
+    uint32_t fallbackBase;
+  };
+  static thread_local Window window{};
+  static thread_local uint64_t firstUs = 0;
+  static thread_local uint32_t logged = 0;
+  static thread_local bool collecting = false;
+  const uint64_t now = NowMicros();
+  if (firstUs == 0) {
+    firstUs = now;
+  }
+  constexpr uint64_t kGraceUs = 20'000'000ull;
+  if (now - firstUs < kGraceUs) {
+    collecting = false;
+    window = Window{};
+    window.startUs = now;
+    window.fallbackBase = g_paceFallbacks[kSite];
+    return;
+  }
+  if (!collecting) {
+    collecting = true;
+    window = Window{};
+    window.startUs = now;
+    window.fallbackBase = g_paceFallbacks[kSite];
+  }
+  if (waited) {
+    ++window.waited;
+    window.sumUs += lateUs;
+    if (lateUs > 1000u) {
+      ++window.woke1;
+    }
+    if (lateUs > window.maxUs) {
+      window.maxUs = lateUs;
+    }
+  } else {
+    ++window.missed;
+  }
+  const uint64_t winUs = now - window.startUs;
+  if (winUs < 2'000'000ull) {
+    return;
+  }
+  constexpr uint32_t kMaxWindows = 60;
+  if (logged < kMaxWindows) {
+    ++logged;
+    MCLA_LOG_WARN("PACE-LATE site={} win={}ms waited={} woke1={} avg={}us max={}us missed={} fallback={} target={}fps hrTimer={}",
+                  kSite == kPaceAtTimer ? "timer" : "swap", winUs / 1000ull, window.waited,
+                  window.woke1, window.waited ? window.sumUs / window.waited : 0ull,
+                  window.maxUs, window.missed, g_paceFallbacks[kSite] - window.fallbackBase,
+                  fps, PaceHighResolutionEnabled() ? 1 : 0);
+  }
+  window = Window{};
+  window.startUs = now;
+  window.fallbackBase = g_paceFallbacks[kSite];
+}
+
+const char* PowerOverlayName(const GUID& g) {
+  bool allZero = g.Data1 == 0 && g.Data2 == 0 && g.Data3 == 0;
+  for (int i = 0; allZero && i < 8; ++i) {
+    allZero = g.Data4[i] == 0;
+  }
+  if (allZero) return "none";
+  static const GUID kBestPerformance = {0xded574b5, 0x45a0, 0x4f42,
+                                        {0x87, 0x37, 0x46, 0x34, 0x5c, 0x09, 0xc2, 0x38}};
+  static const GUID kBetterPerformance = {0x3af9b8d9, 0x7c97, 0x431d,
+                                          {0xad, 0x78, 0x34, 0xa8, 0xbf, 0xea, 0x43, 0x9f}};
+  static const GUID kBestEfficiency = {0x961cc777, 0x2547, 0x4f9d,
+                                       {0x81, 0x74, 0x7d, 0x86, 0x18, 0x1b, 0x8a, 0x7a}};
+  if (std::memcmp(&g, &kBestPerformance, sizeof g) == 0) return "best-performance";
+  if (std::memcmp(&g, &kBetterPerformance, sizeof g) == 0) return "better-performance";
+  if (std::memcmp(&g, &kBestEfficiency, sizeof g) == 0) return "best-power-efficiency";
+  return "unknown";
+}
+
+void LogPowerContext(const char* why) {
+  SYSTEM_POWER_STATUS sps{};
+  const bool acOk = GetSystemPowerStatus(&sps) != FALSE;
+  const unsigned ac = acOk ? sps.ACLineStatus : 0xFFu;
+  const unsigned batt = acOk ? sps.BatteryLifePercent : 0xFFu;
+  const unsigned battFlag = acOk ? sps.BatteryFlag : 0xFFu;
+  const unsigned statusFlag = acOk ? sps.SystemStatusFlag : 0xFFu;
+
+  PROCESS_POWER_THROTTLING_STATE ps{};
+  ps.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+  const bool procOk =
+      GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &ps, sizeof ps) != FALSE;
+  THREAD_POWER_THROTTLING_STATE ts{};
+  ts.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+  const bool threadOk =
+      GetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &ts, sizeof ts) != FALSE;
+
+  static const auto ntQueryTimerResolution = [] {
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    return ntdll ? reinterpret_cast<LONG(NTAPI*)(ULONG*, ULONG*, ULONG*)>(
+                       reinterpret_cast<void*>(GetProcAddress(ntdll, "NtQueryTimerResolution")))
+                 : nullptr;
+  }();
+  ULONG tmin = 0, tmax = 0, tcur = 0;
+  const bool timerOk = ntQueryTimerResolution && ntQueryTimerResolution(&tmin, &tmax, &tcur) == 0;
+
+  static const auto ntPowerInformation = [] {
+    HMODULE powrprof = GetModuleHandleW(L"powrprof.dll");
+    if (!powrprof) powrprof = LoadLibraryW(L"powrprof.dll");
+    return powrprof ? reinterpret_cast<LONG(NTAPI*)(POWER_INFORMATION_LEVEL, void*, ULONG, void*,
+                                                    ULONG)>(
+                          reinterpret_cast<void*>(GetProcAddress(powrprof, "CallNtPowerInformation")))
+                    : nullptr;
+  }();
+  ULONG curMhz = 0, maxMhz = 0;
+  bool cpuOk = false;
+  if (ntPowerInformation) {
+    struct ProcessorPowerInfo {
+      ULONG Number, MaxMhz, CurrentMhz, MhzLimit, MaxIdleState, CurrentIdleState;
+    };
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const ULONG n = si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1u;
+    std::vector<ProcessorPowerInfo> info(n);
+    if (ntPowerInformation(ProcessorInformation, nullptr, 0, info.data(),
+                           n * static_cast<ULONG>(sizeof info[0])) == 0) {
+      cpuOk = true;
+      for (const auto& p : info) {
+        maxMhz = std::max<ULONG>(maxMhz, p.MaxMhz);
+        curMhz = std::max<ULONG>(curMhz, p.CurrentMhz);
+      }
+    }
+  }
+
+  static const auto getOverlay = [] {
+    HMODULE powrprof = GetModuleHandleW(L"powrprof.dll");
+    if (!powrprof) powrprof = LoadLibraryW(L"powrprof.dll");
+    return powrprof ? reinterpret_cast<DWORD(WINAPI*)(GUID*)>(
+                          reinterpret_cast<void*>(GetProcAddress(powrprof,
+                                                                "PowerGetEffectiveOverlayScheme")))
+                    : nullptr;
+  }();
+  const char* overlay = "unavailable";
+  if (getOverlay) {
+    GUID g{};
+    if (getOverlay(&g) == ERROR_SUCCESS) overlay = PowerOverlayName(g);
+  }
+
+  const char* pcoreEnv = std::getenv("MCLA_PCORE_MODE");
+  const char* pcore = pcoreEnv && pcoreEnv[0] ? pcoreEnv : "1";
+  const int64_t procControl = procOk ? static_cast<int64_t>(ps.ControlMask) : -1;
+  const int64_t procState = procOk ? static_cast<int64_t>(ps.StateMask) : -1;
+  const int64_t threadControl = threadOk ? static_cast<int64_t>(ts.ControlMask) : -1;
+  const int64_t threadState = threadOk ? static_cast<int64_t>(ts.StateMask) : -1;
+  const int64_t curMhzOut = cpuOk ? static_cast<int64_t>(curMhz) : -1;
+  const int64_t maxMhzOut = cpuOk ? static_cast<int64_t>(maxMhz) : -1;
+
+  MCLA_LOG_WARN("POWER why={} tid={:08X} pcore={} ac={} batt={}% flag=0x{:02X} status=0x{:02X} "
+                "overlay={} procThrottle={}/{} threadThrottle={}/{} timerMs={} cpuMhz={}/{}",
+                why, GetCurrentThreadId(), pcore, ac, batt, battFlag, statusFlag, overlay,
+                procControl, procState, threadControl, threadState,
+                timerOk ? tcur / 10000.0 : -1.0, curMhzOut, maxMhzOut);
+}
+
+void MaybeLogPowerContext() {
+  static std::atomic<uint64_t> s_lastPollUs{0};
+  static std::atomic<unsigned> s_lastAc{0xFEu};
+  const uint64_t now = NowMicros();
+  const uint64_t lastPoll = s_lastPollUs.load(std::memory_order_relaxed);
+  const bool first = lastPoll == 0;
+  if (!first && now - lastPoll < 2'000'000ull) {
+    return;
+  }
+  s_lastPollUs.store(now, std::memory_order_relaxed);
+  SYSTEM_POWER_STATUS sps{};
+  const unsigned ac = GetSystemPowerStatus(&sps) ? sps.ACLineStatus : 0xFEu;
+  const unsigned lastAc = s_lastAc.load(std::memory_order_relaxed);
+  if (!first && ac == lastAc) {
+    return;
+  }
+  s_lastAc.store(ac, std::memory_order_relaxed);
+  LogPowerContext(first ? "start"
+                        : (ac == 1u ? "ac-online" : (ac == 0u ? "ac-offline" : "ac-unknown")));
+}
 
 template <PaceSite kSite>
 void WaitForFrameDeadline() {
@@ -270,17 +784,14 @@ void WaitForFrameDeadline() {
     s_nextUs = now + periodUs;
     return;
   }
-  if (now < s_nextUs) {
-    constexpr uint64_t kSpinMicros = 1500;
-    if (s_nextUs - now > kSpinMicros + 500) {
-      std::this_thread::sleep_for(
-          std::chrono::microseconds(s_nextUs - now - kSpinMicros));
-    }
-    while (NowMicros() < s_nextUs) {
-      _mm_pause();
-    }
+  const uint64_t deadlineUs = s_nextUs;
+  const bool waited = now < deadlineUs;
+  MaybeLogPowerContext();
+  if (waited) {
+    PaceWaitUntil<kSite>(deadlineUs);
   }
   now = NowMicros();
+  NotePacedFrame<kSite>(waited, now > deadlineUs ? now - deadlineUs : 0u, fps);
   s_nextUs += periodUs;
   if (s_nextUs < now) {
     s_nextUs = now + periodUs;
@@ -291,17 +802,22 @@ void PaceUnlimitedSwap(bool timed) {
   static std::atomic<uint64_t> s_lastSwapUs{0};
   static std::atomic<bool> s_lastUntimed{false};
   constexpr uint64_t kPeriod30Us = 1'000'000ull / 30ull;
+  constexpr uint64_t kPeriod60Us = 1'000'000ull / 60ull;
   const bool untimedLoop =
       !timed && s_lastUntimed.exchange(true, std::memory_order_relaxed);
   if (timed) {
     s_lastUntimed.store(false, std::memory_order_relaxed);
   }
   const bool engineStarted = g_engineTimerStarted.load(std::memory_order_relaxed);
+  const int32_t fps = EffectiveFpsTarget();
+  const uint64_t periodUs = (!engineStarted && (fps == 0 || fps >= 60))
+                                ? kPeriod60Us
+                                : kPeriod30Us;
   const uint64_t last = s_lastSwapUs.load(std::memory_order_relaxed);
   uint64_t now = NowMicros();
-  if (untimedLoop && engineStarted && last != 0 && now - last < kPeriod30Us) {
+  if (untimedLoop && last != 0 && now - last < periodUs) {
     std::this_thread::sleep_for(
-        std::chrono::microseconds(kPeriod30Us - (now - last)));
+        std::chrono::microseconds(periodUs - (now - last)));
     now = NowMicros();
   }
   s_lastSwapUs.store(now, std::memory_order_relaxed);
@@ -334,8 +850,8 @@ struct FloatClock {
 };
 
 struct TimerClocks {
-  FloatClock total; // +20 (+0x14)
-  FloatClock game;  // +24 (+0x18)
+  FloatClock total;
+  FloatClock game;
 };
 
 std::mutex g_timerClocksMtx;
@@ -369,11 +885,26 @@ void ResetTimerClocks(uint32_t timerObj) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// 2. Continuous-Time Physics & Gameplay Helpers
-// ---------------------------------------------------------------------------
 double PerFrameToContinuous(double k30, double dt) {
   return 1.0 - std::pow(1.0 - k30, dt * 30.0);
+}
+
+double SmoothedCamDt(const mcla::kernel::GuestMemoryHeap &mem, double rawDt) {
+  if (EnvEnabled("MCLA_NO_CAM_SMOOTH") || rawDt <= 0.0) {
+    return rawDt;
+  }
+  const double clamped = std::clamp(rawDt, 0.001, 0.0667);
+  static thread_local double t_emaDt = 0.0;
+  static thread_local float t_lastClock = -1.0f;
+  const float curClock = ReadF32BE(mem, kGuestTimerBase + 20u);
+  if (t_emaDt <= 0.0 || rawDt > 0.25) {
+    t_emaDt = clamped;
+    t_lastClock = curClock;
+  } else if (curClock != t_lastClock) {
+    t_emaDt = t_emaDt * 0.75 + clamped * 0.25;
+    t_lastClock = curClock;
+  }
+  return t_emaDt;
 }
 
 void RescaleCameraFactor(double *regVal) {
@@ -381,13 +912,23 @@ void RescaleCameraFactor(double *regVal) {
     return;
   }
   auto &mem = mcla::kernel::GuestMemoryHeap::Instance();
-  const double dt = static_cast<double>(ReadF32BE(mem, kGuestFrameDelta));
+  const double rawDt = static_cast<double>(ReadF32BE(mem, kGuestFrameDelta));
   const double raw = *regVal;
-  if (raw <= 0.0 || raw >= 1.0 || dt <= 0.0) {
+  if (raw <= 0.0 || raw >= 1.0 || rawDt <= 0.0) {
     return;
   }
+  const double dt = SmoothedCamDt(mem, rawDt);
   const float fps = ReadF32BE(mem, kGuestFrameRate);
-  const bool alreadyHalved = static_cast<int>(fps + 0.5f) < 60;
+  bool alreadyHalved = static_cast<int>(fps + 0.5f) < 60;
+  if (!EnvEnabled("MCLA_NO_CAM_SMOOTH")) {
+    static thread_local bool t_halved = true;
+    if (fps < 55.0f) {
+      t_halved = true;
+    } else if (fps > 65.0f) {
+      t_halved = false;
+    }
+    alreadyHalved = t_halved;
+  }
   *regVal = PerFrameToContinuous(alreadyHalved ? raw : 0.5 * raw, dt);
 }
 
@@ -411,9 +952,6 @@ void RescaleBikeGyroFactor(double *regVal) {
   *regVal = PerFrameToContinuous(k30, dt);
 }
 
-// ---------------------------------------------------------------------------
-// 3. HUD countdownUpdate accumulator (for sub_825EE188 when lr == 0x822124E4)
-// ---------------------------------------------------------------------------
 struct HudDtFeed {
   std::mutex mutex;
   uint32_t context = 0;
@@ -436,8 +974,7 @@ void ApplyHudCountdownDt(uint32_t ctxPtr, double &f1Val) {
     g_hudDt.consumed = 0.0;
     g_hudDt.sinceStep = 0;
   }
-  // Only accumulate when movie stepping is externally paced slower than updates;
-  // when UI movie stepping runs every frame, pass dt through unchanged.
+
   if (!g_hudDt.stepHookActive) {
     return;
   }
@@ -451,9 +988,6 @@ void ApplyHudCountdownDt(uint32_t ctxPtr, double &f1Val) {
   }
 }
 
-// ---------------------------------------------------------------------------
-// 4. Ring Wake-on-Demand & Pump Watchdog (poll_wait port)
-// ---------------------------------------------------------------------------
 HANDLE ReleaseEvent() {
   static HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   return ev;
@@ -499,8 +1033,8 @@ struct WakeState {
   std::atomic<uint64_t> early{0};
   std::atomic<uint64_t> timedOut{0};
   std::atomic<int64_t> lastEarlyNs{0};
-  uint64_t steadySeen = 0; // pump thread only
-  bool announced = false;  // pump thread only
+  uint64_t steadySeen = 0;
+  bool announced = false;
 };
 WakeState g_wake;
 
@@ -608,9 +1142,6 @@ bool PumpWait(uint32_t ms) {
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// 5. Checkpoint & Line-Trigger Segment Sweep (checkpoint_sweep port)
-// ---------------------------------------------------------------------------
 struct V3 {
   float x = 0.0f;
   float y = 0.0f;
@@ -770,9 +1301,6 @@ bool WriteGuestV3(mcla::kernel::GuestMemoryHeap &mem, uint32_t addr,
          WriteF32BE(mem, addr + 8u, v.z);
 }
 
-// ---------------------------------------------------------------------------
-// 6. Pad Probe & Script Button Latch (pad_probe port)
-// ---------------------------------------------------------------------------
 constexpr uint32_t kPadBase = 0x82905388u;
 constexpr uint32_t kPadStride = 64u;
 constexpr uint32_t kPadCount = 4u;
@@ -876,17 +1404,12 @@ bool PadNativePoll(uint32_t pad, uint32_t button, bool real) {
     // its update-counter gate still matched the current pad update. The pause menu polls a
     // button several times per frame, so one physical press was reported as
     // two or more (the owner's "counted as two presses" symptom).
-    //
-    // Only a site that was already polling when the edge arrived may catch it.
-    // A newly active site (for example the pause menu opened by this press)
-    // must not replay that opening press. ScriptPollBlocked() clears this arm
-    // by setting lastPollUs to zero, so the first poll after a modal block
-    // consumes any stale edge without delivering it.
+
     const bool armed = st.lastPollUs != 0 && st.lastPollUs <= e.us &&
                        (e.us - st.lastPollUs) <= kPollerWindowUs;
     const uint64_t ageUs = nowUs >= e.us ? (nowUs - e.us) : 0ull;
     latched = armed && ageUs <= static_cast<uint64_t>(latchMs) * 1000ull;
-    st.seenSeq = e.seq;  // consume this edge regardless of eligibility
+    st.seenSeq = e.seq;
     st.hasSeenSeq = true;
   }
   st.lastPollUs = nowUs;
@@ -946,11 +1469,26 @@ void UpdatePadProbeLatch(uint32_t padRec) {
   }
 }
 
-} // namespace
+}
 
-// ===========================================================================
-// C-linkage mid-asm hooks (called from build/gen_overlay/ & gpu_device/app)
-// ===========================================================================
+void MclaApplyLaunchFpsSettings() {
+  if (StockFpsTimingForced()) return;
+
+  const char *envName = "MCLA_FPS_CAP";
+  const char *cap = std::getenv(envName);
+  const bool uncapped = cap && std::strcmp(cap, "uncapped") == 0;
+  int32_t target = 0;
+  if (uncapped || (TryEnvInt(envName, &target) && target != 0)) {
+    target = std::clamp(target, 0, 240);
+  } else {
+    envName = "MCLA_FPS_LIMIT";
+    if (!TryEnvInt(envName, &target) || target == INT32_MIN) return;
+    target = std::clamp(target, -1, 240);
+  }
+
+  (void)mcla::cvar::CVarSystem::Instance().SetInt("mcla_fps", target);
+  MCLA_LOG_INFO("SETTINGS-WIRE: {} -> mcla_fps={}", envName, target);
+}
 
 extern "C" bool mcla_poll_wait(uint32_t r31, uint32_t r30, uint32_t r29,
                                uint32_t r26, uint32_t r3) {
@@ -985,7 +1523,7 @@ extern "C" bool mcla_poll_wait(uint32_t r31, uint32_t r30, uint32_t r29,
   if (leftUs <= 0) {
     return true;
   }
-  // Bound wait to 10 ms to guard against unexpected clock skew.
+
   const int64_t clampedUs = std::min<int64_t>(leftUs, 10'000);
   const int64_t deadline = entered + freq * clampedUs / 1'000'000;
 
@@ -1097,8 +1635,9 @@ extern "C" void mcla_chassis_filter_scale(double *f0) {
     return;
   }
   auto &mem = mcla::kernel::GuestMemoryHeap::Instance();
-  const double dt = static_cast<double>(ReadF32BE(mem, kGuestFrameDelta));
-  if (dt > 0.0) {
+  const double rawDt = static_cast<double>(ReadF32BE(mem, kGuestFrameDelta));
+  if (rawDt > 0.0) {
+    const double dt = SmoothedCamDt(mem, rawDt);
     *f0 = PerFrameToContinuous(0.10, dt);
   }
 }
@@ -1144,11 +1683,7 @@ extern "C" void mcla_trigger_line_extend_stack(uint32_t sp, uint32_t trigger,
 }
 
 // The guest's checkpoint close path writes [effect+464] = dt and
-// [effect+468] = dt*25 immediately before this update. The update multiplies
-// [effect+432] by [effect+468]. At the console's 30 Hz that is (25/30) per
-// update; using the same per-frame factor at higher FPS squares the decay rate.
-// Keep the console's exponential curve instead: (25/30)^(dt*30). The three
-// call sites and both stored values are checked before anything is changed.
+
 PPC_FUNC(sub_8247A8D0) {
   const uint32_t site = ctx.lr;
   bool patched = false;
@@ -1191,10 +1726,6 @@ PPC_FUNC(sub_8247A8D0) {
   }
 }
 
-// ===========================================================================
-// C++-linkage PPC_FUNC overrides (declared in src/hooks/hooks.h)
-// ===========================================================================
-
 PPC_FUNC(sub_821BDA90) {
   if (OriginalTiming()) {
     __imp__sub_821BDA90(ctx, base);
@@ -1209,8 +1740,7 @@ PPC_FUNC(sub_821BDA90) {
   }
 
   g_engineTimerStarted.store(true, std::memory_order_relaxed);
-  // FPS-CAP-RATE (only with MCLA_FPS_CAP set): engine-timer frames/s and the guest
-  // total clock (+0x14) against wall time; ratio 1.00 = game runs real-time.
+
   if (std::getenv("MCLA_FPS_CAP") != nullptr) {
     static uint64_t s_t0 = 0, s_n = 0;
     static float s_g0 = 0.0f;
@@ -1230,7 +1760,6 @@ PPC_FUNC(sub_821BDA90) {
   }
   g_limiterRanSinceSwap.store(true, std::memory_order_relaxed);
 
-  // loc_821BDA90: read 49.875 MHz timebase; re-read if low 32 bits == 0.
   uint64_t tbNow = 0;
   do {
     tbNow = mcla_guest_timebase_49875();
@@ -1279,7 +1808,7 @@ PPC_FUNC(sub_821BDA90) {
   const bool updateGameTime = (ctx.r5.u32 & 0xFFu) != 0u;
 
   if (resetFlag != 0u) {
-    // loc_821BDBC8: reset guard
+
     uint32_t f60 = 0;
     (void)mem.ReadU32BE(timerObj + 60u, &f60);
     float resetDt = ReadF32BE(mem, timerObj + 32u);
@@ -1308,7 +1837,7 @@ PPC_FUNC(sub_821BDA90) {
     (void)mem.ReadU32BE(timerObj + 60u, &f60);
 
     if (f58 != 0u || static_cast<int32_t>(f60) != 0) {
-      // loc_821BDB90: use real measured unscaled dt at +88 instead of fixed +32.
+
       const float stepUnscaled = ReadF32BE(mem, timerObj + 88u);
       const float scaledStep = static_cast<float>(
           static_cast<double>(stepUnscaled) * static_cast<double>(scale));
@@ -1325,11 +1854,10 @@ PPC_FUNC(sub_821BDA90) {
           AdvanceTimerAccum(mem, timerObj, 24u, f0Dt, true);
         }
       }
-      // Bypass loc_821BDB58 (30 Hz floor snap & [r3+52]=1 flag).
+
     }
   }
 
-  // loc_821BDC34: frame counters + [minDt, maxDt] clamp (+40 min, +36 max)
   uint32_t c44 = 0;
   (void)mem.ReadU32BE(timerObj + 44u, &c44);
   (void)mem.WriteU32BE(timerObj + 44u, c44 + 1u);
@@ -1480,7 +2008,6 @@ PPC_FUNC(sub_82256220) {
     return;
   }
 
-  // Check pause/UI state [0x828CCEA0]
   uint32_t mgr = 0;
   if (mem.ReadU32BE(0x828CCEA0u, &mgr) && mgr != 0u) {
     uint8_t b4 = 0;
@@ -1571,7 +2098,6 @@ PPC_FUNC(sub_822C7FC8) {
   const uint32_t button = ctx.r4.u32;
   const uint64_t savedLr = ctx.lr;
 
-  // Check modal UI input block (sub_82207D30) before testing pad edge.
   sub_82207D30(ctx, base);
   if ((ctx.r3.u32 & 0xFFu) != 0u) {
     ScriptPollBlocked();

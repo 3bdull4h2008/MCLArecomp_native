@@ -29,7 +29,7 @@ while time.time() < end:
     act = ""
     if still >= STILL and mean >= 4 and not os.path.exists(cmd):  # never press on a black frame: a movie/loading may be about to start
         presses += 1
-        act = "START" if presses % 3 == 0 else ("DOWN" if presses % 8 == 0 and not os.environ.get("NODOWN") else "A")
+        act = ("A" if os.environ.get("NOSTART") and presses > int(os.environ.get("NOSTART_AFTER", "8")) else ("START" if presses % 3 == 0 else ("DOWN" if presses % 8 == 0 and not os.environ.get("NODOWN") else "A")))
         press(act); still = 0
     log.write(f"{time.time():.0f} {os.path.basename(seen)} mean={mean:.0f} still={still} act={act}\n"); log.flush()
     time.sleep(1)

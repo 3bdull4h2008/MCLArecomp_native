@@ -67,6 +67,7 @@ SRAD_REPL = (
     r"\txer.ca = (\3.s64 < 0) && (temp.u64 > 0x3Fu || ((\3.u64 & ((1ULL << temp.u64) - 1ULL)) != 0ULL));\n"
     r"\t\4.s64 = (temp.u64 > 0x3Fu) ? (\3.s64 >> 63) : (\3.s64 >> temp.u64);\n"
 )
+SWITCH_U64 = re.compile(r"^(\tswitch \((?:ctx\.)?r\d+)\.u64\) \{", re.M)
 RLWIMI_WRAP = re.compile(r"__builtin_rotateleft32\(([\w.]+)\.u32, (\d+)\) & (0xFFFFFFFF[0-9A-F]{8})\b")
 
 MIDHOOK_SPECS = {
@@ -520,6 +521,22 @@ def registers(ops):
     return [o for o in ops if re.fullmatch(r"[rfv]\d+", o)]
 
 
+def has_native_lowering(lines, index, op, emitted):
+    if op not in ("frsqrte", "vsel128") or index + 1 == len(lines):
+        return False
+    following = lines[index + 1].strip()
+    if not following or following.startswith(("//", "loc_", "}")):
+        return False
+    expected = emitted
+    if op == "frsqrte":
+        expected = emitted.split("; ", 1)[1]
+        if following in ("ctx.fpscr.disableFlushMode();", "ctx.fpscr.disableFlushModeUnconditional();"):
+            following = lines[index + 2].strip() if index + 2 < len(lines) else ""
+    if following != expected:
+        raise RuntimeError(f"Unexpected lowering for {lines[index].strip()}: {following}")
+    return True
+
+
 def patch(lines, counts):
     """Adds one line per dropped op; a local the tool never declared goes after the prologue."""
     out, prologue, declared = [], None, set()
@@ -531,7 +548,7 @@ def patch(lines, counts):
             out[prologue:prologue] = ["\t" + decl(r) + "\n" for r in sorted(missing)]
         missing = set()
 
-    for line in lines:
+    for index, line in enumerate(lines):
         if FUNC.search(line):
             close()
             prologue, declared = None, set()
@@ -544,9 +561,12 @@ def patch(lines, counts):
         m = INSN.match(line)
         if m:
             ops = m[2].split(",")
-            out.append("\t" + emit(m[1], ops) + "\n")
-            counts[m[1]] = counts.get(m[1], 0) + 1
-            missing |= {r for r in registers(ops) if is_local(r) and r not in declared}
+            op = m[1]
+            emitted = emit(op, ops)
+            counts[op] = counts.get(op, 0) + 1
+            if not has_native_lowering(lines, index, op, emitted):
+                out.append("\t" + emitted + "\n")
+                missing |= {r for r in registers(ops) if is_local(r) and r not in declared}
     close()
     return out
 
@@ -604,6 +624,22 @@ def self_test():
     got = patch(src, c)
     assert c == {"frsqrte": 2} and got[2] == "\tPPCRegister f31{};\n"
     assert got.count("\tPPCRegister f30{};\n") == 1 and "ctx.fpscr.disableFlushMode(); f30.f64 = 1.0 / sqrt(ctx.f1.f64);" in "".join(got)
+    vsel = emit("vsel128", ["v12", "v13", "v35", "v12"])
+    native = [
+        "\t// frsqrte f31,f1\n", "\tctx.fpscr.disableFlushMode();\n",
+        "\tf31.f64 = 1.0 / sqrt(ctx.f1.f64);\n",
+        "\t// frsqrte f0,f14\n", "\tf0.f64 = 1.0 / sqrt(f14.f64);\n",
+        "\t// vsel128 v12,v13,v35,v12\n", "\t" + vsel + "\n",
+    ]
+    native_counts = {}
+    assert patch(native, native_counts) == native
+    assert native_counts == {"frsqrte": 2, "vsel128": 1}
+    try:
+        patch(native[:-1] + ["\twrong();\n"], {})
+    except RuntimeError as error:
+        assert "Unexpected lowering for // vsel128" in str(error)
+    else:
+        raise AssertionError("unrecognized replacement must fail before inserting another one")
     bfp_out, kb = BFP.subn(_bfp, "\t// vcmpbfp128 v14,v1,v2\n\t__builtin_debugtrap();\n")
     assert kb == 1 and "ctx.fpscr.enableFlushMode();" in bfp_out
     upk8_out, k8 = UPK8.subn(_upk8, "\t// vupkd3d128 v0,v62,8\n\t__builtin_debugtrap();\n")
@@ -790,10 +826,87 @@ def verify_real_anchors():
     return checked
 
 
+DIRECT_CALL = re.compile(r"^\tsub_([0-9A-F]{8})\(ctx, base\);", re.M)
+DIRECT_DEF = re.compile(r"^PPC_FUNC_IMPL\(__imp__sub_([0-9A-F]{8})\)", re.M)
+SRC_VA = re.compile(r"(?<![0-9A-Za-z])(?:0[xX])?(8[2-7][0-9A-Fa-f]{6})(?![0-9A-Fa-f])")
+DIRECT_CHECK = "mcla_direct_calls.cpp"
+
+
+def pinned_vas(src_dir):
+    """Every 8-hex guest-looking token anywhere in src/ (overrides, SetFunction, token-pasted hooks, plain
+    mentions). A superset of the overridden functions; the startup check catches anything it still misses."""
+    vas = set()
+    for root, _dirs, files in os.walk(src_dir):
+        for fn in files:
+            if fn.endswith((".cpp", ".h", ".c", ".hpp", ".inl", ".cc")):
+                with open(os.path.join(root, fn), errors="replace") as f:
+                    vas.update(m.group(1).upper() for m in SRC_VA.finditer(f.read()))
+    return vas
+
+
+def direct_rewrite(text, allowed, used):
+    """Direct `bl` to a function no host code can override: call the strong __imp__ body instead of the
+    weak alias so clang may inline it. Calls to pinned functions keep the weak `sub_X` (override model)."""
+    local = set()
+
+    def repl(m):
+        va = m.group(1)
+        if va not in allowed:
+            return m.group(0)
+        local.add(va)
+        return "\t__imp__sub_" + va + "(ctx, base);"
+    new = DIRECT_CALL.sub(repl, text)
+    used.update(local)
+    hit = sorted(local)
+    if hit:
+        decls = "".join("PPC_FUNC_IMPL(__imp__sub_%s);\n" % va for va in hit)
+        anchor = '#include "ppc_recomp_shared.h"'
+        i = new.find(anchor)
+        if i < 0:
+            sys.exit("direct calls: TU has no ppc_recomp_shared.h include")
+        j = new.index("\n", i) + 1
+        new = new[:j] + decls + new[j:]
+    return new, sum(1 for m in DIRECT_CALL.finditer(text) if m.group(1) in allowed)
+
+
+def write_direct_check(overlay, used):
+    body = ['#include "ppc_recomp_shared.h"\n']
+    body += ["PPC_FUNC_IMPL(__imp__sub_%s);\n" % va for va in sorted(used)]
+    body.append("struct MclaDirectCallPair { PPCFunc* weak; PPCFunc* impl; uint32_t va; };\n")
+    body.append('extern "C" const MclaDirectCallPair g_mclaDirectCallPairs[] = {\n')
+    body += ["    {sub_%s, __imp__sub_%s, 0x%sU},\n" % (va, va, va) for va in sorted(used)]
+    body.append("};\n")
+    body.append('extern "C" const unsigned g_mclaDirectCallPairCount = %d;\n' % len(used))
+    text = "".join(body)
+    target = os.path.join(overlay, DIRECT_CHECK)
+    old = None
+    if os.path.exists(target):
+        with open(target, newline="") as f:
+            old = f.read()
+    if old != text:
+        with open(target, "w", newline="") as f:
+            f.write(text)
+
+
 def main():
     if sys.argv[1] == "--self-test":
         return self_test()
     gen, overlay = sys.argv[1], sys.argv[2]
+    stack = "--stack" in sys.argv[3:]
+    direct = "--direct" in sys.argv[3:]
+    allowed, direct_used, direct_sites = set(), set(), 0
+    if direct:
+        pinned = pinned_vas(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+        bodies = set()
+        for path in glob.glob(os.path.join(gen, "ppc_recomp.*.cpp")):
+            with open(path, errors="surrogateescape") as f:
+                bodies.update(DIRECT_DEF.findall(f.read()))
+        allowed = bodies - pinned
+        sys.stderr.write("direct calls: %d bodies, %d pinned by src/, %d allowed\n" % (len(bodies), len(bodies & pinned), len(allowed)))
+        if len(bodies) < 40000 or len(bodies & pinned) < 400:
+            sys.exit("direct calls: body/pin census implausible")
+    stk_re = re.compile(r"PPC_(LOAD|STORE)_U(8|16|32|64)\(ctx\.r1\.u32 \+ ")
+    stk_total = 0
     os.makedirs(overlay, exist_ok=True)
     counts = {}
     for path in sorted(glob.glob(os.path.join(gen, "ppc_recomp.*.cpp"))):
@@ -812,8 +925,9 @@ def main():
             or ("__builtin_rotateleft32(" in l and "0xFFFFFFFF" in l)
             for l in lines
         )
+        has_switch = any(l.startswith("\tswitch (") for l in lines)
         tu_name = os.path.basename(path)
-        if not any(INSN.match(l) for l in lines) and not has_pk and tu_name not in MIDHOOK_SPECS:
+        if not stack and not has_switch and not any(INSN.match(l) for l in lines) and not has_pk and tu_name not in MIDHOOK_SPECS:
             continue
         orig = "".join(lines)
         new = "".join(patch(lines, counts))
@@ -845,9 +959,17 @@ def main():
         counts["sraw-srad-ca"] = counts.get("sraw-srad-ca", 0) + ksraw + ksrad
         new, krlw = RLWIMI_WRAP.subn(r"__builtin_rotateleft64(\1.u32 | (\1.u64 << 32), \2) & \3", new)
         counts["rlwimi-wrap"] = counts.get("rlwimi-wrap", 0) + krlw
+        new, ksw = SWITCH_U64.subn(r"\1.u32) {", new)
+        counts["switch-u32"] = counts.get("switch-u32", 0) + ksw
         if has_pk:
             new, k = PKD3D.subn(r"!(\1 >= 3.0f) ? 3.0f :", new)
             counts["vpkd3d128-nan"] = counts.get("vpkd3d128-nan", 0) + k
+        if stack:
+            new, kst = stk_re.subn(lambda m: "MCLA_STK_" + m.group(1) + "_U" + m.group(2) + "(ctx.r1.u32 + ", new)
+            stk_total += kst
+        if direct:
+            new, kd = direct_rewrite(new, allowed, direct_used)
+            direct_sites += kd
         if new == orig:
             continue
         target = os.path.join(overlay, os.path.basename(path))
@@ -859,6 +981,15 @@ def main():
             with open(target, "w", newline="", errors="surrogateescape") as f:
                 f.write(new)
         print(os.path.basename(path).split(".")[1])
+    if stack and stk_total < 100000:
+        sys.exit(f"stack rewrite census too low: {stk_total}")
+    if stack:
+        sys.stderr.write("stack accesses rewritten: %d\n" % stk_total)
+    if direct:
+        if direct_sites < 50000:
+            sys.exit(f"direct call rewrite census too low: {direct_sites}")
+        write_direct_check(overlay, direct_used)
+        sys.stderr.write("direct calls rewritten: %d sites, %d callees\n" % (direct_sites, len(direct_used)))
     if counts.pop("vcmpbfp128", 0) != 1:
         sys.exit("vcmpbfp128 census changed (expected 1 site)")
     if counts.pop("mullhwu", 0) != 1:
@@ -877,6 +1008,8 @@ def main():
         sys.exit("sraw-srad-ca census changed (expected 93 sites)")
     if counts.pop("rlwimi-wrap", 0) != 23:
         sys.exit("rlwimi-wrap census changed (expected 23 sites)")
+    if counts.pop("switch-u32", 0) != 531:
+        sys.exit("switch-u32 census changed (expected 531 sites)")
     if counts.pop("vpkd3d128-nan", 0) != 248:
         sys.exit("vpkd3d128 clamp census changed (expected 248 sites)")
     for _mh_tu, mh_spec in MIDHOOK_SPECS.items():

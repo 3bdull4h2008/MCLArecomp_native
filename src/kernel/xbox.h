@@ -9,12 +9,10 @@
     #include <windows.h>
 #endif
 
-// real win32 handles will never use the upper bits unless something goes really wrong
 #define CHECK_GUEST_HANDLE(HANDLE) (((HANDLE) & 0x80000000) == 0x80000000)
 #define GUEST_HANDLE(HANDLE) ((HANDLE) | 0x80000000)
 #define HOST_HANDLE(HANDLE) ((HANDLE) & ~0x80000000)
 
-// Return true to free the associated memory
 typedef bool(*TypeDestructor_t)(void*);
 
 template<typename T>
@@ -144,7 +142,7 @@ typedef struct _IMAGE_CE_RUNTIME_FUNCTION
 {
     uint32_t BeginAddress;
 
-    union 
+    union
     {
         uint32_t Data;
         struct
@@ -198,9 +196,6 @@ typedef struct _XDISPATCHER_HEADER
     XLIST_ENTRY WaitListHead;
 } XDISPATCHER_HEADER, * XPDISPATCHER_HEADER;
 
-// LockCount / RecursionCount ARE read by guest code (sub_823EB8E0 reads RecursionCount at +0x14 and
-// leaves/re-enters that many times), so they are big-endian like on the console (Xenia xboxkrnl_rtl.cc:371-373).
-// OwningThread stays host-order: only host code reads it.
 typedef struct _XRTL_CRITICAL_SECTION
 {
     XDISPATCHER_HEADER Header;
@@ -241,7 +236,6 @@ typedef struct _XOVERLAPPED {
     be<uint32_t> hEvent;
 } XOVERLAPPED;
 
-// this name is so dumb
 typedef struct _XXOVERLAPPED {
     union
     {
@@ -266,7 +260,6 @@ typedef struct _XXOVERLAPPED {
 
 static_assert(sizeof(_XXOVERLAPPED) == 0x1C);
 
-// https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-memorystatus
 typedef struct _XMEMORYSTATUS {
     be<uint32_t> dwLength;
     be<uint32_t> dwMemoryLoad;
@@ -319,7 +312,6 @@ typedef struct _XTIME_FIELDS
     be<uint16_t> Weekday;
 } XTIME_FIELDS, * PXTIME_FIELDS;
 
-// Content types
 #define XCONTENTTYPE_SAVEDATA 1
 #define XCONTENTTYPE_DLC      2
 #define XCONTENTTYPE_RESERVED 3
@@ -341,10 +333,9 @@ typedef struct _XCONTENT_DATA
 
 typedef struct _XHOSTCONTENT_DATA : _XCONTENT_DATA
 {
-    // This is a host exclusive type so we don't care what goes on
+
     std::string szRoot{};
 } XHOSTCONTENT_DATA, *PXHOSTCONTENT_DATA;
-
 
 #define XCONTENTDEVICETYPE_HDD 1
 #define XCONTENTDEVICETYPE_MU 2
@@ -357,8 +348,6 @@ typedef struct _XDEVICE_DATA
     be<uint64_t> ulDeviceFreeBytes;
     be<uint16_t> wszName[XCONTENTDEVICE_MAX_NAME];
 } XDEVICE_DATA, *PXDEVICE_DATA;
-
-// Direct reflection of XInput structures
 
 #define XAMINPUT_DEVTYPE_GAMEPAD          0x01
 #define XAMINPUT_DEVSUBTYPE_GAMEPAD       0x01
@@ -410,7 +399,6 @@ typedef struct _XAMINPUT_STATE
     XAMINPUT_GAMEPAD                    Gamepad;
 } XAMINPUT_STATE, * PXAMINPUT_STATE;
 
-// Status codes
 #ifndef STATUS_SUCCESS
 #define STATUS_SUCCESS                   ((uint32_t)0x00000000L)
 #endif

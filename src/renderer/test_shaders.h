@@ -1,6 +1,4 @@
 #pragma once
-// Auto-generated Phase 3 test shader DXIL blobs (compiled with vendored DXC,
-// shader model 6.0). Do not edit by hand.
 
 #include <cstdint>
 
@@ -525,7 +523,6 @@ inline const void* GetTestPsBlob() { return kTestPsBlob; }
 inline uint32_t GetTestVsBlobSize() { return kTestVsBlobSize; }
 inline uint32_t GetTestPsBlobSize() { return kTestPsBlobSize; }
 
-// Mipmap generation compute shader (box filter downsampling)
 inline const char* GetMipGenCsHlsl() {
     return R"HLSL(
 // Mipmap generation compute shader - box filter 2x2 downsample

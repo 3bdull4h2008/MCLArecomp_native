@@ -1,5 +1,6 @@
-﻿#include "diag_threads.h"
+#include "diag_threads.h"
 #include "d3d12_backend.h"
+#include <dxgi1_6.h>
 #include "gpu_native/gnh_p2.h"
 #include "renderer/precompiled_shaders.h"
 #include "renderer/test_shaders.h"
@@ -8,41 +9,38 @@
 #include "renderer/resource_cache.h"
 #include "renderer/shader_translator.h"
 #include "renderer/texture_decode.h"
+#include "renderer/mod_textures.h"
 #include "gpu_cp.h"
 #include "guest_memory.h"
+#include "ppc_config.h"
+#include "ppc_context.h"
+#include "kernel/memory.h"
 #include "logging.h"
 #include "common/cvar.h"
-// F-XXX: the host's single Xenos->DXGI colour-format map, which the guest
-// render target's own format is taken from. It is DEFINED in
-// src/render_thread.cpp and DECLARED in src/render_thread.h; this include is
-// what makes the backend use that one table instead of a second copy of it.
+
 #include "render_thread.h"
-// F-726: std::numeric_limits<double>::quiet_NaN() -- the guard that makes a mean
-// above its own maximum unprintable without clamping a value into plausibility.
+
 #include <limits>
-// F-729: the colour/shape census in ReportDrawReadback builds its bounded
-// distinct-value table, its per-row/per-column coverage counters and its
-// pre-rendered top-N text out of these. std::snprintf is the same renderer the
-// input-stream dump above already uses (src/d3d12_backend.cpp:3107), so the
-// numbers in that row and the numbers in this row cannot be formatted by two
-// different code paths.
+#include <cmath>
+#include <charconv>
+
 #include <cstdio>
 #include <string>
 #include <vector>
-// F-761: the late-frame census below uses std::stable_sort for the top-N
-// histogram tie-break and std::strcmp for the ledger's write-site label. The
-// sort has to be stable and has to be named here: an unstable sort would make
-// the printed histogram differ between two runs of the same surface, which is
-// the exact defect F-729 records for the draw-path census.
+
 #include <algorithm>
 #include <set>
-#include <cstdlib> // F-918: getenv for MCLA_ATLAS_TESTPAT toggle
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <atomic>
 #include <chrono>
 #include <thread>
+static bool MclaEnvFlagOn(const char* name) {
+    const char* e = std::getenv(name);
+    return e && e[0] == '1';
+}
 static bool TempPerfStagesEnabled() {
     static const bool v = [] {
         const char* e = std::getenv("MCLA_TEMP_PERF_STAGES");
@@ -51,36 +49,124 @@ static bool TempPerfStagesEnabled() {
     }();
     return v;
 }
-// PERF-FRAMES histogram alone, without the stage/producer timers MCLA_PERF_STAGES also turns on.
+
+struct HdrPaperWhiteSetting {
+    float requested;
+    float applied;
+    const char* source;
+};
+
+static HdrPaperWhiteSetting ResolveHdrPaperWhiteValue(const char* e) {
+    if (!e || !e[0]) return HdrPaperWhiteSetting{0.0f, 250.0f, "default"};
+    float v = 0.0f;
+    const char* end = e + std::strlen(e);
+    const auto parsed = std::from_chars(e, end, v);
+    if (parsed.ec != std::errc{} || parsed.ptr != end) return HdrPaperWhiteSetting{-1.0f, 250.0f, "invalid"};
+    if (!std::isfinite(v)) return HdrPaperWhiteSetting{v, 250.0f, "invalid"};
+    if (v == 0.0f) return HdrPaperWhiteSetting{0.0f, 250.0f, "default"};
+    if (v < 80.0f || v > 480.0f) return HdrPaperWhiteSetting{v, 250.0f, "out-of-range"};
+    return HdrPaperWhiteSetting{v, v, "env"};
+}
+
+static HdrPaperWhiteSetting ResolveHdrPaperWhite() {
+    static const HdrPaperWhiteSetting s =
+        ResolveHdrPaperWhiteValue(std::getenv("MCLA_HDR_PAPER_WHITE"));
+    return s;
+}
+
+static std::string HdrPqScaleLiteral(float nits) {
+    char buf[32];
+    const auto out = std::to_chars(buf, buf + sizeof buf, nits / 10000.0f,
+                                   std::chars_format::general, 6);
+    if (out.ec != std::errc{}) return "0.025";
+    return std::string(buf, out.ptr);
+}
+
 static bool PerfFramesOnly() {
-    static const bool v = [] { const char* e = std::getenv("MCLA_PERF_FRAMES"); return e && e[0] == '1'; }();
+    static const bool v = [] {
+        const char* frames = std::getenv("MCLA_PERF_FRAMES");
+        const char* legacy = std::getenv("MCLA_FPS_ONLY");
+        return (frames && frames[0] == '1') || (legacy && legacy[0] == '1');
+    }();
     return v;
 }
-namespace mcla::native { void PerfOnPresent(); }  // render_thread.cpp: PERF-FRAMES histogram + PERF-SLOW-FRAME
-static int64_t g_dcLast = 0, g_dcAcc[10] = {};
-// PERF-STAGES tb[]: texbind split (render thread only): 0 bindTex 1 resolve 2 commit 3 sampler 4 decoded; counts 5 memoHit 6 memoMiss
+namespace mcla::native { void PerfOnPresent(int64_t executeUs, int64_t presentUs); }
+static thread_local int64_t g_dcLast = 0;
+static int64_t g_dcAcc[10] = {};
+
 static int64_t g_tbAcc[7] = {};
 static uint64_t g_tbMissWhy[5] = {};
+static const bool g_dcFrameEnabled = [] {
+    const char* value = std::getenv("MCLA_PERF_DRAW_FRAMES");
+    return value && value[0] == '1';
+}();
+enum class BindPhase : size_t {
+    Resolve, Commit, Import, Sampler, Root, TextureResource, UploadSetup, UploadFill, CopyCommands,
+    AllocationInfo, HeapRange, HeapCreate, PlacedTexture, CommittedTexture, Count
+};
+static std::atomic<int64_t> g_bindFrameNs[static_cast<size_t>(BindPhase::Count)]{};
+static std::atomic<uint64_t> g_uploadLayoutHits{0}, g_uploadLayoutMisses{0};
+static void BindFrameCharge(BindPhase phase, int64_t elapsed) {
+    if (g_dcFrameEnabled) g_bindFrameNs[static_cast<size_t>(phase)].fetch_add(elapsed, std::memory_order_relaxed);
+}
+static std::atomic<uint32_t> g_nullSrvSite[2048] = {};
+static bool NullSrvTraceOn() {
+    static const bool on = MclaEnvFlagOn("MCLA_FRAME_TRACE");
+    return on;
+}
 static int64_t DcNowNs() {
     return TempPerfStagesEnabled()
         ? std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()
         : 0;
 }
-static int64_t g_dcMissNs = 0, g_dcHashNs = 0, g_dcExpandNs = 0; static uint64_t g_dcMiss = 0, g_dcMissBytes = 0, g_dcHashBytes = 0, g_dcMemoHit = 0;
+static int64_t g_dcMissNs = 0, g_dcHashNs = 0, g_dcExpandNs = 0; static uint64_t g_dcMiss = 0, g_dcMissBytes = 0, g_dcHashBytes = 0;
 static const mcla::native::TextureCache* g_dcCache = nullptr;
 static uint64_t g_dcMissNew = 0, g_dcMissSame = 0, g_dcMissChanged = 0;
 static std::atomic<uint64_t> g_dcUpBytes{0}, g_dcBarriers{0}, g_dcSrv{0}, g_dcDraws{0}, g_dcDropped{0};
-static std::atomic<uint64_t> g_occDrawMono{0};  // MD-12 census: monotonic issued-draw count (g_dcDraws is reset per stat window)
-static std::unordered_map<uint32_t, uint64_t> g_occBeginDraws;  // queryVa -> g_occDrawMono at BeginQuery (backend mutex held)
+static std::atomic<uint64_t> g_occDrawMono{0};
+static std::atomic<uint64_t> g_prepExpandUsed{0}, g_renderExpand{0};
+static std::unordered_map<uint32_t, uint64_t> g_occBeginDraws;
+static std::atomic<uint64_t> s_texSetHits{0};
+static std::atomic<uint64_t> s_texSetMisses{0};
+static std::atomic<uint64_t> s_cbTableHits{0};
+static std::atomic<uint64_t> s_cbTableUploads{0};
 
-// PIXPROBE (MCLA_PIXPROBE=1): per-draw pixel attribution for the flat-grey-box
-// problem (#4). File-scope so this TU needs minimal header coupling; every
-// writer and reader is gated by PixProbeEnabled(), so with the var unset
-// nothing is captured and no row is printed -- the default log is unchanged.
 static bool PixProbeEnabled() {
-    static const bool v = [] { const char* e = std::getenv("MCLA_PIXPROBE"); return e && e[0] == '1'; }();
+    static const bool v = MclaEnvFlagOn("MCLA_PIXPROBE");
     return v;
 }
+static bool PixProbeCompareEnabled() {
+    static const bool enabled = MclaEnvFlagOn("MCLA_PIXPROBE_COMPARE");
+    return enabled;
+}
+
+static constexpr std::array<std::array<uint32_t, 2>, 3> kPixProbeComparePoints{{{80, 560}, {800, 500}, {1140, 240}}};
+static constexpr uint64_t kPixProbeCompareStride = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+
+static const auto& PixProbeComparePoints() {
+    static const auto points = [] {
+        const char* cursor = std::getenv("MCLA_PIXPROBE_COMPARE_POINTS");
+        if (!cursor || !*cursor) return kPixProbeComparePoints;
+        const char* end = cursor + std::strlen(cursor);
+        auto result = kPixProbeComparePoints;
+        for (size_t i = 0; i < result.size(); ++i) {
+            const auto x = std::from_chars(cursor, end, result[i][0]);
+            if (x.ec != std::errc{} || x.ptr == end || *x.ptr != ',' || result[i][0] >= 1280u) break;
+            const auto y = std::from_chars(x.ptr + 1, end, result[i][1]);
+            if (y.ec != std::errc{} || result[i][1] >= 720u) break;
+            if (i + 1u == result.size()) {
+                if (y.ptr == end) return result;
+                break;
+            }
+            if (y.ptr == end || *y.ptr != ';') break;
+            cursor = y.ptr + 1;
+        }
+        MCLA_LOG_ERROR("PIXPROBE-COMPARE invalid points, expected three x,y pairs separated by semicolons");
+        return kPixProbeComparePoints;
+    }();
+    return points;
+}
+
 enum class PixProbePass { kBoth = 0, k3d = 1, kPost = 2 };
 static PixProbePass PixProbePassMode() {
     static const PixProbePass m = [] {
@@ -103,14 +189,11 @@ static void PixProbeXY(uint32_t& outX, uint32_t& outY) {
     outX = s_px;
     outY = s_py;
 }
-static uint64_t s_pixprobePsHash = 0;            // psHash (constant bank) of the attributed post/final draw
-static uint64_t s_pixprobePsProgHash = 0;        // psProgramHash of the attributed post/final draw
-static uint64_t s_pixprobeDrawSeq = 0;           // m_cachePipelineDraws ordinal of that draw
-static uint32_t s_pixprobeStagedSlots[32] = {};  // staged SRV index per shader slot (kShaderTextureSlotCount = 32); 0 = null SRV
+static uint64_t s_pixprobePsHash = 0;
+static uint64_t s_pixprobePsProgHash = 0;
+static uint64_t s_pixprobeDrawSeq = 0;
+static uint32_t s_pixprobeStagedSlots[32] = {};
 
-// PS-TEX-JOIN (2026-11-20, log-only): captured guest texture descriptors for
-// the PIXPROBE-attributed draw, so a flat/smeared pixel can be joined to the
-// concrete base/fmt/dims/mip/packed state. Filled only under PixProbeEnabled().
 struct PixprobeTex {
     uint32_t slot = 0, base = 0, fmt = 0, w = 0, h = 0;
     uint32_t packed = 0, mips = 0, swz = 0, gamma = 0;
@@ -119,15 +202,12 @@ static PixprobeTex s_pixprobeTex[16] = {};
 static uint32_t s_pixprobeTexCount = 0;
 static bool s_pixprobeCurSamplesSceneColor = false;
 
-// Memo-cached texture descriptors for the main TexBindMemo so memo hits still
-// refresh s_pixprobeTex / s_pixprobeStagedSlots accurately under MCLA_PIXPROBE=1.
 static PixprobeTex s_pixprobeMemoTex[16] = {};
 static uint32_t s_pixprobeMemoTexCount = 0;
 static uint32_t s_pixprobeMemoStagedSlots[32] = {};
 static bool s_pixprobeMemoSamplesSceneColor = false;
 static uint64_t s_pixprobeMemoFrameBegins = 0;
 
-// Separate snapshot for the last 3D scene-pass draw before fullscreen post-process resolves.
 struct Pixprobe3dSnapshot {
     bool valid = false;
     uint64_t psHash = 0;
@@ -157,6 +237,8 @@ static uint32_t s_pixprobe3dRingCount = 0;
 static uint32_t s_pixprobeFrame3dCount = 0;
 static bool s_pixprobe3dRbCapturedThisFrame = false;
 static uint32_t s_pixprobe3dRbSlot = 0;
+static uint32_t s_pixprobeCompareMask = 0;
+static uint32_t s_pixprobeCompareDest = 0;
 
 static float PixProbeHalfToFloat(uint16_t h) {
     const uint32_t sign = uint32_t(h & 0x8000u) << 16;
@@ -183,47 +265,499 @@ static float PixProbeHalfToFloat(uint16_t h) {
     return f;
 }
 
-// F9 OWNER PIXEL PROBE (2026-11-23). State: 0 idle, 1 requested (cursor stored), 2 recording the
-// current frame (armed in BeginFrame), finalised in PresentOwnedFrame. Idle cost = one relaxed atomic
-// load per draw. Every draw whose viewport+scissor contain the probed pixel gets a 1x1 copy of its RT0
-// texel before and after the draw (D3D12 occlusion queries are per-draw, not per-pixel, so a texel diff
-// is the cheapest exact "did this draw change the pixel" test; a draw that rewrites the same value or
-// fails depth shows changed=0 and is still listed).
 static std::atomic<int> g_f9State{0};
 static std::atomic<float> g_f9ReqU{0.0f}, g_f9ReqV{0.0f};
-static float g_f9BbX = 0, g_f9BbY = 0;  // back-buffer pixel of the cursor
-static float g_f9U = 0, g_f9V = 0;      // position inside the presented guest picture, 0..1
-static constexpr uint32_t kF9RbSlots = 4096, kF9RbSlotBytes = 512;  // 512 = D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT
+static float g_f9BbX = 0, g_f9BbY = 0;
+static float g_f9U = 0, g_f9V = 0;
+static constexpr uint32_t kF9RbSlots = 16384, kF9RbSlotBytes = 512;
 static uint32_t g_f9RbUsed = 0;
+
+static constexpr uint32_t kReflCensusMaxRecs = 8, kReflCensusTexels = 9;
+static constexpr uint32_t kReflCensusPerBase = 3;
+static constexpr uint32_t kReflCensusInvalidFlushClose = 1;
+static constexpr uint32_t kReflCensusInvalidPresentClose = 2;
+static constexpr uint32_t kReflCensusInvalidSignal = 3;
+static constexpr uint32_t kReflCensusInvalidAbandon = 4;
+static constexpr uint32_t kReflCensusInvalidBeginFrame = 5;
+static const char* ReflCensusInvalidName(uint32_t r) {
+    switch (r) {
+    case kReflCensusInvalidFlushClose: return "main-list-flush-close-failed";
+    case kReflCensusInvalidPresentClose: return "main-list-present-close-failed";
+    case kReflCensusInvalidSignal: return "final-signal-failed";
+    case kReflCensusInvalidAbandon: return "main-list-abandoned";
+    case kReflCensusInvalidBeginFrame: return "main-list-discarded-before-begin";
+    default: return "unknown";
+    }
+}
+static constexpr uint32_t kReflCensusTexelStride = 512;
+static constexpr uint32_t kReflCensusRecBytes = kReflCensusTexels * kReflCensusTexelStride;
+static constexpr float kReflCensusUV[kReflCensusTexels][2] = {
+    {0.125f, 0.125f}, {0.5f, 0.125f}, {0.875f, 0.125f},
+    {0.125f, 0.5f},   {0.5f, 0.5f},   {0.875f, 0.5f},
+    {0.125f, 0.875f}, {0.5f, 0.875f}, {0.875f, 0.875f},
+};
+static bool ReflCensusEnabled() {
+    static const bool s_on = MclaEnvFlagOn("MCLA_REFL_CENSUS");
+    return s_on;
+}
+
+static constexpr uint64_t kReflShadowPs = 0xB39B5011564315FCull;
+static constexpr uint32_t kReflShadowSlot = 15u;
+static constexpr uint32_t kReflShadowLogicalW = 1280u;
+static constexpr uint32_t kReflShadowLogicalH = 1280u;
+static constexpr uint32_t kReflShadowRejectNoResource = 1;
+static constexpr uint32_t kReflShadowRejectNotDepth = 2;
+static constexpr uint32_t kReflShadowRejectLogicalDims = 3;
+static constexpr uint32_t kReflShadowRejectFormat = 4;
+static constexpr uint32_t kReflShadowRejectView = 5;
+static constexpr uint32_t kReflShadowRejectPlane = 6;
+static constexpr uint32_t kReflShadowRejectResDesc = 7;
+static constexpr uint32_t kReflShadowRejectResFlags = 8;
+static constexpr uint32_t kReflShadowRejectResSample = 9;
+static constexpr uint32_t kReflShadowRejectScaledDims = 10;
+static constexpr uint32_t kReflShadowRejectMipChain = 11;
+static constexpr uint32_t kReflShadowRejectState = 12;
+static constexpr uint32_t kReflShadowRejectReadback = 13;
+static constexpr uint32_t kReflShadowRejectResRT = 14;
+static const char* ReflShadowRejectName(uint32_t r) {
+    switch (r) {
+    case kReflShadowRejectNoResource: return "no-command-list-or-resolved-resource";
+    case kReflShadowRejectNotDepth: return "resolved-is-not-depth-mirror";
+    case kReflShadowRejectLogicalDims: return "logical-dims-not-1280x1280";
+    case kReflShadowRejectFormat: return "resolved-or-srv-format-not-r32-float";
+    case kReflShadowRejectView: return "srv-not-2d-mip0";
+    case kReflShadowRejectPlane: return "srv-plane-slice-not-zero";
+    case kReflShadowRejectResDesc: return "resource-not-r32-float-2d-mip0";
+    case kReflShadowRejectResFlags: return "resource-has-depth-stencil-flags";
+    case kReflShadowRejectResSample: return "resource-not-single-sample-single-plane";
+    case kReflShadowRejectScaledDims: return "scaled-dims-do-not-match-logical";
+    case kReflShadowRejectMipChain: return "resolved-from-mip-chain";
+    case kReflShadowRejectState: return "tracked-state-not-shader-readable";
+    case kReflShadowRejectReadback: return "readback-buffer-create-failed";
+    case kReflShadowRejectResRT: return "resource-missing-render-target-flag";
+    default: return "unknown";
+    }
+}
+static bool ReflShadowEnabled() {
+    static const bool s_on = [] {
+        const char* e = std::getenv("MCLA_F9_SHADOW_INPUT");
+        return e && e[0] == '1' && ReflCensusEnabled();
+    }();
+    return s_on;
+}
+
+static bool F9GarageT13Enabled() {
+    static const bool s_on = MclaEnvFlagOn("MCLA_F9_GARAGE_T13");
+    return s_on;
+}
+
+static uint32_t F9GarageBaseSlot() {
+    return kReflCensusMaxRecs + (ReflShadowEnabled() ? 1u : 0u);
+}
+
+static constexpr uint32_t kReflCensusMissLogCap = 8;
+static constexpr uint32_t kReflCensusMissTuple = 1;
+static constexpr uint32_t kReflCensusMissPsUnknown = 2;
+static constexpr uint32_t kReflCensusMissResource = 3;
+static constexpr uint32_t kReflCensusMissCap = 4;
+
+struct ReflCensusTuple {
+    uint32_t base;
+    uint64_t psProgramHash;
+    uint32_t shaderSlot;
+};
+
+static constexpr ReflCensusTuple kReflCensusTuples[] = {
+    {0x1C774000u, 0x2D0C570285CC284Eu, 4u},
+    {0x1C774000u, 0x41272354F945C0A6u, 2u},
+    {0x1F2A0000u, 0x87749C94CAE25EC4u, 0u},
+    {0x1F2A0000u, 0xC5DDD0AF1C9CEFF3u, 1u},
+};
+static constexpr uint32_t kReflCensusTupleCount = sizeof(kReflCensusTuples) / sizeof(kReflCensusTuples[0]);
+
+static bool ReflCensusTargeted() {
+    static const bool s_on = MclaEnvFlagOn("MCLA_REFL_CENSUS_TARGETED");
+    return s_on && ReflCensusEnabled();
+}
+
+static bool ReflCensusTupleVerified(uint32_t base, uint64_t psProgramHash, uint32_t shaderSlot) {
+    if (psProgramHash == 0) return false;
+    for (uint32_t i = 0; i < kReflCensusTupleCount; ++i) {
+        const ReflCensusTuple& t = kReflCensusTuples[i];
+        if (t.base == base && t.psProgramHash == psProgramHash && t.shaderSlot == shaderSlot) return true;
+    }
+    return false;
+}
+
+static uint64_t ReflCensusMissKey(uint32_t base, uint64_t psProgramHash, uint32_t shaderSlot, uint32_t reason) {
+    uint64_t h = 1469598103934665603ull;
+    h = (h ^ base) * 1099511628211ull;
+    h = (h ^ psProgramHash) * 1099511628211ull;
+    h = (h ^ static_cast<uint64_t>(shaderSlot)) * 1099511628211ull;
+    h = (h ^ static_cast<uint64_t>(reason)) * 1099511628211ull;
+    return h;
+}
+
+static constexpr uint16_t kF9SmpLegacy = 0x0001u;
+static constexpr uint16_t kF9SmpTable = 0x0002u;
+static constexpr uint16_t kF9SmpSingle = 0x0004u;
+static constexpr uint16_t kF9SmpInternOk = 0x0008u;
+static constexpr uint16_t kF9SmpNeutral = 0x0010u;
+static constexpr uint16_t kF9SmpHeapMatch = 0x0020u;
+static constexpr uint16_t kF9SmpRootMatch = 0x0040u;
+static constexpr uint16_t kF9SmpPrecompiled = 0x0080u;
+static constexpr uint16_t kF9SmpSingleRoot = 0x0100u;
+struct F9SmpProv {
+    uint16_t flags = 0;
+    uint32_t ownerHeapIndex = UINT32_MAX;
+    uint64_t ownerBase = 0, ownerHandle = 0, rootTable = 0, ownerHeap = 0, boundHeap = 0;
+    uint8_t s13State = 0;
+    uint64_t s13Rec = 0;
+    uint8_t s15State = 0;
+    uint64_t s15Rec = 0;
+    uint32_t ownerDescSize = 0;
+};
+static constexpr uint32_t kF9S13Slot = 13u;
+static constexpr uint64_t kF9S13Present = 1ull << 63;
+static constexpr uint32_t kF9S13FilterMax = 0x1D5u;
+static constexpr uint8_t kF9S13NotRecorded = 0;
+static constexpr uint8_t kF9S13ConfirmedGuest = 1;
+static constexpr uint8_t kF9S13ConfirmedNeutralFill = 2;
+static constexpr uint8_t kF9S13ConfirmedNeutralBlock = 3;
+static constexpr uint8_t kF9S13OwnerUnconfirmed = 4;
+static constexpr uint8_t kF9S13RecordAbsent = 5;
+static constexpr uint8_t kF9S13LegacySingleRoot = 6;
+static constexpr uint8_t kF9S13Precompiled = 7;
+static constexpr uint8_t kF9S13InternFailed = 8;
+static constexpr uint8_t kF9S13Invalid = 9;
+static constexpr uint8_t kF9S13LayerGuest = 1;
+static constexpr uint8_t kF9S13LayerNeutralFill = 2;
+static constexpr uint8_t kF9S13LayerNeutralBlock = 3;
+static uint64_t F9SmpRecPack(uint32_t slot, uint32_t layer, uint32_t heapIdx, uint32_t block, uint32_t filter,
+                              uint32_t addressU, uint32_t addressV) {
+    if (slot >= 32u || layer < kF9S13LayerGuest || layer > kF9S13LayerNeutralBlock ||
+        heapIdx >= 4u || block >= 1024u || filter > kF9S13FilterMax ||
+        addressU < 1u || addressU > 5u || addressV < 1u || addressV > 5u)
+        return 0;
+    return kF9S13Present | (static_cast<uint64_t>(layer) << 60) |
+           (static_cast<uint64_t>(heapIdx) << 58) |
+           (static_cast<uint64_t>(block) << 48) |
+           (static_cast<uint64_t>(filter) << 39) |
+           (static_cast<uint64_t>(addressU) << 36) |
+           (static_cast<uint64_t>(addressV) << 33) | static_cast<uint64_t>(slot);
+}
+static bool F9SmpRecUnpack(uint32_t slot, uint64_t p, uint32_t heapIdx, uint32_t block, uint32_t& layer,
+                           uint32_t& filter, uint32_t& addressU, uint32_t& addressV) {
+    if (slot >= 32u || (p & kF9S13Present) == 0u || (p & 0xFFu) != static_cast<uint64_t>(slot)) return false;
+    if (static_cast<uint32_t>((p >> 58) & 3u) != heapIdx) return false;
+    if (static_cast<uint32_t>((p >> 48) & 0x3FFu) != block) return false;
+    const uint32_t l = static_cast<uint32_t>((p >> 60) & 7u);
+    const uint32_t f = static_cast<uint32_t>((p >> 39) & 0x1FFu);
+    const uint32_t au = static_cast<uint32_t>((p >> 36) & 7u);
+    const uint32_t av = static_cast<uint32_t>((p >> 33) & 7u);
+    if (l < kF9S13LayerGuest || l > kF9S13LayerNeutralBlock) return false;
+    if (f > kF9S13FilterMax) return false;
+    if (au < 1u || au > 5u || av < 1u || av > 5u) return false;
+    layer = l; filter = f; addressU = au; addressV = av;
+    return true;
+}
+static uint64_t F9S13Pack(uint32_t layer, uint32_t heapIdx, uint32_t block, uint32_t filter,
+                          uint32_t addressU, uint32_t addressV) {
+    return F9SmpRecPack(kF9S13Slot, layer, heapIdx, block, filter, addressU, addressV);
+}
+static bool F9S13Unpack(uint64_t p, uint32_t heapIdx, uint32_t block, uint32_t& layer, uint32_t& filter,
+                        uint32_t& addressU, uint32_t& addressV) {
+    return F9SmpRecUnpack(kF9S13Slot, p, heapIdx, block, layer, filter, addressU, addressV);
+}
+static constexpr uint32_t kF9S15Slot = kReflShadowSlot;
+static uint64_t F9S15Pack(uint32_t layer, uint32_t heapIdx, uint32_t block, uint32_t filter,
+                          uint32_t addressU, uint32_t addressV) {
+    return F9SmpRecPack(kF9S15Slot, layer, heapIdx, block, filter, addressU, addressV);
+}
+static bool F9S15Unpack(uint64_t p, uint32_t heapIdx, uint32_t block, uint32_t& layer, uint32_t& filter,
+                        uint32_t& addressU, uint32_t& addressV) {
+    return F9SmpRecUnpack(kF9S15Slot, p, heapIdx, block, layer, filter, addressU, addressV);
+}
+static const char* F9S13StateName(uint8_t s) {
+    switch (s) {
+    case kF9S13NotRecorded: return "not-recorded-this-draw";
+    case kF9S13ConfirmedGuest: return "confirmed-guest-descriptor";
+    case kF9S13ConfirmedNeutralFill: return "confirmed-neutral-fill";
+    case kF9S13ConfirmedNeutralBlock: return "confirmed-neutral-block";
+    case kF9S13OwnerUnconfirmed: return "recorded-owner-unconfirmed";
+    case kF9S13RecordAbsent: return "record-absent";
+    case kF9S13LegacySingleRoot: return "legacy-single-root-sig-not-bound";
+    case kF9S13Precompiled: return "precompiled-path-outside-record";
+    case kF9S13InternFailed: return "intern-failed";
+    case kF9S13Invalid: return "owner-or-record-bounds-invalid";
+    default: return "unknown";
+    }
+}
+static const char* F9S13LayerName(uint32_t l) {
+    switch (l) {
+    case kF9S13LayerGuest: return "guest-descriptor";
+    case kF9S13LayerNeutralFill: return "neutral-fill";
+    case kF9S13LayerNeutralBlock: return "neutral-block";
+    default: return "unknown";
+    }
+}
+static const char* F9S13AddressName(uint32_t m) {
+    switch (m) {
+    case D3D12_TEXTURE_ADDRESS_MODE_WRAP: return "WRAP";
+    case D3D12_TEXTURE_ADDRESS_MODE_MIRROR: return "MIRROR";
+    case D3D12_TEXTURE_ADDRESS_MODE_CLAMP: return "CLAMP";
+    case D3D12_TEXTURE_ADDRESS_MODE_BORDER: return "BORDER";
+    case D3D12_TEXTURE_ADDRESS_MODE_MIRROR_ONCE: return "MIRROR_ONCE";
+    default: return "other";
+    }
+}
+static const char* F9S13FilterName(uint32_t f) {
+    switch (f) {
+    case D3D12_FILTER_MIN_MAG_MIP_POINT: return "MIN_MAG_MIP_POINT";
+    case D3D12_FILTER_MIN_MAG_POINT_MIP_LINEAR: return "MIN_MAG_POINT_MIP_LINEAR";
+    case D3D12_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT: return "MIN_POINT_MAG_LINEAR_MIP_POINT";
+    case D3D12_FILTER_MIN_POINT_MAG_MIP_LINEAR: return "MIN_POINT_MAG_MIP_LINEAR";
+    case D3D12_FILTER_MIN_LINEAR_MAG_MIP_POINT: return "MIN_LINEAR_MAG_MIP_POINT";
+    case D3D12_FILTER_MIN_LINEAR_MAG_POINT_MIP_LINEAR: return "MIN_LINEAR_MAG_POINT_MIP_LINEAR";
+    case D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT: return "MIN_MAG_LINEAR_MIP_POINT";
+    case D3D12_FILTER_MIN_MAG_MIP_LINEAR: return "MIN_MAG_MIP_LINEAR";
+    case D3D12_FILTER_MIN_MAG_ANISOTROPIC_MIP_POINT: return "MIN_MAG_ANISOTROPIC_MIP_POINT";
+    case D3D12_FILTER_ANISOTROPIC: return "ANISOTROPIC";
+    case D3D12_FILTER_COMPARISON_MIN_MAG_MIP_POINT: return "COMPARISON_MIN_MAG_MIP_POINT";
+    case D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR: return "COMPARISON_MIN_MAG_MIP_LINEAR";
+    case D3D12_FILTER_COMPARISON_MIN_MAG_ANISOTROPIC_MIP_POINT: return "COMPARISON_MIN_MAG_ANISOTROPIC_MIP_POINT";
+    case D3D12_FILTER_COMPARISON_ANISOTROPIC: return "COMPARISON_ANISOTROPIC";
+    default: return "other";
+    }
+}
+struct F9SmpVerdict {
+    const char* sampler = "unknown";
+    const char* why = "not-recorded";
+};
+static const char* F9SmpSourceName(const F9SmpProv& p) {
+    if ((p.flags & kF9SmpPrecompiled) != 0u) return "precompiled-path";
+    if ((p.flags & kF9SmpTable) != 0u) return "guest-sampler-table";
+    if ((p.flags & kF9SmpSingle) != 0u) return "guest-sampler-single";
+    if ((p.flags & kF9SmpLegacy) != 0u) return "none-this-draw";
+    return "not-recorded";
+}
+static F9SmpVerdict F9SmpClassify(const F9SmpProv& p) {
+    F9SmpVerdict v;
+    if ((p.flags & kF9SmpPrecompiled) != 0u) {
+        v.why = "precompiled-pipeline-path-binds-outside-this-record";
+        return v;
+    }
+    if ((p.flags & kF9SmpLegacy) == 0u) return v;
+    if ((p.flags & (kF9SmpTable | kF9SmpSingle)) == 0u) {
+        v.why = "no-sampler-owner-recorded-for-this-draw";
+        return v;
+    }
+    if ((p.flags & kF9SmpInternOk) == 0u) {
+        v.why = "sampler-owner-intern-failed";
+        return v;
+    }
+    if ((p.flags & kF9SmpSingleRoot) != 0u) {
+        v.why = "root-signature-sampler-range-1-not-guest-table";
+        return v;
+    }
+    if ((p.flags & kF9SmpHeapMatch) == 0u) {
+        v.why = "bound-sampler-heap-differs-from-owner-heap";
+        return v;
+    }
+    if ((p.flags & kF9SmpRootMatch) == 0u) {
+        v.why = "expected-root-signature-or-owner-table-not-confirmed";
+        return v;
+    }
+    if ((p.flags & kF9SmpNeutral) != 0u) {
+        if (p.ownerBase != 0) {
+            v.why = "neutral-fallback-with-nonzero-owner-base";
+            return v;
+        }
+        v.sampler = "neutral-block0-min-mag-mip-linear-clamp";
+        v.why = "neutral-fallback-heap-start-block-descriptor13";
+        return v;
+    }
+    if ((p.flags & kF9SmpSingle) != 0u) {
+        v.sampler = "neutral-slot13-of-guest-single-table";
+        v.why = "single-guest-sampler-interned-with-mask-1-so-slot13-is-neutral-fill";
+        return v;
+    }
+    if (p.s13State == kF9S13ConfirmedNeutralFill) {
+        v.sampler = "neutral-fill-slot13-of-owner-block";
+        v.why = "slot13-not-in-guest-mask-so-created-descriptor-is-neutral-fill-see-s13eff";
+        return v;
+    }
+    if (p.s13State == kF9S13ConfirmedNeutralBlock) {
+        v.sampler = "neutral-block0-min-mag-mip-linear-clamp";
+        v.why = "neutral-fallback-heap-start-block-descriptor13-see-s13eff";
+        return v;
+    }
+    if (p.s13State == kF9S13ConfirmedGuest) {
+        v.sampler = "guest-table-slot13-descriptor-recorded";
+        v.why = "created-s13-descriptor-recorded-heap-root-confirmed-see-s13eff";
+        return v;
+    }
+    if (p.s13State == kF9S13RecordAbsent) {
+        v.why = "owner-block-matched-slot13-record-absent";
+        return v;
+    }
+    if (p.s13State == kF9S13Invalid) {
+        v.why = "owner-or-slot13-record-bounds-invalid";
+        return v;
+    }
+    v.sampler = "guest-table-slot13-filter-unknown";
+    v.why = "owner-block-matched-effective-slot13-descriptor-unrecorded";
+    return v;
+}
+
+static constexpr uint32_t kF9ShadowProdAbsent = 0;
+static constexpr uint32_t kF9ShadowProdResolved = 1;
+static constexpr uint32_t kF9ShadowProdMemo = 2;
+struct F9ShadowProducer {
+    uint32_t state = kF9ShadowProdAbsent;
+    uint32_t slotSeen = 0;
+    uint32_t resolveKey = 0;
+    uint32_t chainKey = UINT32_MAX;
+    uint64_t writeOrder = 0;
+    uint64_t chainOrder = 0;
+};
+static thread_local F9ShadowProducer t_f9ShadowProducer;
+
 struct F9Draw {
-    uint64_t seq = 0, vsHash = 0, psHash = 0, psBank = 0;
+    uint32_t psSource = 0;
+    uint64_t seq = 0, vsHash = 0, psHash = 0, psBank = 0, vsBank = 0;
+    uint64_t commandOrder = 0;
+    int32_t psConst = -1;
+    float uvC255Y = 0.0f;
+    uint32_t uvC255Bits = 0;
+    uint8_t uvFlags = 0;
     uint32_t prim = 0, verts = 0, rtBase = 0, rtW = 0, rtH = 0, samples = 1, hx = 0, hy = 0;
     uint32_t blend = 0, mask = 0, depth = 0, stencilRef = 0, rbSlot = UINT32_MAX, bpp = 0;
+    uint32_t garageStatus = 0;
+    int32_t garageSample = -1;
+    float t13C63Z = 0.0f, t13C253Y = 0.0f, t13C253Z = 0.0f;
+    uint8_t t13Flags = 0;
+    F9SmpProv smp;
+    uint64_t vbKey = 0, cachedIbGpu = 0;
+    uint32_t ibBytes = 0, ifmt = 0, vstride = 0, startIdx = 0;
+    int32_t baseVtx = 0;
     DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
     bool indexed = false, guestRt = false, hasDsv = false;
     D3D12_VIEWPORT vp{};
     D3D12_RECT sc{};
+    F9ShadowProducer shadow;
     std::string tex;
 };
 static std::vector<F9Draw> g_f9Draws;
 static std::mutex g_f9HlslMu;
-static std::unordered_map<uint64_t, std::string> g_f9Hlsl;
+static std::unordered_map<uint64_t, std::vector<std::string>> g_f9Hlsl;
+static uint32_t g_f9SourceCount = 0;
+struct F9ClearNote {
+    uint64_t drawSeq = 0, f9Events = 0, commandOrder = 0;
+    uint32_t commandSeq = 0, base = 0, rectCount = 0, targetW = 0, targetH = 0;
+    bool resolveClear = false;
+    D3D12_RECT rect[8] = {};
+    float rgba[4] = {};
+};
+static constexpr uint32_t kF9ClearNoteCap = 16;
+static F9ClearNote g_f9ClearNotes[kF9ClearNoteCap];
+static uint32_t g_f9ClearNoteCount = 0;
+static uint32_t g_f9ClearNoteDropped = 0;
+static void F9NoteColorClear(bool resolveClear, uint32_t base, uint64_t drawSeq, uint64_t commandOrder,
+                             uint32_t commandSeq, uint32_t targetW, uint32_t targetH,
+                             const D3D12_RECT* rects, uint32_t rectCount, const float* rgba) {
+    if (base != 1024u) return;
+    if (g_f9ClearNoteCount >= kF9ClearNoteCap) { ++g_f9ClearNoteDropped; return; }
+    F9ClearNote& n = g_f9ClearNotes[g_f9ClearNoteCount++];
+    n.resolveClear = resolveClear;
+    n.base = base;
+    n.drawSeq = drawSeq;
+    n.f9Events = static_cast<uint64_t>(g_f9Draws.size());
+    n.commandOrder = commandOrder;
+    n.commandSeq = commandSeq;
+    n.targetW = targetW;
+    n.targetH = targetH;
+    n.rectCount = rects ? (rectCount < 8u ? rectCount : 8u) : 0u;
+    for (uint32_t i = 0; i < n.rectCount; ++i) n.rect[i] = rects[i];
+    for (uint32_t i = 0; i < 4u; ++i) n.rgba[i] = rgba[i];
+}
 
-// P1 FOLIAGE-BIND (2026-11-20): env-gated per-draw descriptor -> staged-SRV dump
-// at the point guest textures are decoded/bound (ResolveGuestTexturesToStaging).
-// File-scope so this TU needs no d3d12_backend.h edit (another owner may own it).
-// Default off: the getenv runs once but nothing is captured or printed, so the
-// log is byte-for-byte unchanged. psHash is read from the PIXPROBE capture above
-// and is only populated when MCLA_PIXPROBE=1; the always-live draw ordinal
-// m_cachePipelineDraws is logged beside it as the drawSeq-equivalent join key.
-// MCLA_NO_LASTCOLOUR=1 (2026-11-20 diagnostic): skip the documented format-blind
-// m_resolvedLastColour rebind (PATCH_FLICKER C1). Log-only intent — a gated A/B
-// decides whether the green tower stripes / flat grey box come from a stale
-// resolved colour being bound to a different fetch.
+static constexpr uint32_t kF9PsConstReg[] = {26, 43, 56, 62, 63, 64, 65, 66, 67,
+    82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99,
+    100, 101, 102, 103, 105, 252, 253, 254, 255};
+static constexpr uint32_t kF9PsConstRegs = std::size(kF9PsConstReg);
+static constexpr uint32_t kF9PsConstSnapCap = 32;
+struct F9PsConst {
+    uint64_t psProg = 0, psBank = 0;
+    uint64_t firstSeq = 0, lastSeq = 0, firstCmd = 0, lastCmd = 0;
+    uint32_t bankBytes = 0, usableRegs = 0, draws = 0;
+    bool bankNull = false, truncated = false;
+    float f[kF9PsConstRegs][4] = {};
+};
+static F9PsConst g_f9PsConst[kF9PsConstSnapCap];
+static uint32_t g_f9PsConstCount = 0;
+static uint32_t g_f9PsConstOmitted = 0;
+namespace mcla::native {
+static bool F9PsConstantsEnabled();
+static const std::vector<uint64_t>& F9PsTargetList();
+static bool F9PsSelected(uint64_t psProg);
+static int32_t F9PsConstCapture(const void* bank, uint32_t bankSize, uint64_t psProg, uint64_t psBank,
+                                uint64_t seq, uint64_t cmd);
+}
+
+static constexpr uint64_t kF9UvDiagVs = 0x28529D81D7075FFAu;
+static constexpr uint64_t kF9UvDiagPs = 0xE43C50A42D2C48F3u;
+static constexpr uint32_t kF9UvDiagReg = 255u;
+static constexpr uint32_t kF9UvDiagReportCap = 32;
+static constexpr uint8_t kF9UvEligible = 0x01u;
+static constexpr uint8_t kF9UvBankNull = 0x02u;
+static constexpr uint8_t kF9UvZeroFill = 0x04u;
+static constexpr uint8_t kF9UvTruncated = 0x08u;
+static constexpr uint8_t kF9UvYFinite = 0x10u;
+static constexpr uint8_t kF9T13Pair = 0x01u;
+static constexpr uint8_t kF9T13C63 = 0x02u;
+static constexpr uint8_t kF9T13C253 = 0x04u;
+static constexpr uint8_t kF9T13Finite = 0x08u;
+static constexpr uint32_t kF9GarageStatusSampled = 1;
+static constexpr uint32_t kF9GarageStatusMemo = 2;
+static constexpr uint32_t kF9GarageStatusMissing = 3;
+static constexpr uint32_t kF9GarageStatusUnresolved = 4;
+static constexpr uint32_t kF9GarageStatusRejected = 5;
+static constexpr uint32_t kF9GarageStatusOob = 6;
+static constexpr uint32_t kF9GarageStatusReadbackFail = 7;
+static constexpr uint32_t kF9GarageStatusCapped = 8;
+static constexpr uint32_t kF9GarageStatusDedup = 9;
+static constexpr uint32_t kF9GarageStatusDuplicateT13 = 10;
+static constexpr uint32_t kF9GarageStatusNoTable = 11;
+static constexpr uint32_t kF9GarageStatusHazard = 12;
+static const char* F9GarageStatusName(uint32_t s) {
+    switch (s) {
+    case kF9GarageStatusSampled: return "sampled";
+    case kF9GarageStatusMemo: return "memo-no-actual-srv";
+    case kF9GarageStatusMissing: return "t13-not-bound";
+    case kF9GarageStatusUnresolved: return "t13-not-a-resolved-rt";
+    case kF9GarageStatusRejected: return "resource-rejected";
+    case kF9GarageStatusOob: return "neighbors-out-of-bounds";
+    case kF9GarageStatusReadbackFail: return "readback-buffer-create-failed";
+    case kF9GarageStatusCapped: return "sample-cap";
+    case kF9GarageStatusDedup: return "dedup-associated";
+    case kF9GarageStatusDuplicateT13: return "duplicate-t13";
+    case kF9GarageStatusNoTable: return "table-not-committed-or-fallback";
+    case kF9GarageStatusHazard: return "sampled-is-active-rt";
+    default: return "unknown";
+    }
+}
+namespace mcla::native {
+static void F9UvDiagNote(F9Draw& d, const void* vsBank, uint32_t bankSize, uint64_t vsProg, uint64_t psProg,
+                         const D3D12_VIEWPORT& vp);
+static bool F9UvProject(const F9Draw& d, double& ndcX, double& ndcY, double& u, double& v,
+                        uint32_t dimW = 0, uint32_t dimH = 0);
+static void F9T13ConstNote(F9Draw& d, const void* psBank, uint32_t bankSize, uint64_t vsProg, uint64_t psProg);
+}
+
 static std::atomic<bool> s_noLastColourFileCached{false};
 static void RefreshNoLastColour() {
-    // Runtime toggle for matched-view A/B inside ONE boot: create/delete
-    // build/no_lastcolour at a known time. Refreshed once per BeginFrame (250ms cadence).
+
     static std::atomic<uint64_t> lastMs{0};
     const uint64_t now = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -235,50 +769,125 @@ static void RefreshNoLastColour() {
     }
 }
 static bool NoLastColour() {
-    static const bool envOff = [] {
-        const char* e = std::getenv("MCLA_NO_LASTCOLOUR");
-        return e && e[0] == '1';
-    }();
+    static const bool envOff = MclaEnvFlagOn("MCLA_NO_LASTCOLOUR");
     return envOff || s_noLastColourFileCached.load(std::memory_order_relaxed);
 }
 static bool FoliageBindEnabled() {
-    static const bool v = [] { const char* e = std::getenv("MCLA_FOLIAGE_BIND"); return e && e[0] == '1'; }();
+    static const bool v = MclaEnvFlagOn("MCLA_FOLIAGE_BIND");
     return v;
 }
 
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
 
-// F-XXX: the project's VEH opt-out (src/kernel/xdm.h:297, defined there as a
-// global-scope inline thread_local; src/boot_host.cpp:42 declares it the same
-// way). Without this flag the process-wide VEH at boot_host.cpp:3130 logs
-// "VEH W0: parking thread" and Sleep(1000)s forever BEFORE any __except can
-// run -- measured on build/w11.log:2733, where the guard below was on the
-// stack (crash_dump frame [08] = TryOMSetRenderTargets) and still never
-// returned. Setting the flag is the VEH's own sanctioned bypass: its
-// boot_host.cpp:3111 branch then logs "VEH SEHPASS" and continues the search.
 extern thread_local bool t_inSafeExcept;
+void MclaSetGuestAspect(float aspect);
+void MclaFeProbeTick();
 
-// Wave 3 (§3.5): -1=auto (on for AMD 0x1002), 0=off, 1=force. Evaluated once
-// in Initialize(); the guard has no draw-path effect while every render
-// target is SampleDesc.Count=1 (which is the current tree at every RT site).
+bool MclaGameplayHudRecent();
+
+MCLA_CVAR_STRING(mcla_widescreen, "auto", "Display",
+                 "Hor+ widescreen: auto (on when the window is not 16:9) | on | off");
+
+static std::atomic<int> s_wsMode{-1};
+static std::atomic<float> s_wsScanAspect{0.0f};
+
+static int WidescreenModeFrom(std::string_view v) {
+    if (v == "on" || v == "true" || v == "1") return 1;
+    if (v == "off" || v == "false" || v == "0") return 0;
+    return 2;
+}
+
+static struct WidescreenCvarRegistrar {
+    WidescreenCvarRegistrar() {
+        mcla::cvar::CVarSystem::Instance().AddChangeCallback(
+            "mcla_widescreen", [](std::string_view, std::string_view v) {
+                s_wsMode.store(WidescreenModeFrom(v), std::memory_order_relaxed);
+            });
+    }
+} g_widescreenCvarRegistrar;
+
+static bool WidescreenOn(uint32_t swapW, uint32_t swapH) {
+    int mode = s_wsMode.load(std::memory_order_relaxed);
+    if (mode < 0) {
+        mode = WidescreenModeFrom(std::string(mcla::cvar::CVarSystem::Instance().GetString("mcla_widescreen")));
+        s_wsMode.store(mode, std::memory_order_relaxed);
+    }
+    if (mode != 2) return mode == 1;
+    if (swapW == 0 || swapH == 0) return false;
+    const float a = static_cast<float>(swapW) / static_cast<float>(swapH);
+    return std::fabs(a - 16.0f / 9.0f) > 0.02f * (16.0f / 9.0f);
+}
+
+static std::atomic<int> s_anisoSetting{-1};
+
+static struct AnisoCvarRegistrar {
+    AnisoCvarRegistrar() {
+        mcla::cvar::CVarSystem::Instance().AddChangeCallback(
+            "mcla_anisotropic_filter", [](std::string_view, std::string_view v) {
+                s_anisoSetting.store(std::atoi(std::string(v).c_str()), std::memory_order_relaxed);
+            });
+    }
+} g_anisoCvarRegistrar;
+
+static void ApplyHostAnisotropy() {
+    int v = s_anisoSetting.load(std::memory_order_relaxed);
+    if (v < 0) {
+        v = std::max(0, mcla::cvar::CVarSystem::Instance().GetInt("mcla_anisotropic_filter"));
+        s_anisoSetting.store(v, std::memory_order_relaxed);
+    }
+    static int s_applied = -1;
+    if (v == s_applied) return;
+    s_applied = v;
+    mcla::native::SetHostAnisotropy(static_cast<uint32_t>(std::clamp(v, 0, 16)));
+    MCLA_LOG_ERROR("ANISO: host anisotropic filter {} (0 = game decides)", v);
+}
+
+static bool WidescreenShellOff() {
+    static const bool off = [] { const char* e = std::getenv("MCLA_WIDESCREEN_SHELL"); return e && e[0] == '0'; }();
+    return off;
+}
+
+static float ScanAspectOr(float a) {
+    const float s = s_wsScanAspect.load(std::memory_order_relaxed);
+    return s > 0.0f ? s : a;
+}
+
 MCLA_CVAR_INT(mcla_d3d12_msaa_line_guard, -1, "Renderer",
               "AMD MSAA line guard: -1=auto (AMD 0x1002), 0=off, 1=force");
 
-// Wave 3 (§1.4/§2.3): the picture aspect exposed as a live menu row. "auto"
-// maps to 16:9 in the backend; the guest-side constant write is worker 2's
-// env-gated MclaApplyAspectRatio(), so an unset config changes nothing.
 MCLA_CVAR_STRING(mcla_aspect_ratio, "auto", "Display",
                  "Guest picture aspect: auto (16:9), 16:9, 43:18");
 
 namespace {
-// Rule 1b: one new file-scope atomic + one registrar object in this TU. No
-// captured `this`: the callback can run on the SDL thread at any time.
-std::atomic<float> s_wave3LiveAspect{0.0f};  // 0 = no live menu change yet
+
+std::atomic<float> s_wave3LiveAspect{-1.0f};
 float AspectFromSetting(std::string_view v) {
+    static const bool s_noUltrawide = MclaEnvFlagOn("MCLA_NO_ULTRAWIDE");
+    if (s_noUltrawide) return 16.0f / 9.0f;
+    if (v == "auto") return 0.0f;
+    if (v == "32:9") return 32.0f / 9.0f;
+    if (v == "21:9") return 21.0f / 9.0f;
     if (v == "43:18") return 43.0f / 18.0f;
     if (v == "16:10") return 16.0f / 10.0f;
-    return 16.0f / 9.0f;  // "auto", "16:9", and anything else: unchanged
+    if (v == "4:3") return 4.0f / 3.0f;
+    if (v == "16:9") return 16.0f / 9.0f;
+    if (!v.empty()) {
+        const size_t colon = v.find(':');
+        if (colon != std::string_view::npos && colon > 0 && colon + 1 < v.size()) {
+            std::string lhs(v.substr(0, colon));
+            std::string rhs(v.substr(colon + 1));
+            const float num = std::strtof(lhs.c_str(), nullptr);
+            const float den = std::strtof(rhs.c_str(), nullptr);
+            if (num > 0.0f && den > 0.0f && std::isfinite(num / den)) {
+                return std::clamp(num / den, 0.4f, 5.0f);
+            }
+        }
+        std::string s(v);
+        const float f = std::strtof(s.c_str(), nullptr);
+        if (f > 0.4f && f <= 5.0f && std::isfinite(f)) return f;
+    }
+    return 16.0f / 9.0f;
 }
 struct AspectCvarCallbackRegistrar {
     AspectCvarCallbackRegistrar() {
@@ -288,15 +897,38 @@ struct AspectCvarCallbackRegistrar {
             });
     }
 } g_aspectCvarCallbackRegistrar;
-} // namespace
+}
 
 #include <psapi.h>
 #include <chrono>
-// A resolve target older than this many presents is not bound as a texture any more (default ~0 / disabled; MCLA_TEXRACE_MAXAGE=N sets max age, 0 disables).
+
 static uint64_t MaxResolveAgeFrames() {
     static const uint64_t v = [] { const char* e = std::getenv("MCLA_TEXRACE_MAXAGE"); if (!e) return ~uint64_t(0); const unsigned long x = std::strtoul(e, nullptr, 10); return x ? uint64_t(x) : ~uint64_t(0); }();
     return v;
 }
+
+static bool AllocatorLifetimeFixEnabled() {
+    static const bool enabled = !MclaEnvFlagOn("MCLA_NO_ALLOCATOR_LIFETIME_FIX");
+    return enabled;
+}
+
+static bool SamplerOwnerFixEnabled() {
+    static const bool enabled = !MclaEnvFlagOn("MCLA_NO_SAMPLER_OWNER_FIX");
+    return enabled;
+}
+
+static bool ResolvedOrderFixEnabled() {
+    static const bool enabled = [] {
+        const char* e = std::getenv("MCLA_NO_RESOLVED_ORDER_FIX");
+        return AllocatorLifetimeFixEnabled() && !(e && e[0] == '1');
+    }();
+    return enabled;
+}
+
+static bool ResolveOrderAccepts(uint64_t lastWriteOrder, uint64_t drawOrder) {
+    return !ResolvedOrderFixEnabled() || drawOrder == 0 || lastWriteOrder == 0 || lastWriteOrder <= drawOrder;
+}
+
 namespace mcla::native { extern std::atomic<size_t> g_memUntileBytes, g_memVsCache, g_memPsCache; }
 namespace mcla::native {
 
@@ -308,45 +940,6 @@ namespace {
 
 static D3D12Backend g_d3d12Backend;
 
-// F-642: texture_decode.h:485-518 restates the D3D12 filter/address/compare
-// enums as plain numbers so the decode module can stay SDK-free, and hands the
-// backend static_asserts to keep them honest. The asserts were written, and they
-// DO NOT ALL HOLD against the real d3d12.h (Windows Kits 10.0.26100.0,
-// d3d12.h:3535-3600 for D3D12_FILTER, :1586-1594 for D3D12_COMPARISON_FUNC,
-// :3654-3658 for the address modes). Measured, not from memory:
-//
-//   ENUM                          texture_decode.h   real d3d12.h
-//   ADDRESS_MODE_WRAP .. _MIRROR_ONCE  1..5  = 1..5  OK (all five)
-//   FILTER_MIN_MAG_MIP_POINT         0x000 = 0x000  OK
-//   FILTER_ANISOTROPIC               0x055 = 0x055  OK
-//   FILTER_COMPARISON_MIN_MAG_MIP_POINT 0x080 = 0x080  OK
-//   FILTER_COMPARISON_ANISOTROPIC    0x0D5 = 0x0D5  OK
-//   FILTER_MIN_MAG_MIP_LINEAR        0x034 vs 0x15  DRIFT
-//   FILTER_MIN_MAG_POINT_MIP_LINEAR  0x038 vs 0x01  DRIFT
-//   FILTER_MIN_POINT_MAG_MIP_LINEAR  0x03C vs 0x05  DRIFT
-//   FILTER_MIN_POINT_MAG_MIP_POINT   0x030 vs 0x04  DRIFT (name is MIN_POINT_MAG_LINEAR_MIP_POINT)
-//   FILTER_MIN_LINEAR_MAG_MIP_LINEAR 0x044 vs 0x11  DRIFT
-//   FILTER_MIN_LINEAR_MAG_MIP_POINT  0x020 vs 0x10  DRIFT
-//   FILTER_COMPARISON_MIN_MAG_MIP_LINEAR 0x0B4 vs 0x95  DRIFT
-//   COMPARISON_FUNC_NONE             (absent) vs 0
-//   COMPARISON_FUNC_NEVER            0     vs 1    DRIFT
-//   COMPARISON_FUNC_ALWAYS           7     vs 8    DRIFT  (the whole
-//                                      NEVER..ALWAYS run is off by one)
-//   D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK = 1, OPAQUE_WHITE = 2 (d3d12.h:4086-4088)
-//
-// The five that agree are asserted. The drifting ones are RECORDED, not
-// asserted, because asserting them would fail the build for a file this change
-// does not own; MCLA_ASSERT_TEXTURE_DECODE_TABLE turns the record into hard
-// asserts the moment the texture agent corrects texture_decode.h:503-517, and
-// nothing else has to change here.
-//
-// This drift is not academic. HostSamplerDesc::filter and ::comparisonFunc are
-// consumed verbatim by BindGuestSampler, so a hard static_cast of 0x034 into
-// D3D12_FILTER is filter 0x34 = D3D12_FILTER_MINIMUM_MIN_POINT_MAG_MIP_LINEAR -
-// a MINIMUM reduction filter, i.e. silently a different filtering mode. That is
-// why IsLegalD3D12Filter below exists: the backend validates the decoded value
-// against the REAL enum set and REFUSES anything that is not a legal
-// D3D12_FILTER, instead of casting a number that is known to be wrong.
 static_assert(static_cast<uint32_t>(native::kD3D12AddressModeWrap) ==
                   D3D12_TEXTURE_ADDRESS_MODE_WRAP, "texture_decode.h address enum drift");
 static_assert(static_cast<uint32_t>(native::kD3D12AddressModeMirror) ==
@@ -387,13 +980,8 @@ static_assert(native::kD3D12ComparisonFuncNever == D3D12_COMPARISON_FUNC_NEVER,
               "texture_decode.h:514 is 0, d3d12.h:1587 says 1 (0 is COMPARE_FUNC_NONE)");
 static_assert(native::kD3D12ComparisonFuncAlways == D3D12_COMPARISON_FUNC_ALWAYS,
               "texture_decode.h:515 is 7, d3d12.h:1594 says 8 (the whole run is off by one)");
-#endif  // MCLA_ASSERT_TEXTURE_DECODE_TABLE
+#endif
 
-// Is `filter` one of the values d3d12.h actually defines? This is the guard that
-// keeps F-642's drift from reaching a D3D12_SAMPLER_DESC. The set is the
-// non-MINIMUM/MINIMUM/MAGNIFICATION family plus the COMPARISON family, read off
-// d3d12.h:3541-3600; anything outside it is a number no D3D12 driver accepts as
-// a filter, so binding it would be undefined rather than merely wrong.
 bool IsLegalD3D12Filter(uint32_t filter) {
     switch (filter) {
         case D3D12_FILTER_MIN_MAG_MIP_POINT:
@@ -442,13 +1030,6 @@ bool IsLegalD3D12Filter(uint32_t filter) {
     }
 }
 
-// F-638: bytes per BLOCK for the block-compressed host formats the import gate
-// now accepts, plus the scalar forms. GetCopyableFootprints supplies the
-// DESTINATION row pitch; this table supplies the SOURCE row pitch, which is a
-// property of the format alone: width*bytesPerBlock for a scalar format,
-// ceil(width/4)*bytesPerBlock for a 4x4 block format. Computing it from the
-// destination pitch instead would silently shear every compressed upload, which
-// looks like a wrong image rather than an error, so it is a named table.
 struct HostFormatFootprint {
     DXGI_FORMAT format;
     uint32_t blockWidth;
@@ -461,21 +1042,7 @@ constexpr HostFormatFootprint kHostFormatTable[] = {
     { DXGI_FORMAT_R8_UNORM,           1, 1,  1 },
     { DXGI_FORMAT_R8G8_UNORM,         1, 1,  2 },
     { DXGI_FORMAT_R16G16B16A16_FLOAT, 1, 1,  8 },
-    // F-900: R11G11B10_FLOAT (26). Xenos formats 16/55 (k_10_11_11) plan to this
-    // DXGI format (texture_decode.cpp:105/144) and PlanTextureImport passes them
-    // as ScalarCopy/4 B-per-texel -- they died ONLY here, at FindHostFormat:
-    // measured 52,000 attempts in build/g962.log, every one refused
-    // "NoHostFormat: plan wants dxgiFormat 26" (the ONLY refusal reason in that
-    // soak). D3D12 feature-level 11 hardware is required to and does support
-    // this format for Texture2D + Shader sample + Mip (Microsoft format-support
-    // matrix), and the project already hands DXGI 26 to D3D12 for VERTEX buffers
-    // (vertex_decode.cpp:54). OPEN QUESTION, measured by the next soak: Xenia
-    // models k_10_11_11 as packed UNORM (pixel_formats.xesli:472-486, integer
-    // field extraction v<<5|v>>6) and never uses DXGI 26 (0 hits in .research),
-    // so if the payload bits are unorm-coded the import will be COLOR-WRONG
-    // (float-decoded noise), not crash -- (b) import fires + (d) colors sane are
-    // BOTH required before this is called fixed. If unorm is confirmed, replace
-    // this row with a CpuExpand path and the Gate 2 import-vs-native fix.
+
     { DXGI_FORMAT_R11G11B10_FLOAT,    1, 1,  4 },
     { DXGI_FORMAT_R32G32B32A32_FLOAT, 1, 1, 16 },
     { DXGI_FORMAT_BC1_UNORM,          4, 4,  8 },
@@ -496,13 +1063,10 @@ constexpr HostFormatFootprint kHostFormatTable[] = {
     { DXGI_FORMAT_R16_UNORM,          1, 1,  2 },
     { DXGI_FORMAT_R10G10B10A2_UNORM,  1, 1,  4 },
 };
-// Rows 0..kHostFormatBaseCount-1 are the pre-patch table.
-constexpr uint32_t kHostFormatBaseCount = 15;
+
 constexpr uint32_t kHostFormatTableCount =
     static_cast<uint32_t>(sizeof(kHostFormatTable) / sizeof(kHostFormatTable[0]));
 
-// Returns the table row for `format`, or nullptr when this backend cannot import
-// it. nullptr is a REFUSAL, never a fallback to R8G8B8A8_UNORM.
 const HostFormatFootprint* FindHostFormat(DXGI_FORMAT format) {
     for (uint32_t i = 0; i < kHostFormatTableCount; ++i) {
         if (kHostFormatTable[i].format == format) return &kHostFormatTable[i];
@@ -515,9 +1079,119 @@ inline uint32_t BlocksFor(uint32_t texels, uint32_t blockTexels) {
     return (texels + blockTexels - 1) / blockTexels;
 }
 
-// F-637/F-638/F-639/F-640: bounded, process-wide refusal counters. A soak needs
-// the totals, and the process holds exactly one backend (g_d3d12Backend above),
-// so a file-scope array is enough and costs no per-draw allocation.
+struct TexFmtCensus {
+    std::atomic<uint64_t> count[64] = {};
+    std::atomic<uint64_t> bytes[64] = {};
+    std::atomic<uint64_t> non4[64] = {};
+    std::atomic<uint64_t> signedBind[64] = {};
+    std::atomic<uint64_t> gammaBind[64] = {};
+    std::atomic<uint32_t> mode[64] = {};
+    std::atomic<uint64_t> total{0};
+};
+TexFmtCensus g_texFmtCensus;
+
+bool TexFmtCensusOn() {
+    static const bool on = MclaEnvFlagOn("MCLA_TEX_IMP_DIAG");
+    return on;
+}
+
+void NoteTexFmtBind(uint32_t xenosFormat, bool signedView, bool gammaView) {
+    if (!TexFmtCensusOn()) return;
+    const uint32_t f = xenosFormat & 63u;
+    if (signedView) g_texFmtCensus.signedBind[f].fetch_add(1, std::memory_order_relaxed);
+    if (gammaView) g_texFmtCensus.gammaBind[f].fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteTexFmtImport(uint32_t xenosFormat, uint32_t mode, uint64_t uploadBytes, uint32_t w, uint32_t h) {
+    if (!TexFmtCensusOn()) return;
+    TexFmtCensus& c = g_texFmtCensus;
+    const uint32_t f = xenosFormat & 63u;
+    c.count[f].fetch_add(1, std::memory_order_relaxed);
+    c.bytes[f].fetch_add(uploadBytes, std::memory_order_relaxed);
+    c.mode[f].store(mode, std::memory_order_relaxed);
+    if (((w | h) & 3u) != 0u) c.non4[f].fetch_add(1, std::memory_order_relaxed);
+    const uint64_t n = c.total.fetch_add(1, std::memory_order_relaxed) + 1u;
+    if ((n % 500u) != 0u) return;
+    std::string line;
+    char buf[192];
+    for (uint32_t i = 0; i < 64u; ++i) {
+        const uint64_t cnt = c.count[i].load(std::memory_order_relaxed);
+        if (cnt == 0) continue;
+        std::snprintf(buf, sizeof buf, " [%u %s mode=%u n=%llu upMB=%.1f non4=%llu signed=%llu gamma=%llu]",
+                      i, native::TextureFormatName(i), c.mode[i].load(std::memory_order_relaxed),
+                      static_cast<unsigned long long>(cnt),
+                      static_cast<double>(c.bytes[i].load(std::memory_order_relaxed)) / 1048576.0,
+                      static_cast<unsigned long long>(c.non4[i].load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(c.signedBind[i].load(std::memory_order_relaxed)),
+                      static_cast<unsigned long long>(c.gammaBind[i].load(std::memory_order_relaxed)));
+        line += buf;
+    }
+    MCLA_LOG_ERROR("TEX-FMT-CENSUS imports={} bc={}{}", n, native::BcUploadEnabled() ? 1 : 0, line);
+}
+
+bool BcVerifyOn() {
+    static const bool on = MclaEnvFlagOn("MCLA_BC_UPLOAD_VERIFY");
+    return on;
+}
+
+uint32_t BcVerifyLimit() {
+    static const uint32_t n = [] {
+        const char* e = std::getenv("MCLA_BC_UPLOAD_VERIFY_N");
+        return (e && *e) ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 64u;
+    }();
+    return n;
+}
+
+std::atomic<uint32_t> g_bcVerifyStarted[64] = {};
+std::atomic<uint64_t> g_bcVerifyTex{0}, g_bcVerifyLevels{0}, g_bcVerifyBadLevels{0}, g_bcVerifyBadTexels{0};
+
+bool BcVerifyLevel(const native::TextureImportPlan& plan, uint32_t level, uint32_t mipW, uint32_t mipH,
+                   uint32_t blocksX, uint32_t blocksY, uint64_t srcPitch, const uint8_t* src,
+                   uint32_t srcBytes, const uint8_t* dst, uint64_t dstPitch, DXGI_FORMAT footprintFmt) {
+    native::TextureImportPlan vp = plan;
+    vp.mode = native::TextureUploadMode::CpuExpand;
+    vp.importDxgiFormat = plan.xenosFormat == 59u ? DXGI_FORMAT_R8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    vp.blocksX = blocksX;
+    vp.blocksY = blocksY;
+    vp.arraySize = 1;
+    vp.linearByteSize = static_cast<uint32_t>(srcPitch * blocksY);
+    const uint32_t texelBytes = plan.xenosFormat == 59u ? 1u : 4u;
+    std::vector<uint8_t> gathered(static_cast<size_t>(srcPitch * blocksY));
+    for (uint32_t y = 0; y < blocksY; ++y)
+        std::memcpy(gathered.data() + static_cast<size_t>(y) * srcPitch, dst + static_cast<size_t>(y) * dstPitch,
+                    static_cast<size_t>(srcPitch));
+    std::vector<uint8_t> oldPx, newPx;
+    const bool okOld = native::ExpandTextureToImportBytes(vp, src, srcBytes, oldPx, nullptr);
+    const bool okNew = native::ExpandTextureToImportBytes(vp, gathered.data(), static_cast<uint32_t>(gathered.size()), newPx, nullptr);
+    const bool fmtOk = static_cast<uint32_t>(footprintFmt) == plan.nativeDxgiFormat ||
+                       static_cast<uint32_t>(footprintFmt) + 1u == plan.nativeDxgiFormat;
+    uint64_t bad = 0;
+    uint32_t firstX = 0, firstY = 0;
+    if (okOld && okNew) {
+        const size_t stride = static_cast<size_t>(blocksX) * 4u * texelBytes;
+        for (uint32_t y = 0; y < mipH; ++y) {
+            for (uint32_t x = 0; x < mipW; ++x) {
+                const size_t o = static_cast<size_t>(y) * stride + static_cast<size_t>(x) * texelBytes;
+                if (std::memcmp(oldPx.data() + o, newPx.data() + o, texelBytes) != 0) {
+                    if (bad == 0) { firstX = x; firstY = y; }
+                    ++bad;
+                }
+            }
+        }
+    }
+    g_bcVerifyLevels.fetch_add(1, std::memory_order_relaxed);
+    const bool good = okOld && okNew && fmtOk && bad == 0;
+    if (!good) {
+        g_bcVerifyBadTexels.fetch_add(bad, std::memory_order_relaxed);
+        const uint64_t nb = g_bcVerifyBadLevels.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (nb <= 32u)
+            MCLA_LOG_ERROR("BC-VERIFY-MISMATCH #{} fmt={} {} mip={} {}x{} okOld={} okNew={} fmtOk={} fp={} bad={} first=({},{})",
+                           nb, plan.xenosFormat, plan.formatName, level, mipW, mipH, okOld ? 1 : 0, okNew ? 1 : 0,
+                           fmtOk ? 1 : 0, static_cast<uint32_t>(footprintFmt), bad, firstX, firstY);
+    }
+    return good;
+}
+
 constexpr uint32_t kMaxCountedPrimTypes = 32;
 uint64_t g_primTypeRefusals[kMaxCountedPrimTypes] = {};
 uint64_t g_primTypeRefusalOther = 0;
@@ -528,79 +1202,17 @@ uint64_t g_samplerRefusals = 0;
 uint64_t g_textureBindRefusals = 0;
 uint64_t g_layoutRefusals = 0;
 
-// F-649: the import census. Two counters and one bucket array, all bumped
-// unconditionally -- the throttle below gates the TEXT, never the count, because
-// a suppressed row that is not counted is how a soak reads "nothing happened"
-// out of something that happened 616,824 times (F-054 / LOG QUALITY POISONED).
-uint64_t g_textureImportPlans = 0;   // every plan that reached CreateDecodedTexture
-uint64_t g_textureImportOk = 0;      // ... and produced a resident texture
+uint64_t g_textureImportPlans = 0;
+uint64_t g_textureImportOk = 0;
 uint64_t g_textureImportBackendRefusals[static_cast<uint32_t>(
     D3D12Backend::TextureBackendRefusal::kCount)] = {};
 
-// Bounded log throttle: one line for the first kRefuseLogFirst events of a kind,
-// then every kRefuseLogEvery-th. House pattern (n <= K || n % 200 == 0) so a
-// refusal storm cannot turn the log into the bottleneck it is measuring.
 constexpr uint64_t kRefuseLogFirst = 8;
 constexpr uint64_t kRefuseLogEvery = 200;
 inline bool ShouldLogRefusal(uint64_t n) {
     return n <= kRefuseLogFirst || (n % kRefuseLogEvery) == 0;
 }
 
-// ---------------------------------------------------------------------------
-// CLIPEXTENT-PUBLISHED -- publishes the render-target extent that the
-// clip_disable rescale is built from, AT THE POINT THE EXTENT IS FIRST KNOWN.
-//
-// MEASURED 2026-10-04 on build/w707.log, by line number. The publication used to
-// live on the draw path, and that is one translation too late: the constants are
-// BAKED at translation time -- renderer/shader_translator.cpp:1134 reads the
-// process global inside AppendEpilogue and :1194-1199 formats it into the
-// emitted HLSL -- so the first translation of a process wins for the life of
-// that process. The ordering, w707.log:
-//     144   D3D12Backend: Initializing backend        <- extent already known
-//     386   D3D12Backend: Resizing swap chain         <- and again, still at init
-//    7479   DRAW_CAPTURED #1                         <- first draw reaches the
-//    7505   draw #1's programs TRANSLATED               render thread
-//    8027   VS-CLIPSPACE-PROBE #1 ... rescaleValid=0     IDENTITY, permanently
-//    8031   the publication that used to be inside the draw
-//    8074   draw #2's programs translated               valid -> the real rescale
-// Both draws target the same 1280x720 target, so the only thing that differed
-// between an identity bake and a correct one was WHERE the publication sat.
-//
-// WHY ONE ROW IS ENOUGH TO READ THE ORDER OFF. Two clock readings from two
-// threads prove nothing by themselves; the ORDER OF LINES in one append-only log
-// does. This row is written at the instant of publication, so a soak compares
-// its line number against the line number of the first translation row and reads
-// the order directly instead of inferring it from two timestamps. `validBefore=0`
-// on the first row additionally states that no extent had EVER been accepted,
-// which is exactly the condition under which the translator emits the identity.
-//
-// NOT A DEFAULT AND NOT A GUESS. `extentX`/`extentY` are this backend's own
-// swapchain dimensions at the instant they are published. A zero extent is
-// REFUSED by the translator (shader_translator.cpp:1806) rather than substituted,
-// and that refusal logs at ERROR under this same token, so the token's count can
-// never read 1 while the shader kept the identity. Nothing here fabricates an
-// extent to fill the gap.
-//
-// BOTH CALL SITES ARE IN THIS FILE AND THE LIST IS EXHAUSTIVE: the extent is
-// assigned in exactly two places (`m_width`/`m_height` -- every occurrence in
-// this file was enumerated, not sampled), and each now publishes immediately
-// after the assignment and before anything that can translate:
-//   Initialize -- ahead of CreateSwapChain, and therefore ahead of the caller
-//                starting the pipeline worker (src/render_thread.cpp:121),
-//                which is the only ordering the translator's own contract asks
-//                for (shader_translator.h:192-194 "call this before translating
-//                any vertex shader, and again whenever the render target is
-//                resized"; shader_translator.cpp:1800-1804).
-//   Resize     -- after ResizeBuffers has SUCCEEDED, so the published extent is
-//                always one the swapchain really has.
-//
-// `drawsIssued` is the backend's own draw ordinal at the publication instant. It
-// is reported so a reader can see whether any draw had already been issued here;
-// it is NOT offered as proof of the translation order, because a translation is
-// reachable only from inside a draw command (measured: the translation call
-// sites are src/render_thread.cpp:1289, :1291, :3471 and :3537, all inside
-// processCommand's draw cases, and those cases break unless the backend finished
-// initializing) -- the log line order is the proof, this number is the context.
 static void PublishClipDisableExtent(const char* site, uint32_t extentX,
                                      uint32_t extentY, uint64_t drawsIssued) {
     static std::atomic<uint64_t> s_publications{0};
@@ -615,9 +1227,7 @@ static void PublishClipDisableExtent(const char* site, uint32_t extentX,
     const bool validAfter = renderer::QueryClipDisableRescale(&after);
 
     if (!accepted || !validAfter) {
-        // Loud, and loud under the SAME token: a refusal logged under a different
-        // name would leave a reader of the throttled row above believing in a
-        // rescale that is not there.
+
         MCLA_LOG_ERROR(
             "CLIPEXTENT-PUBLISHED #{} site={} extent={}x{} accepted={} "
             "validBefore={} validAfter={} drawsAtPublish={} "
@@ -630,10 +1240,6 @@ static void PublishClipDisableExtent(const char* site, uint32_t extentX,
         return;
     }
 
-    // Bounded by the house throttle, not by "the first row only": a later row is
-    // what shows a resize re-publishing a DIFFERENT extent, and a one-shot row
-    // cannot be compared against a later one in the same soak. The counter above
-    // is incremented unconditionally either way, so a suppressed row still counts.
     if (!ShouldLogRefusal(n)) return;
     MCLA_LOG_INFO(
         "CLIPEXTENT-PUBLISHED #{} site={} extent={}x{} accepted={} "
@@ -644,64 +1250,22 @@ static void PublishClipDisableExtent(const char* site, uint32_t extentX,
         after.scaleZ, after.offsetX, after.offsetY, after.offsetZ);
 }
 
-// ---------------------------------------------------------------------------
-// F-650 (Task 2): the back-buffer clear colour, as ONE named constant.
-//
-// NOTHING in the guest or in any reference establishes this value. Measured
-// 2026-09-30 against build/w662.log and the working tree: the Xenos command
-// capture path carries no clear colour at all -- `clearColor`, `ClearColor`,
-// `CLEAR_RENDER_TARGET` and `kClear` have ZERO occurrences in src/gpu_cp.cpp --
-// and the only clear in the whole 797,718-line soak is the host's own
-// "RenderThread: initial clear+present (dark blue)" at 00:43:44.017. The guest
-// never asked for this colour; on a real console the first draw of a frame
-// covers whatever the previous frame left, and no clear is required at all.
-//
-// So this is a HOST PLACEHOLDER, kept deliberately, named so it cannot hide:
-// before F-650 the same near-black sat inline in the draw path as a literal
-// {0.02, 0.03, 0.05, 1.0}, which is how a frame ends up the wrong shade
-// forever with no line to edit. It is now one constant with this comment
-// attached, and FRAME-OWNER counts how many presented frames it was the
-// background of.
-//
-// WHAT WOULD REPLACE IT, in the order the evidence would arrive:
-//   1. The guest's own PM4 CLEAR_RENDER_TARGET colour, once the CP path decodes
-//      the packet's clear value and carries it on the draw descriptor. Then the
-//      clear is the guest's and this constant should be DELETED, not assigned.
-//   2. If the guest is measured never to clear -- i.e. every frame's first draw
-//      covers every pixel -- the right value is not a colour at all: the clear
-//      should be removed, and this constant with it.
-// Neither is measured, so it stays. What must not happen is it drifting back
-// into being an inline literal at a second call site.
-// ---------------------------------------------------------------------------
 constexpr float kPlaceholderBackBufferClear[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 
-// F-XXX: THE GUARDED RENDER-TARGET BIND.
-//
-// MEASURED, build/w10.log:4910-4937 -- the render thread died at 20:29:07.992
-// with C0000005 reading address 0x28 inside d3d12.dll. The faulting thread's
-// return address is 0x1402F4909, which llvm-symbolizer resolves against
-// build/mcla.pdb to d3d12_backend.cpp:5118 -- the OMSetRenderTargets call.
-// The VEH handler then PARKED the render thread ("VEH W0: parking thread
-// 19288"), so all rendering stopped at t=41s while the guest kept running.
-//
-// SEH IS THE PROBE, NOT A SWALLOW. A wrapper that only returned false would
-// turn "the render thread crashed" into "draws silently went missing", which
-// is the exact class rule 19 forbids. The call site prints the command list,
-// both descriptor handles, both heaps, the frame index and -- the two values
-// that separate a bad-handle fault from an already-dead device --
-// m_lastPresentHr and GetDeviceRemovedReason().
-//
-// __try/__except cannot live in DrawDynamicMeshWithPipeline: MSVC rejects it in
-// any function that needs C++ unwinding (C2712), and that function owns
-// ComPtrs, vectors and a lock_guard. So the guarded call is its own POD-only
-// free function. noinline guarantees the SEH frame stays here.
+static const bool g_p0BlackProbe = [] {
+    const char* e = std::getenv("MCLA_P0_BLACK_PROBE");
+    return e != nullptr && e[0] == '1';
+}();
+static const bool g_p0BlackProbeAll = [] {
+    const char* e = std::getenv("MCLA_P0_BLACK_PROBE_ALL");
+    return e != nullptr && e[0] == '1';
+}();
+
 static __declspec(noinline) bool TryOMSetRenderTargets(
     ID3D12GraphicsCommandList* list, UINT numRtvs,
     const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs, BOOL single,
     const D3D12_CPU_DESCRIPTOR_HANDLE* dsv, unsigned long* codeOut) {
-    // t_inSafeExcept is the VEH's documented opt-out, not a global switch: it
-    // is thread_local, and the previous value is restored on BOTH paths so a
-    // nested guarded block keeps its own state.
+
     const bool prevSafeExcept = t_inSafeExcept;
     t_inSafeExcept = true;
     __try {
@@ -716,15 +1280,10 @@ static __declspec(noinline) bool TryOMSetRenderTargets(
 }
 static std::atomic<uint32_t> s_omsetFaults{0};
 static std::atomic<bool> s_omsetLatchLogged{false};
-}  // namespace
+}
 
-// CBV/viewport hoist: forward declaration, defined next to the caches at
-// ~4750 (DrawDynamicMeshWithPipeline hoist). Call sites in the RT/depth/blit
-// helpers above forward to it.
 static void InvalidateDrawCaches();
-// Per-command-list redundant-state skip (AUDIT_PERF_DRAWCALL C/D). Valid only
-// within one open list; cleared by InvalidateDrawCaches() (list reset/close)
-// and at every non-draw site that binds other heaps/root sig/PSO/topology.
+
 static bool s_heapsBound = false;
 static ID3D12RootSignature* s_boundRootSig = nullptr;
 static ID3D12PipelineState* s_boundPso = nullptr;
@@ -733,7 +1292,9 @@ static std::atomic<uint32_t> g_stencilDraws{0}, g_stencilRefSets{0};
 static D3D12_PRIMITIVE_TOPOLOGY s_boundTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
 static D3D12_GPU_DESCRIPTOR_HANDLE s_boundSrvTableGpu = {};
 static D3D12_GPU_DESCRIPTOR_HANDLE s_boundSamplerTableGpu = {};
-static size_t s_uploadPeakBytes = 0;  // MEM-CACHES: max per-frame upload-region use since the last row
+static D3D12_GPU_VIRTUAL_ADDRESS s_boundCbGpu = 0;
+static D3D12_GPU_VIRTUAL_ADDRESS s_boundPsGpu = 0;
+static size_t s_uploadPeakBytes = 0;
 static void InvalidateBoundState() {
     s_heapsBound = false;
     s_boundRootSig = nullptr;
@@ -742,118 +1303,46 @@ static void InvalidateBoundState() {
     s_boundTopo = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     s_boundSrvTableGpu = {};
     s_boundSamplerTableGpu = {};
+    s_boundCbGpu = 0;
+    s_boundPsGpu = 0;
 }
 
 D3D12Backend* GetD3D12Backend() {
     return &g_d3d12Backend;
 }
 
-// F-637: Xenos VGT_DRAW_INITIATOR.prim_type (xenos.h:44-59) -> D3D12 topology.
-// The value space is the architected enum, NOT DrawPacket::primType's own stale
-// comment ("0=TriList, 1=TriStrip" at trace_types.h:74), which is why this is
-// spelled out per code rather than as an offset into an array.
 bool D3D12Backend::MapXenosPrimType(uint32_t primType, D3D_PRIMITIVE_TOPOLOGY& out,
                                     bool hasGeometryStage) {
     switch (primType) {
-        case 0x01: {  // kPointList
-            // MD-19 census (log-only): Xenia expands points to sprites; we draw 1px points.
+        case 0x01: {
+
             static std::atomic<uint64_t> s_points{0};
             const uint64_t n = s_points.fetch_add(1, std::memory_order_relaxed) + 1;
             if (ShouldLogRefusal(n))
                 MCLA_LOG_WARN("PC-POINTLIST #{} drawn as raw 1px points (no sprite expansion)", n);
             out = D3D_PRIMITIVE_TOPOLOGY_POINTLIST; return true;
         }
-        case 0x02: out = D3D_PRIMITIVE_TOPOLOGY_LINELIST;      return true;  // kLineList
-        case 0x03: out = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP;     return true;  // kLineStrip
-        case 0x04: out = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;  return true;  // kTriangleList
-        case 0x05: out = D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN;   return true;  // kTriangleFan
-        case 0x06: out = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; return true;  // kTriangleStrip
-        // Refused, each with its own reason in the log:
-        //  0x00 kNone              -- no primitive; Xenia's translation is a
-        //                             draw of zero indices, not a geometry type
-        //  0x07 kTriangleWithWFlags -- per-triangle W flag; D3D12 carries that
-        //                             in a PS, not in a topology
-        // F-650: 0x08 gets its OWN case, not a line in the comment block, so the
-        // one prim_type the guest is measured to actually issue is a named refusal
-        // with a stated reason rather than an anonymous fallthrough.
-        //  0x08 kRectangleList     -- the console's "quads". Xenos emits two
-        //                             triangles per rectangle, so TRIANGLELIST
-        //                             would draw them in the wrong order with no
-        //                             indication anything was dropped. It is NOT
-        //                             substituted here on purpose: expanding a
-        //                             rect list into 2N triangles is the
-        //                             producer's job, because only the producer
-        //                             knows the index stride and base. MEASURED in
-        //                             build/w662.log: DRAW-CP-DRAWN #20600
-        //                             prim=8 vertices=3 indexed=0 -- every draw
-        //                             that reached the producer was a rect list.
-        //
-        // F-653 + the hasGeometryStage arm: a rectangle list is three guest
-        // vertices that only become a quad inside the geometry stage, so the
-        // topology is TRIANGLELIST IF AND ONLY IF the PSO about to be used has
-        // that stage bound. The mapping is the reference's own, measured:
-        // d3d12_command_processor.cc:2308-2310 sets
-        // D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST for the rectangle path and
-        // :2330-2339 issues D3DDrawInstanced(count, 1, 0, 0) with no index
-        // buffer, and d3d12/pipeline_cache.cc:1402-1405 keys the pipeline with
-        // geometry_shader = kRectangleList. The stage itself is built by
-        // BuildRectangleGeometryShaderHlsl (F-653, pipeline_cache.cpp) with
-        // input primitive = Triangle, input vertex count 3, output strip and
-        // max_output_vertex_count = 4 (pipeline_cache.cc:2298-2303), which is
-        // why three vertices in is the right count and not an off-by-one.
-        //
-        // The refusal arm below is UNCHANGED and still counts, so a soak reading
-        // PrimTypeRefusalCount(0x08) sees "rectangle draws refused because the
-        // PSO in hand carried no expansion stage" rather than nothing at all.
+        case 0x02: out = D3D_PRIMITIVE_TOPOLOGY_LINELIST;      return true;
+        case 0x03: out = D3D_PRIMITIVE_TOPOLOGY_LINESTRIP;     return true;
+        case 0x04: out = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;  return true;
+        case 0x05: out = D3D_PRIMITIVE_TOPOLOGY_TRIANGLEFAN;   return true;
+        case 0x06: out = D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP; return true;
+
         case 0x08:
             if (hasGeometryStage) {
                 out = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
                 return true;
             }
-            break;  // counted below, with its own reason
-        //  0x0C kLineLoop          -- D3D12 has no loop topology
-        //  0x0D/0x0E kQuadList/kQuadStrip, 0x0F kPolygon -- no equivalent
+            break;
+
         default: break;
     }
-    // F-650: the single exit every refusal takes, counted per prim_type so the
-    // rectangle list is visible as its own row rather than hiding in a fallthrough.
-    // g_primTypeRefusals[] was written NOWHERE in the tree before this (read at
-    // :293 and :299; the only write in the backend was the unrelated patchlist
-    // bucket), so PrimTypeRefusalCount(0x08) read 0 forever and a refusal could
-    // not be told from a call that never happened. Counting here rather than at
-    // the call site is the point: no caller can absorb a refusal by not reporting it.
+
     const uint64_t n = (primType < kMaxCountedPrimTypes)
                            ? ++g_primTypeRefusals[primType]
                            : ++g_primTypeRefusalOther;
     if (ShouldLogRefusal(n)) {
-        // F-716: THE CLAUSE BELOW WAS WRONG AND NAMED A BLOCKER THAT DOES NOT
-        // EXIST. It used to read "D3D12 has no equivalent topology; the Xenos
-        // rectangle list 0x08 must be expanded to 2 triangles per rect by the
-        // producer, never substituted here". Every clause of that is
-        // contradicted by the reference, measured just now:
-        //   * the reference DOES map kRectangleList to
-        //     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST --
-        //     d3d12_command_processor.cc:2307-2310;
-        //   * it expands in a GEOMETRY SHADER, not "by the producer" and not in
-        //     the vertex shader: d3d12_primitive_processor.cc:31 passes
-        //     `rectangle_lists_supported_without_vs_expansion = true` (6th
-        //     argument, order at primitive_processor.h:249-260), so
-        //     primitive_processor.cc:125-126 sets expand_rectangle_lists_in_vs_
-        //     = false and the VS-expansion branch at primitive_processor.cc:
-        //     392-397 is SKIPPED. host_vertex_shader_type stays kVertex (:377);
-        //   * it issues D3DDrawInstanced(host_draw_vertex_count, 1, 0, 0) with
-        //     host_draw_vertex_count == vgt_draw_initiator.num_indices
-        //     (primitive_processor.cc:440) -- for this game's rectangle draws,
-        //     the 3 of DRAW-CP-REFUSE -- with NO index buffer
-        //     (d3d12_command_processor.cc:2330-2339).
-        // So "D3D12 has no equivalent topology" is false and the draw is NOT
-        // refused for want of a topology. It is refused because THE PSO IN HAND
-        // CARRIES NO EXPANSION STAGE -- and that is the one clause worth
-        // printing, because it is the one a soak can act on.
-        //
-        // The prefix (marker name and both numbers) is byte-identical to before;
-        // only the `--` explanation changed, so a grep on
-        // "prim_type 0x08 unmappable, refused" still finds every occurrence.
+
         MCLA_LOG_WARN("D3D12Backend: prim_type 0x{:02X} unmappable, refused #{} "
                       "(total={}) -- the TOPOLOGY is not the problem: D3D12 has "
                       "exactly the topology the reference uses for this "
@@ -883,86 +1372,37 @@ uint64_t D3D12Backend::PrimTypeRefusalTotal() {
     return total;
 }
 
-// F-638: refusal buckets. Index 0..31 mirrors TextureRefusal so a caller can
-// report plan->refusal directly. The "plan was fine but THIS backend could not
-// carry it" cases (no host-format row, zero extent, D3D12 create failure, short
-// payload) are not plan refusals and get their own total, g_textureImport-
-// RefusalOther, rather than being filed under TextureRefusal::None where they
-// would read as "no reason given".
-uint64_t D3D12Backend::TextureImportRefusals(uint32_t reason) {
-    return reason < 32 ? g_textureImportRefusals[reason] : g_textureImportRefusalOther;
-}
-uint64_t D3D12Backend::TextureImportRefusalTotal() {
-    uint64_t total = g_textureImportRefusalOther;
-    for (uint32_t i = 0; i < 32; ++i) total += g_textureImportRefusals[i];
-    return total;
-}
-uint64_t D3D12Backend::ResolveRefusalCount() { return g_resolveRefusals; }
-
-// F-649: the census accessors. Declared next to the F-638 refusal accessors
-// above because they are the same accounting read from the other end: `total`
-// counts what was attempted, `accepted` counts what got through, and the
-// difference is attributable.
-uint64_t D3D12Backend::TextureImportPlanCount() { return g_textureImportPlans; }
-uint64_t D3D12Backend::TextureImportSuccessCount() { return g_textureImportOk; }
-
-const char* D3D12Backend::TextureBackendRefusalName(TextureBackendRefusal reason) {
-    switch (reason) {
-        case TextureBackendRefusal::Unlisted: return "unlisted";
-        case TextureBackendRefusal::LegacyUnsupportedDxgi: return "legacy_unsupported_dxgi";
-        case TextureBackendRefusal::LegacyBadArgs: return "legacy_bad_args";
-        case TextureBackendRefusal::NoHostFormat: return "no_host_format";
-        case TextureBackendRefusal::ZeroExtent: return "zero_extent";
-        case TextureBackendRefusal::MipCountOutOfRange: return "mip_count_out_of_range";
-        case TextureBackendRefusal::MipChainAndGenerate: return "mip_chain_and_generate";
-        case TextureBackendRefusal::MipLevelHasNoPayload: return "mip_level_has_no_payload";
-        case TextureBackendRefusal::MipZeroHasNoPayload: return "mip_zero_has_no_payload";
-        case TextureBackendRefusal::SrvSlotOutOfRange: return "srv_slot_out_of_range";
-        case TextureBackendRefusal::ShortPayload: return "short_payload";
-        case TextureBackendRefusal::MipgenFailed: return "mipgen_failed";
-        case TextureBackendRefusal::kCount: return "kCount";
-    }
-    return "unlisted";
-}
-
-uint64_t D3D12Backend::TextureBackendRefusals(TextureBackendRefusal reason) {
-    const uint32_t i = static_cast<uint32_t>(reason);
-    return i < static_cast<uint32_t>(TextureBackendRefusal::kCount)
-               ? g_textureImportBackendRefusals[i]
-               : g_textureImportBackendRefusals[0];
-}
-
-uint64_t D3D12Backend::TextureBackendRefusalTotal() {
-    uint64_t total = 0;
-    for (uint32_t i = 0;
-         i < static_cast<uint32_t>(TextureBackendRefusal::kCount); ++i) {
-        total += g_textureImportBackendRefusals[i];
-    }
-    return total;
-}
-
-
 D3D12Backend::D3D12Backend() = default;
 
 D3D12Backend::~D3D12Backend() {
     Shutdown();
 }
 
+bool D3D12Backend::PrecachePipelines() {
+    auto backend = std::make_unique<D3D12Backend>();
+    if (!backend->CreateDevice() || !backend->CreateTestRootSignature()) return false;
+    return backend->m_pipelineCache.Precache(backend->m_device, backend->m_rootSignature);
+}
+
 bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
 
     if (m_initialized) return true;
+    auto& cv = mcla::cvar::CVarSystem::Instance();
+    uint64_t softMb = static_cast<uint64_t>(std::max(256, cv.GetInt("mcla_texture_cache_soft_mb")));
+    uint64_t hardMb = static_cast<uint64_t>(std::max(256, cv.GetInt("mcla_texture_cache_hard_mb")));
+    m_textureCache.SetBudgets(softMb << 20, hardMb << 20);
+    MCLA_LOG_INFO("TEXTURE-CACHE-BUDGET soft={}MB hard={}MB", softMb, hardMb);
     auto p0Sink = [](const std::string& row) { MCLA_LOG_INFO("{}", row); };
     p0_audit::Global().Initialize(p0Sink);
     if (p0_audit::Global().Enabled(p0_audit::kMaskFixture))
         p0_audit::RunBuiltInFixtures(p0Sink);
-    mcla::diag::RegisterGrowth("d3d12-backend", [this] {  // TEMP-GROWTH, racy reads, diag only
-        return fmt::format("texCache n={} MB={} resCache n={} pso n={} texPoolSlots={} poolFree={} srvStagingNext={} srvFree={} frameUploadRes={} rtCache={} dsCache={} resolved={} resolvedAlt={} resolvedLastColour={} retiredTargets={} resourceStates={} texProbes={} samplerCache={} blend={} ds={} rast={} fbHost={}MB stencilDraws={} stencilRefSets={}",
+    mcla::diag::RegisterGrowth("d3d12-backend", [this] {
+        return fmt::format("texCache n={} MB={} resCache n={} pso n={} texPoolSlots={} poolFree={} srvStagingNext={} srvFree={} frameUploadRes={} rtCache={} dsCache={} resolved={} resolvedAlt={} resolvedLastColour={} retiredTargets={} resourceStates={} texProbes={} fbHost={}MB stencilDraws={} stencilRefSets={}",
             m_textureCache.Size(), m_textureCache.ResidentBytes() >> 20, m_resourceCache.Size(), m_pipelineCache.Size(),
             m_texturePoolSlots.size(), m_texturePoolFree.size(), m_srvStagingNext, m_srvStagingFree.size(), m_frameUploadResources.size(),
             m_rtCache.size(), m_dsCache.size(), m_resolved.size(), m_resolvedAlt.size(), m_resolvedLastColour.size(), m_retiredTargets.size(),
-            m_resourceStates.size(), m_texProbes.size(), m_samplerCache.size(), m_blendStateCache.size(), m_depthStencilStateCache.size(),
-            m_rasterizerStateCache.size(), m_fbHost.size() >> 20, g_stencilDraws.load(), g_stencilRefSets.load());
+            m_resourceStates.size(), m_texProbes.size(), m_fbHost.size() >> 20, g_stencilDraws.load(), g_stencilRefSets.load());
     });
     if (!hwnd) {
         MCLA_LOG_ERROR("D3D12Backend: Null HWND passed to Initialize");
@@ -974,14 +1414,6 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
     m_height = (height > 0) ? height : 720;
     m_isMinimized = false;
 
-    // The extent is FIRST KNOWN right here, so this is where the clip_disable
-    // rescale is published. It is deliberately ahead of CreateSwapChain and
-    // therefore ahead of the caller starting the pipeline worker
-    // (src/render_thread.cpp:121): the constants are baked into generated HLSL at
-    // translation time, so a publication that waits for the first draw arrives
-    // after that draw's vertex shader has already been translated and has already
-    // baked the identity. See PublishClipDisableExtent above and the measured
-    // ordering in build/w707.log.
     PublishClipDisableExtent("init", m_width, m_height, m_cachePipelineDraws);
 
     MCLA_LOG_INFO("D3D12Backend: Initializing backend for HWND 0x{:X} ({}x{})",
@@ -1005,8 +1437,7 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
     if (!CreateSyncObjects()) return false;
     if (!CreateUploadHeap()) return false;
     if (!CreateTestRootSignature()) return false;
-    // Pre-compiled shader root signature (Step 6). Non-fatal: the live path
-    // still uses m_rootSignature; this only enables pre-compiled PSOs.
+
     if (!CreatePrecompiledRootSignature()) {
         MCLA_LOG_WARN("D3D12Backend: precompiled root signature unavailable; "
                       "pre-compiled shaders will not be substitutable yet");
@@ -1029,10 +1460,6 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
     if (!CreateStagingSrvHeap()) return false;
     if (!CreateSamplerHeap()) return false;
 
-    // F-643: the format table's isResolvable column and Xenia's ColorFormat set
-    // must be the same set, or every BuildResolveDesc refusal reason in
-    // texture_decode.cpp is wrong in the same direction. One shot at init, not a
-    // per-resolve cost (texture_decode.h:467 asks for exactly this).
     {
         uint32_t offender = 0;
         if (!native::VerifyResolvableColumnMatchesXeniaColorFormat(&offender)) {
@@ -1042,28 +1469,26 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
         }
     }
 
-    // F-641: warm the mipgen CS compile here, at init, rather than inside
-    // GenerateMipmaps. It is a DXC Load + fxc compile; leaving it on the draw
-    // path meant the first draw needing a mip chain stalled between MapUpload
-    // and DrawIndexedInstanced. Failure here is NOT fatal to Initialize: no
-    // guest texture has needed mip generation yet, and GenerateMipmaps refuses
-    // loudly with the recorded reason when one does.
     if (!EnsureMipGenPipeline()) {
         MCLA_LOG_ERROR("D3D12Backend: mipgen PSO warm-up failed at init; GenerateMipmaps will "
                        "refuse every mip chain until this is fixed");
     }
 
-    // Initialize pipeline cache worker thread and set fallback PSO (test pipeline)
     m_pipelineCache.StartWorker(m_device, m_rootSignature);
     m_pipelineCache.SetFallbackPipeline(m_testPipeline);
 
-    // §3.5: decide the AMD MSAA line guard once. No PSOs are compiled and no
-    // line draws are diverted in this increment: every render target in this
-    // tree is SampleDesc.Count=1, so the guard stays zero-cost by construction.
-    // §2.3: pick up the aspect value that LoadConfig() installed before
-    // InitD3D12 ran (config loads are silent by design, cvar.h:277-284).
+    const char* aspectEnv = std::getenv("MCLA_ASPECT_RATIO");
     m_graphicsSettings.guestAspectRatio = AspectFromSetting(
-        mcla::cvar::CVarSystem::Instance().GetString("mcla_aspect_ratio"));
+        (aspectEnv && aspectEnv[0]) ? std::string_view(aspectEnv)
+                                    : std::string_view(mcla::cvar::CVarSystem::Instance().GetString("mcla_aspect_ratio")));
+    if (const char* hudEnv = std::getenv("MCLA_HUD_SCALE"); hudEnv && hudEnv[0]) {
+        const float hs = std::strtof(hudEnv, nullptr);
+        if (hs >= 0.5f && hs <= 1.5f && std::isfinite(hs)) {
+            m_graphicsSettings.hudScale = hs;
+        }
+    }
+    MCLA_LOG_INFO("P1-ASPECT aspect={:.4f} hudScale={:.2f} (off: MCLA_NO_ULTRAWIDE=1)",
+                  m_graphicsSettings.guestAspectRatio, m_graphicsSettings.hudScale);
 
     const int msaaGuardMode =
         mcla::cvar::CVarSystem::Instance().GetInt("mcla_d3d12_msaa_line_guard");
@@ -1074,6 +1499,13 @@ bool D3D12Backend::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
                   m_adapterVendorId, msaaGuardMode,
                   m_msaaLineGuardEnabled ? 1 : 0);
 
+    const char* warmUpload = std::getenv("MCLA_PREWARM_TEX_UPLOAD");
+    const char* noPlacedTextures = std::getenv("MCLA_NO_PLACED_TEX");
+    if (warmUpload && warmUpload[0] == '1' && (!noPlacedTextures || noPlacedTextures[0] != '1')) {
+        for (unsigned i = 0; i < 2; ++i) {
+            if (!AddTexUploadChunk(kTexUploadChunkBytes)) break;
+        }
+    }
     m_initialized = true;
     MCLA_LOG_INFO("D3D12Backend: Successfully initialized D3D12 native renderer skeleton + Phase 3 test pipeline");
     return true;
@@ -1094,10 +1526,7 @@ bool D3D12Backend::CreateDevice() {
 #else
         constexpr bool kDebugLayerEnabledByDefault = false;
 #endif
-        // F-XXX: MCLA_D3D12_INFOQUEUE=1 also requests the debug layer, so
-        // the validation messages below have something to print. The driver
-        // faults silently in release (OMSET C0000005, device alive), so the
-        // info queue is the only way to learn the exact misuse it trips on.
+
         char infoQueueSetting[2] = {};
         const DWORD infoQueueSettingSize = GetEnvironmentVariableA(
             "MCLA_D3D12_INFOQUEUE", infoQueueSetting,
@@ -1139,7 +1568,7 @@ bool D3D12Backend::CreateDevice() {
         if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
 
         if (SUCCEEDED(D3D12CreateDevice(hardwareAdapter.Get(), D3D_FEATURE_LEVEL_11_0, _uuidof(ID3D12Device), nullptr))) {
-            // §3.5: cache the vendor of the adapter actually selected.
+
             m_adapterVendorId = desc.VendorId;
             char descBuf[128] = {};
             size_t converted = 0;
@@ -1151,8 +1580,7 @@ bool D3D12Backend::CreateDevice() {
     }
 
     if (!adapterSelected) {
-        // Loop always leaves hardwareAdapter non-null after the first iteration,
-        // so clear it explicitly before the WARP fallback.
+
         MCLA_LOG_WARN("D3D12Backend: No hardware D3D12 adapter found, attempting WARP software adapter");
         hardwareAdapter = nullptr;
         m_factory->EnumWarpAdapter(IID_PPV_ARGS(&hardwareAdapter));
@@ -1168,15 +1596,6 @@ bool D3D12Backend::CreateDevice() {
         return false;
     }
 
-    // F-653: the requested level is a NAMED value because it is also the
-    // measurement below. `ID3D12Device::GetFeatureLevel()` DOES NOT EXIST in
-    // either installed Windows SDK -- measured, not recalled: 0 occurrences of
-    // the name in `um\d3d12.h` for 10.0.26100.0 and for 10.0.22621.0, and
-    // neither SDK's D3D12_FEATURE_DATA_D3D12_OPTIONS3 carries a
-    // GeometryShaderTier field either. A SUCCESSFUL create at a requested level
-    // is itself the fact: the runtime returns a device at that level or fails,
-    // and the failure path is the very next line. The requested level reached
-    // successfully IS the device's level.
     constexpr D3D_FEATURE_LEVEL kRequestedFeatureLevel = D3D_FEATURE_LEVEL_11_0;
     hr = D3D12CreateDevice(hardwareAdapter.Get(), kRequestedFeatureLevel, IID_PPV_ARGS(&m_device));
     if (FAILED(hr)) {
@@ -1184,13 +1603,6 @@ bool D3D12Backend::CreateDevice() {
         return false;
     }
 
-    // F-XXX: D3D12 INFO QUEUE (pull model) -- the driver does not explain
-    // itself by default, and our fault (C0000005 inside the vendor driver
-    // during OMSetRenderTargets, device alive, presents all S_OK) is silent
-    // without it. The stored messages are dumped into the OMSET-FAULT row,
-    // so the driver's own validation complaint is next to the fault it
-    // precedes. Opt-in with MCLA_D3D12_INFOQUEUE=1 (which also requests the
-    // debug layer above); OFF in normal runs.
     if (debugLayerRequested) {
         const HRESULT iqHr = m_device.As(&m_infoQueue);
         if (SUCCEEDED(iqHr) && m_infoQueue) {
@@ -1217,8 +1629,6 @@ bool D3D12Backend::CreateDevice() {
         }
     }
 
-    // Push the debug-layer messages (ERROR/CORRUPTION, capped) into the log:
-    // the pull-model dump above only fires on the OMSET fault path.
     if (debugLayerRequested && m_infoQueue) {
         Microsoft::WRL::ComPtr<ID3D12InfoQueue1> iq1;
         if (SUCCEEDED(m_infoQueue.As(&iq1))) {
@@ -1226,7 +1636,7 @@ bool D3D12Backend::CreateDevice() {
             const HRESULT cbHr = iq1->RegisterMessageCallback(
                 [](D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY sev, D3D12_MESSAGE_ID id,
                    LPCSTR desc, void*) {
-                    // per-id cap: one noisy id (527) used to eat the whole budget (gt1.log)
+
                     static std::atomic<uint8_t> perId[4096]{};
                     const uint32_t slot = static_cast<uint32_t>(id) & 4095u;
                     if (sev <= D3D12_MESSAGE_SEVERITY_ERROR && perId[slot].fetch_add(1) < 3)
@@ -1244,6 +1654,7 @@ bool D3D12Backend::CreateDevice() {
     const HRESULT shaderModelHr = m_device->CheckFeatureSupport(
         D3D12_FEATURE_SHADER_MODEL, &shaderModel, sizeof(shaderModel));
     if (SUCCEEDED(shaderModelHr)) {
+        m_caps.shaderModel = static_cast<uint32_t>(shaderModel.HighestShaderModel);
         MCLA_LOG_INFO("D3D12Backend: shader model capability query requested=0x{:X} "
                       "highestSupported=0x{:X}",
                       static_cast<uint32_t>(D3D_SHADER_MODEL_6_0),
@@ -1253,31 +1664,14 @@ bool D3D12Backend::CreateDevice() {
                       "hr=0x{:08X}",
                       static_cast<uint32_t>(shaderModelHr));
     }
+    ProbeDeviceCapabilities();
 
-    // F-653: MEASURE the feature level instead of assuming the one requested.
-    //
-    // The rectangle-list expansion is a GEOMETRY STAGE (pipeline_cache.cpp,
-    // BuildRectangleGeometryShaderHlsl), and a D3D12 geometry stage requires
-    // feature level 11_0. 11_0 is what is requested above; a driver is free to
-    // hand back a lower level for an adapter it decided was software, and it has
-    // already done so or failed by the time control reaches here -- so the
-    // reached level is a fact and not an assumption.
-    //
-    // This is the check that answers Task 1's first question at runtime, and it
-    // is deliberately a MEASUREMENT and not a gate: the device is not refused
-    // here, because a device below 11_0 can still run every non-rectangle draw.
-    // Rectangle draws take the refusal, in the cache, with the name
-    // `geom-stage-unsupported-at-this-feature-level` -- so a soak sees a
-    // counted reason instead of a silently black rectangle area.
     {
         const D3D_FEATURE_LEVEL actual = kRequestedFeatureLevel;
         m_featureLevel = actual;
         const bool gsCapable = actual >= D3D_FEATURE_LEVEL_11_0;
         m_geometryStageSupported = gsCapable;
-        // F-653: hand the MEASUREMENT to the pipeline cache, so a rectangle draw
-        // is refused by the thing that compiles it rather than only described in
-        // this one log line. The cache's default is false, so this assignment is
-        // what makes rectangles possible at all on a capable device.
+
         m_pipelineCache.SetGeometryStageSupported(gsCapable);
         MCLA_LOG_INFO("D3D12Backend: feature level 0x{:04X} ({}) geometry-stage "
                       "capable = {} -- F-653",
@@ -1308,24 +1702,9 @@ uint32_t D3D12Backend::ConfiguredMtWorkerCount() {
         };
         uint32_t n = 1;
         if (parseCount(std::getenv("MCLA_MT_WORKERS"), n)) return n;
-        const unsigned hw = std::thread::hardware_concurrency();
-        return (hw >= 8u) ? 4u : ((hw >= 4u) ? 2u : 1u);
+        return 1u;
     }();
     return s_workers;
-}
-
-bool D3D12Backend::LookupPersistentGeo(uint64_t key, uint64_t contentHash,
-                                       D3D12_GPU_VIRTUAL_ADDRESS& outGpuVa,
-                                       uint32_t& outSizeBytes) const {
-    outGpuVa = 0;
-    outSizeBytes = 0;
-    if (key == 0 || !m_initialized) return false;
-    auto it = m_persistentGeoCache.find(key);
-    if (it == m_persistentGeoCache.end() || !it->second.resource) return false;
-    if (contentHash != 0 && it->second.contentHash != contentHash) return false;
-    outGpuVa = it->second.gpuVa;
-    outSizeBytes = it->second.sizeBytes;
-    return outGpuVa != 0;
 }
 
 bool D3D12Backend::UploadPersistentGeo(uint64_t key, uint64_t contentHash,
@@ -1347,20 +1726,39 @@ bool D3D12Backend::UploadPersistentGeo(uint64_t key, uint64_t contentHash,
             outGpuVa = existing->second.gpuVa;
             return true;
         }
-        if (existing->second.resource) RetireTarget(existing->second.resource);
+        RetirePersistentGeo(existing->second);
         m_persistentGeoBytes -= existing->second.sizeBytes;
         m_persistentGeoCache.erase(existing);
     }
 
-    while (!m_persistentGeoCache.empty() &&
-           (m_persistentGeoCache.size() >= kMaxPersistentGeoEntries ||
-            m_persistentGeoBytes + sizeBytes > kMaxPersistentGeoBytes)) {
+    static const bool s_legacyGeo = MclaEnvFlagOn("MCLA_NO_PLACED_GEO");
+    const auto overBudget = [&] {
+        return !m_persistentGeoCache.empty() &&
+               (m_persistentGeoCache.size() >= kMaxPersistentGeoEntries ||
+                m_persistentGeoBytes + sizeBytes > kMaxPersistentGeoBytes);
+    };
+    if (!s_legacyGeo && overBudget()) {
+        std::vector<std::pair<uint64_t, uint64_t>> byAge;
+        byAge.reserve(m_persistentGeoCache.size());
+        for (const auto& [k, e] : m_persistentGeoCache) byAge.emplace_back(e.lastUsedSeq, k);
+        const size_t batch = std::min(byAge.size(), std::max<size_t>(1, byAge.size() / 16));
+        std::nth_element(byAge.begin(), byAge.begin() + (batch - 1), byAge.end());
+        std::sort(byAge.begin(), byAge.begin() + batch);
+        for (size_t i = 0; i < batch; ++i) {
+            auto victim = m_persistentGeoCache.find(byAge[i].second);
+            if (outEvictedKeys) outEvictedKeys->push_back(victim->first);
+            RetirePersistentGeo(victim->second);
+            m_persistentGeoBytes -= victim->second.sizeBytes;
+            m_persistentGeoCache.erase(victim);
+        }
+    }
+    while (overBudget()) {
         auto victim = m_persistentGeoCache.begin();
         for (auto it = m_persistentGeoCache.begin(); it != m_persistentGeoCache.end(); ++it) {
             if (it->second.lastUsedSeq < victim->second.lastUsedSeq) victim = it;
         }
         if (outEvictedKeys) outEvictedKeys->push_back(victim->first);
-        if (victim->second.resource) RetireTarget(victim->second.resource);
+        RetirePersistentGeo(victim->second);
         m_persistentGeoBytes -= victim->second.sizeBytes;
         m_persistentGeoCache.erase(victim);
     }
@@ -1377,9 +1775,28 @@ bool D3D12Backend::UploadPersistentGeo(uint64_t key, uint64_t contentHash,
     rd.SampleDesc.Count = 1;
     rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     Microsoft::WRL::ComPtr<ID3D12Resource> res;
-    if (FAILED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
-                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                                 IID_PPV_ARGS(&res))) || !res) {
+    PersistentGeoEntry ent;
+    if (!s_legacyGeo) {
+        const uint64_t placedSize = (uint64_t(sizeBytes) + D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT - 1) &
+                                    ~uint64_t(D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT - 1);
+        uint32_t hi = UINT32_MAX;
+        uint64_t off = 0;
+        if (AllocateTextureHeapRange(placedSize, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, hi, off, true)) {
+            if (SUCCEEDED(m_device->CreatePlacedResource(m_geoHeaps[hi & ~kGeoHeapBit].heap.Get(), off, &rd,
+                                                         D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                         IID_PPV_ARGS(&res))) && res) {
+                ent.heapIndex = hi;
+                ent.heapOffset = off;
+                ent.heapSize = placedSize;
+            } else {
+                res.Reset();
+                FreeTextureHeapRange(hi, off, placedSize);
+            }
+        }
+    }
+    if (!res && (FAILED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                          D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                          IID_PPV_ARGS(&res))) || !res)) {
         return false;
     }
 
@@ -1387,7 +1804,8 @@ bool D3D12Backend::UploadPersistentGeo(uint64_t key, uint64_t contentHash,
     uint8_t* uploadCpu = nullptr;
     uint64_t uploadOffset = 0;
     if (!AllocateTexUploadSlice(sizeBytes, uploadRes, uploadCpu, uploadOffset) || !uploadRes || !uploadCpu) {
-        RetireTarget(res);
+        ent.resource = res;
+        RetirePersistentGeo(ent);
         return false;
     }
     std::memcpy(uploadCpu, data, sizeBytes);
@@ -1401,7 +1819,6 @@ bool D3D12Backend::UploadPersistentGeo(uint64_t key, uint64_t contentHash,
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     (++g_dcBarriers, m_commandList)->ResourceBarrier(1, &b);
 
-    PersistentGeoEntry ent;
     ent.gpuVa = res->GetGPUVirtualAddress();
     ent.resource = res;
     ent.contentHash = contentHash;
@@ -1413,11 +1830,19 @@ bool D3D12Backend::UploadPersistentGeo(uint64_t key, uint64_t contentHash,
     return outGpuVa != 0;
 }
 
+void D3D12Backend::RetirePersistentGeo(PersistentGeoEntry& e) {
+    if (e.resource) RetireTarget(std::move(e.resource));
+    if (e.heapIndex != UINT32_MAX) {
+        m_retiredPlacedRanges.push_back({ UINT64_MAX, e.heapIndex, e.heapOffset, e.heapSize });
+        e.heapIndex = UINT32_MAX;
+    }
+}
+
 void D3D12Backend::ReleasePersistentGeo(uint64_t key) {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
     auto it = m_persistentGeoCache.find(key);
     if (it == m_persistentGeoCache.end()) return;
-    if (it->second.resource) RetireTarget(it->second.resource);
+    RetirePersistentGeo(it->second);
     m_persistentGeoBytes -= it->second.sizeBytes;
     m_persistentGeoCache.erase(it);
 }
@@ -1451,19 +1876,14 @@ bool D3D12Backend::CreateCommandObjects() {
     m_commandList->Close();
     m_mainListOpen = false;
 
-    // Parallel command recorders for Milestone 2 (MCLA_MT_WORKERS=N, default auto).
     {
         const uint32_t n = ConfiguredMtWorkerCount();
         m_mtRecorderCount = n;
         const uint32_t ringCap = SrvRingTablesPerFrame();
-        static const bool s_noSrvRingExpand = [] {
-            const char* e = std::getenv("MCLA_NO_SRV_RING_EXPAND");
-            return e && e[0] == '1';
-        }();
+        static const bool s_noSrvRingExpand = MclaEnvFlagOn("MCLA_NO_SRV_RING_EXPAND");
         if (m_mtRecorderCount > 1) {
             if (!s_noSrvRingExpand) {
-                // Dynamic allocation from full ringCap via atomic cursor: main list and all MT
-                // recorders share the full 10,240 tables/frame without rigid 2048-table clamping.
+
                 m_mainSrvRingTables = ringCap;
                 m_mtSrvRingTablesPerRecorder = ringCap;
                 for (uint32_t r = 0; r < m_mtRecorderCount; ++r) {
@@ -1496,8 +1916,7 @@ bool D3D12Backend::CreateCommandObjects() {
                 MCLA_LOG_INFO("D3D12Backend: SRV ring expand active: dynamic cursor over full ringCap={} tables/frame (W={}, main srvTables={}, worker srvTables={})",
                               ringCap, m_mtRecorderCount, m_mainSrvRingTables, m_mtSrvRingTablesPerRecorder);
             } else {
-                // Legacy partitioned path: Slice 0 (m_mainSrvRingTables) belongs exclusively to m_commandList;
-                // recorders 0..m_mtRecorderCount-1 own disjoint contiguous slices after it.
+
                 m_mtSrvRingTablesPerRecorder = ringCap / (m_mtRecorderCount + 1);
                 m_mainSrvRingTables = ringCap - m_mtRecorderCount * m_mtSrvRingTablesPerRecorder;
                 for (uint32_t r = 0; r < m_mtRecorderCount; ++r) {
@@ -1512,7 +1931,7 @@ bool D3D12Backend::CreateCommandObjects() {
                             m_mtRecorderCount = 1;
                             m_mainSrvRingTables = ringCap;
                             m_mtSrvRingTablesPerRecorder = ringCap;
-                            return true; // fall back to single-recorder path
+                            return true;
                         }
                     }
                     hr = m_device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, m_mtAllocators[0][r].Get(), nullptr, IID_PPV_ARGS(&m_mtCommandLists[r]));
@@ -1563,31 +1982,13 @@ bool D3D12Backend::CreateCopyQueue() {
     }
     m_copyCommandList->Close();
 
-    hr = m_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&m_copyFence));
-    if (FAILED(hr)) {
-        MCLA_LOG_ERROR("D3D12Backend: CreateCopyFence failed with hr=0x{:08X}", static_cast<uint32_t>(hr));
-        return false;
-    }
-
-    m_copyFenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-    if (!m_copyFenceEvent) {
-        MCLA_LOG_ERROR("D3D12Backend: CreateEvent(copy fence) failed");
-        return false;
-    }
-
     MCLA_LOG_INFO("D3D12Backend: Copy queue created (type=COPY)");
     return true;
 }
 
 bool D3D12Backend::CreateSwapChain(HWND hwnd, uint32_t width, uint32_t height) {
-    const uint32_t requestedW = width, requestedH = height;  // window/display mode before any small-swap override
-    // PERF/FS: a 1280x720 back buffer kept the scan-out blit cheap, but in
-    // *exclusive* fullscreen DXGI needs the swap-chain back buffer to match the
-    // display mode; a mismatched size drops exclusive mode (title bar/taskbar
-    // reappear — P6 round 2). Default is now the full display size, so the
-    // default path is visually correct. Opt into the cheap small back buffer
-    // with MCLA_SMALL_FS_SWAP=1; use it with borderless_fullscreen, where DXGI
-    // stretches the 1280x720 back buffer to the full-screen window.
+    const uint32_t requestedW = width, requestedH = height;
+
     const char* dispMode = std::getenv("MCLA_DISPLAY_MODE");
     static const bool s_smallFsSwap = [] {
         const char* opt = std::getenv("MCLA_SMALL_FS_SWAP");
@@ -1598,22 +1999,27 @@ bool D3D12Backend::CreateSwapChain(HWND hwnd, uint32_t width, uint32_t height) {
     m_swapH = height;
     MCLA_LOG_ERROR("FS-DISPLAY-FIX swapchain mode={} small={} backbuffer={}x{}",
                    dispMode ? dispMode : "(default)", s_smallFsSwap ? 1 : 0, width, height);
+    const char* hdrEnv = std::getenv("MCLA_HDR");
+    const bool wantHdr = (hdrEnv && hdrEnv[0] == '1');
+    m_swapChainFormat = wantHdr ? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+    m_hdrActive = false;
+
     DXGI_SWAP_CHAIN_DESC1 swapChainDesc = {};
     swapChainDesc.BufferCount = kBufferCount;
     swapChainDesc.Width = width;
     swapChainDesc.Height = height;
-    swapChainDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    swapChainDesc.Format = m_swapChainFormat;
     swapChainDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
     swapChainDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     swapChainDesc.SampleDesc.Count = 1;
-    {   // Uncapped presents need tearing support (flip model + vsync off), else Present(0) still waits.
+    {
         Microsoft::WRL::ComPtr<IDXGIFactory5> f5;
         BOOL allow = FALSE;
         if (SUCCEEDED(m_factory.As(&f5)) &&
             SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allow, sizeof(allow))))
             m_tearingSupported = allow != FALSE;
         if (m_tearingSupported) swapChainDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
-        // Native build: no 60 Hz cap by default; MCLA_VSYNC=1 restores vsync.
+
         const char* e = std::getenv("MCLA_VSYNC");
         m_graphicsSettings.vsync = e && e[0] == '1';
         MCLA_LOG_INFO("D3D12Backend: tearing={} vsync={}", m_tearingSupported ? 1 : 0, m_graphicsSettings.vsync ? 1 : 0);
@@ -1628,22 +2034,6 @@ bool D3D12Backend::CreateSwapChain(HWND hwnd, uint32_t width, uint32_t height) {
         nullptr,
         &swapChain);
 
-    // 2026-10-02: NOT modified for the post-draw readback. A first attempt
-    // asked for `DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_COPY_SRC` on the
-    // theory that CopyTextureRegion out of a swap-chain back buffer needs a
-    // copy usage. It does not, and the theory was wrong in a way worth
-    // recording: measured against the toolchain this build uses
-    // (Windows Kits 10.0.26100.0), `shared/dxgi.h:168-174` defines exactly
-    // seven DXGI_USAGE_* macros -- SHADER_INPUT, RENDER_TARGET_OUTPUT,
-    // BACK_BUFFER, SHARED, READ_ONLY, DISCARD_ON_PRESENT, UNORDERED_ACCESS --
-    // and there is no COPY_SRC among them, nor anywhere in any dxgi*.h in the
-    // SDK. `D3D12_RESOURCE_FLAG_ALLOW_COPY_SRC` does not exist either
-    // (`um/d3d12.h` has ALLOW_RENDER_TARGET at :3070 and no copy-source flag):
-    // every D3D12 resource is copyable unless DENY_SHADER_RESOURCE is set, so a
-    // flip-model back buffer needs no extra usage and none is requested here.
-    // The legality of the copy is therefore PROBED at runtime instead of
-    // assumed -- see the readback's own gate.
-
     if (FAILED(hr)) {
         MCLA_LOG_ERROR("D3D12Backend: CreateSwapChainForHwnd failed with hr=0x{:08X}", static_cast<uint32_t>(hr));
         return false;
@@ -1655,34 +2045,60 @@ bool D3D12Backend::CreateSwapChain(HWND hwnd, uint32_t width, uint32_t height) {
         MCLA_LOG_ERROR("D3D12Backend: Query IDXGISwapChain3 interface failed");
         return false;
     }
+    m_caps.tearingSupported = m_tearingSupported;
+    ProbeDisplayCapabilities();
+    const HdrPaperWhiteSetting paperWhite = ResolveHdrPaperWhite();
+    if (wantHdr) {
+        if (m_caps.hdr10SwapChainSupport &&
+            SUCCEEDED(m_swapChain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020))) {
+            m_hdrActive = true;
+            MCLA_LOG_INFO("P2-HDR10 active=1 format=R10G10B10A2_UNORM colorSpace=G2084_P2020 maxNits={:.0f} "
+                          "paperWhiteRequested={:.0f} paperWhiteApplied={:.0f} paperWhiteSource={} pqScale={}",
+                          m_caps.hdrMaxLuminance, paperWhite.requested, paperWhite.applied,
+                          paperWhite.source, HdrPqScaleLiteral(paperWhite.applied));
+        } else {
+            m_hdrActive = false;
+            m_swapChainFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            (void)m_swapChain->ResizeBuffers(kBufferCount, width, height, m_swapChainFormat,
+                                             m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
+            MCLA_LOG_INFO("P2-HDR10 active=0 fallback=SDR_R8G8B8A8 (hdr10Swap={}) "
+                          "paperWhiteRequested={:.0f} paperWhiteApplied={:.0f} paperWhiteSource={}",
+                          m_caps.hdr10SwapChainSupport ? 1 : 0, paperWhite.requested,
+                          paperWhite.applied, paperWhite.source);
+        }
+    } else {
+        MCLA_LOG_INFO("P2-HDR10 active=0 requested=0 (MCLA_HDR unset) paperWhiteRequested={:.0f} "
+                      "paperWhiteApplied={:.0f} paperWhiteSource={}",
+                      paperWhite.requested, paperWhite.applied, paperWhite.source);
+    }
+    if (wantHdr && std::strcmp(paperWhite.source, "env") != 0 && std::strcmp(paperWhite.source, "default") != 0) {
+        MCLA_LOG_WARN("P2-HDR10 paperWhite ignored requested={:.0f} applied={:.0f} source={} range=80..480",
+                      paperWhite.requested, paperWhite.applied, paperWhite.source);
+    }
 
-    // P6 review round 2: SDL_WINDOW_FULLSCREEN only changes the Win32 window state.
-    // No code in src/ ever called IDXGISwapChain::SetFullscreenState, and the
-    // MakeWindowAssociation(DXGI_MWA_NO_ALT_ENTER) above also blocks Alt+Enter, so
-    // DXGI stayed in windowed flip-model and dxcam captured a title bar/taskbar.
-    // Engage a real DXGI exclusive-fullscreen transition here (default ON for
-    // MCLA_DISPLAY_MODE=fullscreen; MCLA_NO_EXCLUSIVE_FS=1 opts out). On failure the
-    // SDL borderless-fullscreen window remains, i.e. the borderless fallback is
-    // preserved and still covers the display; the ERROR line names the failure.
     static const bool s_tryExclusiveFs = [] {
         const char* mode = std::getenv("MCLA_DISPLAY_MODE");
         const char* off = std::getenv("MCLA_NO_EXCLUSIVE_FS");
         return mode && std::strcmp(mode, "fullscreen") == 0 && !(off && off[0] == '1');
     }();
-    constexpr uint64_t kSdlWindowFullscreen = 0x1;  // SDL_video.h: SDL_WINDOW_FULLSCREEN
+    constexpr uint64_t kSdlWindowFullscreen = 0x1;
     const uint64_t sdlFlags = GetSdlWindowFlags();
     if (s_tryExclusiveFs) {
-        HRESULT fsHr = m_swapChain->SetFullscreenState(TRUE, nullptr);  // nullptr: DXGI picks hwnd's output
+        HRESULT fsHr = m_swapChain->SetFullscreenState(TRUE, nullptr);
+        const HRESULT resizeHr = SUCCEEDED(fsHr)
+            ? m_swapChain->ResizeBuffers(kBufferCount, width, height, m_swapChainFormat,
+                                         m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0)
+            : E_ABORT;
         BOOL active = FALSE;
         Microsoft::WRL::ComPtr<IDXGIOutput> actualOut;
         HRESULT getHr = m_swapChain->GetFullscreenState(&active, actualOut.GetAddressOf());
-        // IDXGIOutput has no GetDisplayMode; report the confirmed backbuffer size.
+
         uint32_t actualW = SUCCEEDED(getHr) ? width : 0u;
         uint32_t actualH = SUCCEEDED(getHr) ? height : 0u;
         (void)actualOut;
-        MCLA_LOG_ERROR("FULLSCREEN-STATE requested=exclusive setHr=0x{:08X} active={} getHr=0x{:08X} "
+        MCLA_LOG_ERROR("FULLSCREEN-STATE requested=exclusive setHr=0x{:08X} resizeHr=0x{:08X} active={} getHr=0x{:08X} "
                        "req={}x{} backbuffer={}x{} actual={}x{} sdlFlags=0x{:X} sdlFullscreen={}",
-                       static_cast<uint32_t>(fsHr), active ? 1 : 0, static_cast<uint32_t>(getHr),
+                       static_cast<uint32_t>(fsHr), static_cast<uint32_t>(resizeHr), active ? 1 : 0, static_cast<uint32_t>(getHr),
                        requestedW, requestedH, width, height, actualW, actualH,
                        sdlFlags, (sdlFlags & kSdlWindowFullscreen) ? 1 : 0);
     } else {
@@ -1693,10 +2109,7 @@ bool D3D12Backend::CreateSwapChain(HWND hwnd, uint32_t width, uint32_t height) {
     }
 
     m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
-    // F-761: the chain has just been created, so all kBufferCount back buffers
-    // are new resources with undefined contents. Recorded rather than left to the
-    // member initialiser, because Initialize() calls this on a backend whose
-    // members may already have been written by an earlier failed attempt.
+
     ResetBufferLedger("CreateSwapChain");
     return true;
 }
@@ -1730,12 +2143,6 @@ bool D3D12Backend::CreateRenderTargets() {
     return true;
 }
 
-// MCLA_RENDER_SCALE (integer 1..3, default 1): internal resolution multiplier applied ONLY to the
-// physical host colour/depth targets and everything that copies between them (resolve boxes, resolved
-// textures, clears with rects, draw viewport/scissor). Every cache key, GuestRtEntry/GuestDsEntry/ResolvedTex
-// .w/.h and guest register value stays in GUEST pixels; each guest-pixel -> host-pixel conversion multiplies
-// by this exactly once. 1 = the unmodified code path. Guest-memory readbacks that assume 1:1 pixels are off
-// when > 1.
 static uint32_t RenderScale() {
     static const uint32_t s = [] {
         const char* e = std::getenv("MCLA_RENDER_SCALE");
@@ -1747,29 +2154,11 @@ static uint32_t RenderScale() {
     return s;
 }
 
-static bool ResolvedMipsDisabled() {  // MD-09 off-switch
-    static const bool s = [] { const char* e = std::getenv("MCLA_NO_RESOLVED_MIPS"); return e && e[0] == '1'; }();
+static bool ResolvedMipsDisabled() {
+    static const bool s = MclaEnvFlagOn("MCLA_NO_RESOLVED_MIPS");
     return s;
 }
 
-// ---------------------------------------------------------------------------
-// F-XXX: the GUEST'S RENDER TARGET ("EDRAM").
-//
-// The console renders into EDRAM and copies it out to the scan-out surface;
-// this host rendered straight into the scan-out surface, so the two were the
-// same object and the console's copy step did not exist. The citations for
-// the guest's own registers (RB_SURFACE_INFO, RB_COLOR_INFO, the screen
-// scissor, RB_MODECONTROL and the four RB_COPY_* registers) are in
-// src/gpu_cp.h, with the PE-image bytes and the running values.
-//
-// THE TEXTURE. One committed 2D texture in the DEFAULT heap, RENDER_TARGET +
-// COPY_SRC (COPY_SRC because the resolve COPIES it into the scan-out
-// surface; a swap-chain back buffer cannot be the copy source, so the copy
-// direction is fixed by what the hardware allows).
-//
-// THE REFUSAL IS COUNTED AND NAMED, because "the guest's render target was
-// not used" is a fact a reader needs and an absence cannot carry.
-// ---------------------------------------------------------------------------
 void D3D12Backend::GuestRenderTargetRefused(const char* why, uint32_t hr) {
     const uint64_t n = ++m_guestRtRefusals;
     if (ShouldLogRefusal(n)) {
@@ -1786,17 +2175,15 @@ void D3D12Backend::GuestRenderTargetRefused(const char* why, uint32_t hr) {
     }
 }
 
-// TEMP-RMCHK: first call site at which GetDeviceRemovedReason is non-S_OK.
 #define TEMP_RMCHK(where) do { static bool s_rm = false; if (!s_rm && m_device) {     const HRESULT rmr = m_device->GetDeviceRemovedReason(); if (rmr != S_OK) { s_rm = true;     MCLA_LOG_ERROR("TEMP-RMCHK first removed at {} reason=0x{:08X} retired={} drawsThisFrame={} binds={}",         where, static_cast<uint32_t>(rmr), m_retiredTargets.size(), m_drawsThisFrame, m_textureBindPasses); } } } while (0)
 
 void D3D12Backend::RetireTarget(Microsoft::WRL::ComPtr<ID3D12Pageable> res) {
     if (!res) return;
-    {   // AUDIT_MEMORY item 1: a reused address must not inherit a dead resource's barrier state.
+    {
         Microsoft::WRL::ComPtr<ID3D12Resource> asRes;
         if (SUCCEEDED(res.As(&asRes))) m_resourceStates.erase(asRes.Get());
     }
-    // The open list may reference it, so its fence value is unknown until the
-    // present path executes that list and Signals (it stamps UINT64_MAX entries).
+
     m_retiredTargets.emplace_back(UINT64_MAX, std::move(res));
 }
 
@@ -1832,9 +2219,7 @@ void D3D12Backend::ActivateGuestRt(GuestRtEntry& e) {
     m_guestRtH = e.h;
     m_guestRtFormat = e.fmt;
     m_guestRtv = e.rtv;
-    // Re-activating the SAME live resource must keep the working state: e.state is only
-    // synced on a switch, so copying it back reverted RENDER_TARGET to the stale COMMON
-    // (D3D12 debug layer id=527 on every list after the first).
+
     if (changed) {
         m_guestRtState = e.state;
         m_guestRtDrawn = e.drawn;
@@ -1865,7 +2250,7 @@ bool D3D12Backend::EnsureGuestRenderTarget(uint32_t width, uint32_t height,
                 ActivateGuestRt(*ent);
                 return true;
             }
-            // Growth only: a taller request recreates the target once (contents lost).
+
             if (ent->h > height) height = ent->h;
         } else if (m_rtCache.size() >= kMaxGuestRt) {
             GuestRenderTargetRefused("rt-cache-full");
@@ -1886,52 +2271,9 @@ bool D3D12Backend::EnsureGuestRenderTarget(uint32_t width, uint32_t height,
     desc.MipLevels = 1;
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    // NOTE ON FLAGS: there is no D3D12_RESOURCE_FLAG_ALLOW_COPY_SRC. This file
-    // says so at :860-867 (um/d3d12.h has ALLOW_RENDER_TARGET and no copy-source
-    // flag): every D3D12 resource is copyable unless DENY_SHADER_RESOURCE is
-    // set, so ALLOW_RENDER_TARGET alone makes this texture a legal copy source
-    // AND a legal render target.
+
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
-    // F-XXX: desc.Format WAS NEVER SET, AND THAT IS WHY EVERY CREATION FAILED.
-    //
-    // MEASURED (build/run845.txt -- the direct run of the previous binary):
-    //   :9671  Vectored exception: code=0xE06D7363 ... thread=360
-    //   :9694  [ 5] CxxThrowException +0x96
-    //   :9696  [ 7] D3D12GetInterface +0x3AE6C     (inside the D3D12 module)
-    //   :9700  [ 9] mcla::native::D3D12Backend::EnsureGuestRenderTarget +0x139
-    //   :9714  GUEST-RT-REFUSED #1 why=create-failed ... created=0 resolves=0
-    // The frame's own return address is 0x140292099, and the disassembly of
-    // that binary (llvm-objdump -d build/mcla.exe; EnsureGuestRenderTarget is
-    // at RVA 0x291f60 per build/mcla.map:3631) puts the vtable call to
-    // ID3D12Device::CreateCommittedResource at 0x140292096 -- vtable slot
-    // 0xd8, the same slot a standalone probe of the same header uses for the
-    // same call. So THE FAILING CALL IS THIS CALL, and the 0x139 in the log
-    // is its return address, not an inference.
-    //
-    // THE DESC THIS CODE BUILT, read out of that same disassembly: the writes
-    // into the D3D12_RESOURCE_DESC are at desc+0x00 (Dimension=3), +0x10
-    // (Width), +0x18 (Height), +0x1c (DepthOrArraySize=1, MipLevels=1), +0x24
-    // (SampleDesc.Count=1) and +0x30 (Flags=1). Windows Kits 10.0.26100.0
-    // um/d3d12.h's D3D12_RESOURCE_DESC puts DXGI_FORMAT Format at +0x20 --
-    // AND +0x20 IS NEVER WRITTEN. desc.Format therefore stayed 0 =
-    // DXGI_FORMAT_UNKNOWN, which is not a format a texture may have (it is
-    // the "no format" value, legal for a buffer only), so the runtime
-    // rejected the desc and this function refused every time. The guest's
-    // render target did not exist and the draws went into the back buffer
-    // exactly as they did before it was written.
-    //
-    // PROVED, NOT INFERRED: a standalone probe of the identical call
-    // (C:/Users/abdullah/AppData/Local/Temp/opencode/d3d12probe/probe.cpp --
-    // same adapter, same D3D_FEATURE_LEVEL_11_0, same desc) returns
-    //   Format = DXGI_FORMAT_UNKNOWN     -> hr = 0x80070057 (E_INVALIDARG)
-    //   Format = DXGI_FORMAT_R8G8B8A8_UNORM -> hr = 0x00000000
-    // 600 calls on two threads, and the probe never threw; the emulator's
-    // process logged a C++ exception at the same call, so the probe
-    // reproduces the FAILURE and not the throw. The mechanism that made the
-    // runtime raise 0xE06D7363 instead of returning E_INVALIDARG in that
-    // process is NOT established, and nothing in this fix depends on it: the
-    // desc was invalid in exactly one field and that field is now set.
     desc.Format = format;
 
     Microsoft::WRL::ComPtr<ID3D12Resource> rt;
@@ -1939,11 +2281,18 @@ bool D3D12Backend::EnsureGuestRenderTarget(uint32_t width, uint32_t height,
         &props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
         nullptr, IID_PPV_ARGS(&rt));
     if (FAILED(hr) || !rt) {
-        // The HRESULT is NAMED, not just the reason: "create-failed" without
-        // it says the create failed and not why, which is the same silence
-        // this row exists to end.
+
         GuestRenderTargetRefused("create-failed", static_cast<uint32_t>(hr));
         return false;
+    }
+    {
+        static std::atomic<uint32_t> s_rtNewLog{0};
+        const uint32_t rn = s_rtNewLog.fetch_add(1) + 1;
+        if (rn <= 12u) {
+            const D3D12_RESOURCE_DESC made = rt->GetDesc();
+            MCLA_LOG_INFO("GUEST-RT-CREATE #{} key={:X} guest={}x{} host={}x{} scale={}", rn, key,
+                          width, height, static_cast<uint32_t>(made.Width), made.Height, RenderScale());
+        }
     }
 
     if (!m_guestRtvHeap) {
@@ -1959,8 +2308,6 @@ bool D3D12Backend::EnsureGuestRenderTarget(uint32_t width, uint32_t height,
         }
     }
 
-    // A texture the GPU may still be reading must not be released under it,
-    // so the one being replaced is kept until the fence says the GPU is done.
     if (!ent) {
         ent = &m_rtCache[key];
         ent->slot = static_cast<uint32_t>(m_rtCache.size() - 1);
@@ -1976,16 +2323,15 @@ bool D3D12Backend::EnsureGuestRenderTarget(uint32_t width, uint32_t height,
         ent->rtv = h;
     }
 
-    // Write guest RT SRV into dedicated slot in the primary SRV heap
     if (m_srvHeap) {
         D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = m_srvHeap->GetCPUDescriptorHandleForHeapStart();
         srvCpu.ptr += static_cast<size_t>(kGuestRtSrvSlot) * m_srvDescriptorSize;
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-        srvDesc.Format = rt->GetDesc().Format;  // the view must match the resource it is created on
+        srvDesc.Format = rt->GetDesc().Format;
         srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvDesc.Texture2D.MipLevels = 1;
-        ResetStaticSrvDedupe();  // slot 17 is inside the static 0..31 range
+        ResetStaticSrvDedupe();
         m_device->CreateShaderResourceView(rt.Get(), &srvDesc, srvCpu);
 
         m_guestRtSrvGpu = m_srvHeap->GetGPUDescriptorHandleForHeapStart();
@@ -2056,7 +2402,7 @@ bool D3D12Backend::EnsureGuestDepthStencil(uint32_t width, uint32_t height,
             }
             if (ent->h > height) height = ent->h;
         } else if (m_dsCache.size() >= kMaxGuestRt / 2) {
-            // MD-26 census (log-only): this refusal used to be silent and the caller ignores it.
+
             static std::atomic<uint64_t> s_dsFull{0};
             const uint64_t n = s_dsFull.fetch_add(1, std::memory_order_relaxed) + 1;
             if (ShouldLogRefusal(n))
@@ -2077,9 +2423,9 @@ bool D3D12Backend::EnsureGuestDepthStencil(uint32_t width, uint32_t height,
     desc.Height = height * RenderScale();
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
-    // RT-CACHE: typeless so the depth copy a Resolve makes (R24G8_TYPELESS) is sampleable.
+
     desc.Format = format == DXGI_FORMAT_D24_UNORM_S8_UINT ? DXGI_FORMAT_R24G8_TYPELESS
-                : format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ? DXGI_FORMAT_R32G8X24_TYPELESS : format;  // MD-04: sampleable copy source
+                : format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ? DXGI_FORMAT_R32G8X24_TYPELESS : format;
     desc.SampleDesc.Count = 1;
     desc.SampleDesc.Quality = 0;
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
@@ -2152,21 +2498,6 @@ bool D3D12Backend::EnsureGuestDepthStencil(uint32_t width, uint32_t height,
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// F-XXX: THE RESOLVE -- the console's EDRAM -> scan-out copy.
-//
-// The console's copy is a DRAW with RB_MODECONTROL.edram_mode = kCopy
-// (xenos.h:911-915). On the host the equivalent is a CopyTextureRegion from
-// the guest's render target into the scan-out surface (the swap-chain back
-// buffer), and it is recorded on the SAME command list as the draws, so the
-// copy sees the draws' output.
-//
-// THE GUEST'S COPY REGISTERS ARE READ HERE AND NAMED. They are the guest's
-// statement of where the copy is going (RB_COPY_DEST_BASE, in the guest's
-// own address space); this host's scan-out surface is the window's back
-// buffer, so the two are different objects and the row says so rather than
-// pretending they are the same.
-// ---------------------------------------------------------------------------
 bool D3D12Backend::EnsureBlitPipeline() {
     if (m_blitPipeline && m_blitRootSignature) return true;
     if (!m_device) return false;
@@ -2175,7 +2506,7 @@ bool D3D12Backend::EnsureBlitPipeline() {
         D3D12_DESCRIPTOR_RANGE srvRange = {};
         srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
         srvRange.NumDescriptors = 1;
-        srvRange.BaseShaderRegister = 0;  // t0
+        srvRange.BaseShaderRegister = 0;
         srvRange.RegisterSpace = 0;
         srvRange.OffsetInDescriptorsFromTableStart = 0;
 
@@ -2196,7 +2527,7 @@ bool D3D12Backend::EnsureBlitPipeline() {
         samplerDesc.BorderColor = D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK;
         samplerDesc.MinLOD = 0.0f;
         samplerDesc.MaxLOD = D3D12_FLOAT32_MAX;
-        samplerDesc.ShaderRegister = 0; // s0
+        samplerDesc.ShaderRegister = 0;
         samplerDesc.RegisterSpace = 0;
         samplerDesc.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
@@ -2229,13 +2560,32 @@ bool D3D12Backend::EnsureBlitPipeline() {
         "    return o;\n"
         "}\n";
 
-    const char* psHlsl =
-        "Texture2D g_tex : register(t0);\n"
-        "SamplerState g_sampler : register(s0);\n"
-        "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
-        "float4 main(VSOut i) : SV_Target {\n"
-        "    return g_tex.Sample(g_sampler, i.uv);\n"
-        "}\n";
+    const std::string pqScale = HdrPqScaleLiteral(ResolveHdrPaperWhite().applied);
+    const std::string psHlsl = m_hdrActive
+        ? std::string("Texture2D g_tex : register(t0);\n"
+          "SamplerState g_sampler : register(s0);\n"
+          "static const float kPqScale = ") + pqScale + ";\n" +
+          "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+          "float3 SrgbToHdr10Pq(float3 srgb) {\n"
+          "    float3 lin709 = pow(max(srgb, 0.0), 2.2);\n"
+          "    float3 lin2020 = float3(\n"
+          "        0.627404 * lin709.r + 0.329283 * lin709.g + 0.043313 * lin709.b,\n"
+          "        0.069097 * lin709.r + 0.919540 * lin709.g + 0.011362 * lin709.b,\n"
+          "        0.016391 * lin709.r + 0.088013 * lin709.g + 0.895595 * lin709.b);\n"
+          "    float3 y = max(lin2020 * kPqScale, 0.0);\n"
+          "    float3 ym1 = pow(y, 0.1593017578125);\n"
+          "    return pow((0.8359375 + 18.8515625 * ym1) / (1.0 + 18.6875 * ym1), 78.84375);\n"
+          "}\n"
+          "float4 main(VSOut i) : SV_Target {\n"
+          "    float4 c = g_tex.Sample(g_sampler, i.uv);\n"
+          "    return float4(SrgbToHdr10Pq(c.rgb), c.a);\n"
+          "}\n"
+        : std::string("Texture2D g_tex : register(t0);\n"
+          "SamplerState g_sampler : register(s0);\n"
+          "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+          "float4 main(VSOut i) : SV_Target {\n"
+          "    return g_tex.Sample(g_sampler, i.uv);\n"
+          "}\n");
 
     renderer::DxcRuntime dxc;
     std::string usedDir, error;
@@ -2260,7 +2610,7 @@ bool D3D12Backend::EnsureBlitPipeline() {
     psoDesc.PS = { psBlob.data(), psBlob.size() };
     psoDesc.InputLayout = { nullptr, 0 };
     psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    psoDesc.RTVFormats[0] = m_swapChainFormat;
     psoDesc.NumRenderTargets = 1;
     psoDesc.SampleDesc.Count = 1;
     psoDesc.SampleMask = UINT_MAX;
@@ -2284,7 +2634,7 @@ bool D3D12Backend::EnsureBlitPipeline() {
 }
 
 bool D3D12Backend::GammaLutActive() {
-    static const bool s_off = [] { const char* e = std::getenv("MCLA_NO_GAMMA_LUT"); return e && e[0] == '1'; }();
+    static const bool s_off = MclaEnvFlagOn("MCLA_NO_GAMMA_LUT");
     if (s_off) return false;
     uint32_t lut[256];
     return mcla::gpu::CpGammaLut256(lut) != 0;
@@ -2311,22 +2661,45 @@ bool D3D12Backend::EnsureGammaLutPipeline() {
         MCLA_LOG_ERROR("GAMMA-LUT root signature failed");
         return false;
     }
-    // Xenia apply_gamma_table.xesli:60-71: UNORM index round(c*255), output = 10-bit entry / 1023 per channel; Load = no filtering.
+
     const char* vsHlsl =
         "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
         "VSOut main(uint id : SV_VertexID) { VSOut o; o.uv = float2((id << 1) & 2, id & 2);\n"
         "  o.pos = float4(o.uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0); return o; }\n";
-    const char* psHlsl =
-        "Texture2D g_tex : register(t0);\n"
-        "cbuffer Lut : register(b0) { uint4 g_lut[64]; };\n"
-        "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
-        "uint E(uint i) { return g_lut[i >> 2][i & 3]; }\n"
-        "float4 main(VSOut i) : SV_Target {\n"
-        "  uint w, h; g_tex.GetDimensions(w, h);\n"
-        "  float4 c = g_tex.Load(int3(min(uint2(i.uv * float2(w, h)), uint2(w - 1, h - 1)), 0));\n"
-        "  uint3 x = uint3(saturate(c.rgb) * 255.0 + 0.5);\n"
-        "  return float4(float((E(x.r) >> 20) & 1023u), float((E(x.g) >> 10) & 1023u), float(E(x.b) & 1023u), 1023.0) / 1023.0;\n"
-        "}\n";
+    const std::string pqScale = HdrPqScaleLiteral(ResolveHdrPaperWhite().applied);
+    const std::string psHlsl = m_hdrActive
+        ? std::string("Texture2D g_tex : register(t0);\n"
+          "cbuffer Lut : register(b0) { uint4 g_lut[64]; };\n"
+          "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+          "uint E(uint i) { return g_lut[i >> 2][i & 3]; }\n"
+          "static const float kPqScale = ") + pqScale + ";\n" +
+          "float3 SrgbToHdr10Pq(float3 srgb) {\n"
+          "  float3 lin709 = pow(max(srgb, 0.0), 2.2);\n"
+          "  float3 lin2020 = float3(\n"
+          "    0.627404 * lin709.r + 0.329283 * lin709.g + 0.043313 * lin709.b,\n"
+          "    0.069097 * lin709.r + 0.919540 * lin709.g + 0.011362 * lin709.b,\n"
+          "    0.016391 * lin709.r + 0.088013 * lin709.g + 0.895595 * lin709.b);\n"
+          "  float3 y = max(lin2020 * kPqScale, 0.0);\n"
+          "  float3 ym1 = pow(y, 0.1593017578125);\n"
+          "  return pow((0.8359375 + 18.8515625 * ym1) / (1.0 + 18.6875 * ym1), 78.84375);\n"
+          "}\n"
+          "float4 main(VSOut i) : SV_Target {\n"
+          "  uint w, h; g_tex.GetDimensions(w, h);\n"
+          "  float4 c = g_tex.Load(int3(min(uint2(i.uv * float2(w, h)), uint2(w - 1, h - 1)), 0));\n"
+          "  uint3 x = uint3(saturate(c.rgb) * 255.0 + 0.5);\n"
+          "  float3 s = float3(float((E(x.r) >> 20) & 1023u), float((E(x.g) >> 10) & 1023u), float(E(x.b) & 1023u)) / 1023.0;\n"
+          "  return float4(SrgbToHdr10Pq(s), 1.0);\n"
+          "}\n"
+        : std::string("Texture2D g_tex : register(t0);\n"
+          "cbuffer Lut : register(b0) { uint4 g_lut[64]; };\n"
+          "struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };\n"
+          "uint E(uint i) { return g_lut[i >> 2][i & 3]; }\n"
+          "float4 main(VSOut i) : SV_Target {\n"
+          "  uint w, h; g_tex.GetDimensions(w, h);\n"
+          "  float4 c = g_tex.Load(int3(min(uint2(i.uv * float2(w, h)), uint2(w - 1, h - 1)), 0));\n"
+          "  uint3 x = uint3(saturate(c.rgb) * 255.0 + 0.5);\n"
+          "  return float4(float((E(x.r) >> 20) & 1023u), float((E(x.g) >> 10) & 1023u), float(E(x.b) & 1023u), 1023.0) / 1023.0;\n"
+          "}\n");
     renderer::DxcRuntime dxc;
     std::string usedDir, error;
     std::vector<uint8_t> vsBlob, psBlob;
@@ -2340,7 +2713,7 @@ bool D3D12Backend::EnsureGammaLutPipeline() {
     pd.VS = { vsBlob.data(), vsBlob.size() };
     pd.PS = { psBlob.data(), psBlob.size() };
     pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pd.RTVFormats[0] = m_swapChainFormat;
     pd.NumRenderTargets = 1;
     pd.SampleDesc.Count = 1;
     pd.SampleMask = UINT_MAX;
@@ -2375,15 +2748,15 @@ bool D3D12Backend::BlitGuestRenderTargetToScanout() {
         GuestRenderTargetRefused("blit-pipeline-failed");
         return false;
     }
-    {   // RT-CACHE: rewrite the shared blit SRV for the target being presented.
+    {
         D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = m_srvHeap->GetCPUDescriptorHandleForHeapStart();
         srvCpu.ptr += static_cast<size_t>(kGuestRtSrvSlot) * m_srvDescriptorSize;
         D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
-        sd.Format = m_guestRt->GetDesc().Format;  // mirrored m_guestRtFormat can belong to another cache entry (gt2: id=28 -> device removed)
+        sd.Format = m_guestRt->GetDesc().Format;
         sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sd.Texture2D.MipLevels = 1;
-        ResetStaticSrvDedupe();  // slot 17 is inside the static 0..31 range
+        ResetStaticSrvDedupe();
         m_device->CreateShaderResourceView(m_guestRt.Get(), &sd, srvCpu);
     }
 
@@ -2403,11 +2776,7 @@ bool D3D12Backend::BlitGuestRenderTargetToScanout() {
 
     D3D12_CPU_DESCRIPTOR_HANDLE backRtv = m_rtvHeap->GetCPUDescriptorHandleForHeapStart();
     backRtv.ptr += static_cast<size_t>(m_frameIndex) * m_rtvDescriptorSize;
-    // F-XXX: guarded bind (auditor-measured in w13: the draw-path guard had
-    // latched after 32 faults, then the render thread parked at the NEXT
-    // present's blit bind -- this site was the only unguarded OMSet left in
-    // the present path). On fault, skip the blit instead of letting the VEH
-    // park the render thread.
+
     unsigned long blitOmsetCode = 0;
     if (!TryOMSetRenderTargets(m_commandList.Get(), 1, &backRtv, FALSE, nullptr,
                                &blitOmsetCode)) {
@@ -2426,18 +2795,32 @@ bool D3D12Backend::BlitGuestRenderTargetToScanout() {
         }
         return false;
     }
-    m_boundTargetsValid = false;  // same slot, new resource; see cache decl
+    m_boundTargetsValid = false;
     InvalidateDrawCaches();
 
+    MclaFeProbeTick();
+    ApplyHostAnisotropy();
+    const bool ws = WidescreenOn(m_swapW, m_swapH);
+    const bool shell = ws && !WidescreenShellOff() && !MclaGameplayHudRecent();
+    const float wsAspect = shell ? 16.0f / 9.0f : GuestAspectRatio();
+    MclaSetGuestAspect(ws ? wsAspect : 16.0f / 9.0f);
+    s_wsScanAspect.store(ws ? wsAspect : 0.0f, std::memory_order_relaxed);
+    static bool s_wsLogged = false, s_shellLogged = false;
+    if (ws != s_wsLogged || shell != s_shellLogged) {
+        s_wsLogged = ws;
+        s_shellLogged = shell;
+        MCLA_LOG_ERROR("WIDESCREEN: active={} shell={} aspect={:.4f} window={}x{}", ws ? 1 : 0, shell ? 1 : 0,
+                       ws ? wsAspect : 0.0f, m_swapW, m_swapH);
+    }
     D3D12_VIEWPORT vp = m_graphicsSettings.aspectCorrection
-        ? GetAspectCorrectViewport(static_cast<float>(m_guestRtW) / static_cast<float>(m_guestRtH))
+        ? GetAspectCorrectViewport(ws ? wsAspect
+                                      : static_cast<float>(m_guestRtW) / static_cast<float>(m_guestRtH))
         : D3D12_VIEWPORT{ 0.0f, 0.0f, static_cast<float>(m_swapW), static_cast<float>(m_swapH), 0.0f, 1.0f };
     m_commandList->RSSetViewports(1, &vp);
 
     D3D12_RECT rc = { 0, 0, static_cast<LONG>(m_swapW), static_cast<LONG>(m_swapH) };
     m_commandList->RSSetScissorRects(1, &rc);
 
-    // Keep primary heaps bound
     if (m_srvHeap && m_samplerHeap) {
         ID3D12DescriptorHeap* heaps[] = { m_srvHeap.Get(), m_samplerHeap.Get() };
         SetDescriptorHeapsObserved(m_commandList.Get(), 2, heaps);
@@ -2449,7 +2832,7 @@ bool D3D12Backend::BlitGuestRenderTargetToScanout() {
     if (GammaLutActive() && EnsureGammaLutPipeline() && m_frameIndex < kBufferCount) {
         uint32_t lut[256];
         const uint32_t gen = mcla::gpu::CpGammaLut256(lut);
-        std::memcpy(m_gammaLutCbMap + 1024u * m_frameIndex, lut, sizeof(lut));  // slice per frame index: no in-flight overwrite
+        std::memcpy(m_gammaLutCbMap + 1024u * m_frameIndex, lut, sizeof(lut));
         static uint32_t s_loggedGen = 0;
         if (gen != s_loggedGen && s_loggedGen < 4u) {
             s_loggedGen = gen;
@@ -2477,7 +2860,6 @@ bool D3D12Backend::BlitGuestRenderTargetToScanout() {
     barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     (++g_dcBarriers, m_commandList)->ResourceBarrier(2, barriers);
 
-    // Immediately restore primary graphics root signature and descriptor heaps
     if (m_rootSignature) {
         m_commandList->SetGraphicsRootSignature(m_rootSignature.Get());
     }
@@ -2498,8 +2880,6 @@ bool D3D12Backend::BlitGuestRenderTargetToScanout() {
     return true;
 }
 
-// Xenos resolve exp bias: dst *= 2^bias. Fixed-function: ZERO * src + dst * BLEND_FACTOR, so no descriptors/root params are needed.
-// Leaves dst in COPY_DEST; the caller's cached draw state is invalidated (same as the scan-out blit).
 bool D3D12Backend::ApplyResolveExpBias(ID3D12Resource* res, DXGI_FORMAT fmt, int32_t bias, int32_t x, int32_t y, int32_t w, int32_t h) {
     static Microsoft::WRL::ComPtr<ID3D12RootSignature> s_rs;
     static Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> s_heap;
@@ -2605,21 +2985,14 @@ D3D12_CPU_DESCRIPTOR_HANDLE D3D12Backend::EnsureGuestNullRtv(DXGI_FORMAT fmt) {
     return m_guestNullRtvs[0];
 }
 
-// Mirrored-depth resolve: the guest stores reversed depth (z' = 1 - z) but we hold host z, so a depth texture handed to the
-// guest must carry 1 - z. Full-screen pass: samples the DS (R24_UNORM_X8 view) and writes 1 - z into an R32_FLOAT target.
-// Caller puts src in PIXEL_SHADER_RESOURCE and dst in RENDER_TARGET.
-// stencilToColour: read the stencil plane instead and write stencil/255 to all four channels of an R8G8B8A8_UNORM target
-// (the guest "stencil" texture = its D24S8 resolved as k_8_8_8_8, whose X byte is the stencil; see ExecuteGuestResolve).
 bool D3D12Backend::MirrorDepthResolvePass(ID3D12Resource* src, ID3D12Resource* dst, uint32_t w, uint32_t h,
                                           uint32_t dstX, uint32_t dstY, bool clearDst, bool stencilToColour,
                                           bool invertDepth) {
-    static Microsoft::WRL::ComPtr<ID3D12RootSignature> s_rs;
-    static Microsoft::WRL::ComPtr<ID3D12PipelineState> s_psoModes[3];
-    static std::vector<uint8_t> s_vs, s_ps[3];
+    static constexpr uint32_t kMirrorSrvSlots = 256u;
     if (!src || !dst || !w || !h) return false;
     const uint32_t modeIdx = stencilToColour ? 1u : (invertDepth ? 0u : 2u);
-    Microsoft::WRL::ComPtr<ID3D12PipelineState>& s_pso = s_psoModes[modeIdx];
-    if (!s_pso) {
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>& pso = m_mirrorPsoModes[modeIdx];
+    if (!pso) {
         std::string dir, err;
         renderer::DxcRuntime dxc;
         const char* vs = "float4 main(uint id : SV_VertexID) : SV_Position { float2 uv = float2((id << 1) & 2, id & 2); return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0); }\n";
@@ -2628,7 +3001,8 @@ bool D3D12Backend::MirrorDepthResolvePass(ID3D12Resource* src, ID3D12Resource* d
             : (modeIdx == 0
                 ? "cbuffer DstOff : register(b0) { uint2 dstOff; };\nTexture2D<float> t : register(t0);\nfloat main(float4 p : SV_Position) : SV_Target { return 1.0 - t.Load(int3(int2(p.xy) - int2(dstOff), 0)); }\n"
                 : "cbuffer DstOff : register(b0) { uint2 dstOff; };\nTexture2D<float> t : register(t0);\nfloat main(float4 p : SV_Position) : SV_Target { return t.Load(int3(int2(p.xy) - int2(dstOff), 0)); }\n");
-        if (!dxc.Load("", dir, err) || (s_vs.empty() && !dxc.Compile(vs, "main", "vs_6_0", s_vs, err)) || !dxc.Compile(ps, "main", "ps_6_0", s_ps[modeIdx], err)) {
+        if (!dxc.Load("", dir, err) || (m_mirrorVsBytes.empty() && !dxc.Compile(vs, "main", "vs_6_0", m_mirrorVsBytes, err)) ||
+            (m_mirrorPsBytes[modeIdx].empty() && !dxc.Compile(ps, "main", "ps_6_0", m_mirrorPsBytes[modeIdx], err))) {
             MCLA_LOG_ERROR("DEPTH-MIRROR-PASS shader compile failed: {}", err);
             return false;
         }
@@ -2644,29 +3018,50 @@ bool D3D12Backend::MirrorDepthResolvePass(ID3D12Resource* src, ID3D12Resource* d
         D3D12_ROOT_SIGNATURE_DESC rd = {};
         rd.NumParameters = 2; rd.pParameters = rp;
         Microsoft::WRL::ComPtr<ID3DBlob> blob, eb;
-        if (!s_rs && (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &eb)) ||
-            FAILED(m_device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&s_rs))))) return false;
+        if (!m_mirrorRootSig && (FAILED(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1_0, &blob, &eb)) ||
+            FAILED(m_device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&m_mirrorRootSig))))) return false;
         D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
-        pd.pRootSignature = s_rs.Get();
-        pd.VS = { s_vs.data(), s_vs.size() };
-        pd.PS = { s_ps[modeIdx].data(), s_ps[modeIdx].size() };
+        pd.pRootSignature = m_mirrorRootSig.Get();
+        pd.VS = { m_mirrorVsBytes.data(), m_mirrorVsBytes.size() };
+        pd.PS = { m_mirrorPsBytes[modeIdx].data(), m_mirrorPsBytes[modeIdx].size() };
         pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         pd.RTVFormats[0] = stencilToColour ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R32_FLOAT; pd.NumRenderTargets = 1;
         pd.SampleDesc.Count = 1; pd.SampleMask = UINT_MAX;
         pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
         pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-        if (FAILED(m_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&s_pso)))) {
+        if (FAILED(m_device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)))) {
             MCLA_LOG_ERROR("DEPTH-MIRROR-PASS PSO create failed (mode={})", modeIdx);
             return false;
         }
     }
-    // Per-call heaps: the recorded draw reads them at execution time, so they are retired, not reused (as GenerateMipmaps does).
-    Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> sh, rh;
-    D3D12_DESCRIPTOR_HEAP_DESC hd = {};
-    hd.NumDescriptors = 1; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    if (FAILED(m_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&sh)))) return false;
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-    if (FAILED(m_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rh)))) return false;
+
+    if (!m_mirrorSrvHeap) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.NumDescriptors = kMirrorSrvSlots; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(m_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&m_mirrorSrvHeap)))) return false;
+        m_mirrorSrvCursor = 0;
+    }
+    if (!m_mirrorRtvHeap) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.NumDescriptors = 1; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        if (FAILED(m_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&m_mirrorRtvHeap)))) return false;
+    }
+    uint32_t srvSlot = m_mirrorSrvCursor;
+    if (srvSlot >= kMirrorSrvSlots) {
+        D3D12_DESCRIPTOR_HEAP_DESC hd = {};
+        hd.NumDescriptors = kMirrorSrvSlots; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> freshHeap;
+        if (FAILED(m_device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&freshHeap))) || !freshHeap) return false;
+        RetireTarget(std::move(m_mirrorSrvHeap));
+        m_mirrorSrvHeap = std::move(freshHeap);
+        srvSlot = 0;
+    }
+    m_mirrorSrvCursor = srvSlot + 1u;
+    const UINT srvInc = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = m_mirrorSrvHeap->GetCPUDescriptorHandleForHeapStart();
+    srvCpu.ptr += static_cast<size_t>(srvSlot) * srvInc;
+    D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = m_mirrorSrvHeap->GetGPUDescriptorHandleForHeapStart();
+    srvGpu.ptr += static_cast<UINT64>(srvSlot) * srvInc;
     D3D12_SHADER_RESOURCE_VIEW_DESC sd = {};
     const bool srcD32 = src->GetDesc().Format == DXGI_FORMAT_R32G8X24_TYPELESS;
     sd.Format = stencilToColour ? (srcD32 ? DXGI_FORMAT_X32_TYPELESS_G8X24_UINT : DXGI_FORMAT_X24_TYPELESS_G8_UINT)
@@ -2674,14 +3069,14 @@ bool D3D12Backend::MirrorDepthResolvePass(ID3D12Resource* src, ID3D12Resource* d
     sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Texture2D.MipLevels = 1;
     sd.Texture2D.PlaneSlice = stencilToColour ? 1u : 0u;
-    m_device->CreateShaderResourceView(src, &sd, sh->GetCPUDescriptorHandleForHeapStart());
-    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = rh->GetCPUDescriptorHandleForHeapStart();
+    m_device->CreateShaderResourceView(src, &sd, srvCpu);
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = m_mirrorRtvHeap->GetCPUDescriptorHandleForHeapStart();
     m_device->CreateRenderTargetView(dst, nullptr, rtv);
-    ID3D12DescriptorHeap* heaps[] = { sh.Get() };
+    ID3D12DescriptorHeap* heaps[] = { m_mirrorSrvHeap.Get() };
     SetDescriptorHeapsObserved(m_commandList.Get(), 1, heaps);
-    m_commandList->SetGraphicsRootSignature(s_rs.Get());
-    m_commandList->SetPipelineState(s_pso.Get());
-    m_commandList->SetGraphicsRootDescriptorTable(0, sh->GetGPUDescriptorHandleForHeapStart());
+    m_commandList->SetGraphicsRootSignature(m_mirrorRootSig.Get());
+    m_commandList->SetPipelineState(pso.Get());
+    m_commandList->SetGraphicsRootDescriptorTable(0, srvGpu);
     const uint32_t dstOff[2] = { dstX, dstY };
     m_commandList->SetGraphicsRoot32BitConstants(1, 2, dstOff, 0);
     m_commandList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
@@ -2702,8 +3097,6 @@ bool D3D12Backend::MirrorDepthResolvePass(ID3D12Resource* src, ID3D12Resource* d
         ID3D12DescriptorHeap* hs[] = { m_srvHeap.Get() };
         SetDescriptorHeapsObserved(m_commandList.Get(), 1, hs);
     }
-    RetireTarget(std::move(sh));
-    RetireTarget(std::move(rh));
     m_boundTargetsValid = false;
     InvalidateBoundState();
     InvalidateDrawCaches();
@@ -2719,7 +3112,7 @@ bool D3D12Backend::ResolveGuestRenderTarget() {
         return false;
     }
 
-    const DXGI_FORMAT scanoutFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const DXGI_FORMAT scanoutFormat = m_swapChainFormat;
     if (RenderScale() == 1 && m_guestRtW == m_width && m_guestRtH == m_height && m_guestRtFormat == scanoutFormat && !GammaLutActive()) {
         D3D12_RESOURCE_BARRIER barriers[2] = {};
         barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -2755,10 +3148,6 @@ bool D3D12Backend::ResolveGuestRenderTarget() {
         }
     }
 
-    // The back buffer has now been written -- by the resolve, which is the
-    // only thing that writes it while the draws land in the guest's render
-    // target. The ledger describes the BACK BUFFER, so the write is recorded
-    // HERE and not at the draw.
     NoteBufferWrite("guest-rt-resolve");
     m_guestRtDrawn = false;
     BumpRtPassEpoch();
@@ -2815,10 +3204,6 @@ bool D3D12Backend::CreateSyncObjects() {
     }
     m_fenceCompletedLB = 0;
 
-    // The fence is created at value 0. Pre-arm the per-frame wait values to 0
-    // so the FIRST BeginFrame does not wait on a value that was never signaled
-    // (the fence is only advanced by the Signal() after each submit). A slot
-    // only becomes non-zero once its frame has been submitted and fenced.
     m_fenceValues[m_frameIndex] = 0;
     m_currentFenceValue = 0;
 
@@ -2832,13 +3217,8 @@ bool D3D12Backend::CreateSyncObjects() {
 }
 
 bool D3D12Backend::CreateUploadHeap() {
-    // F-900: 256 MiB total upload arena (was 64 MiB). Measured: a guest burst
-    // carries ~4,000+ draws at ~4,352 B each (4096 B root CBV + 256 B VB) plus
-    // vertex/index buffers. In bursts exceeding 3,800 draws, 21 MB per region
-    // was exhausted, dropping draws and causing all-black frames.
-    // 256 MiB provides 85.3 MiB per frame region, preventing all upload arena drops.
-    // ed50/ed52 measured: a world frame carries ~20 KB/draw x 3-5k draws ~ 100 MB > the 89 MB region -> "upload arena region exhausted ... frame draw dropped" (4765 rows in ed50, 0 in ed48/ed55).
-    constexpr size_t kUploadSize = 864ull * 1024 * 1024;  // 3 x 288 MiB; abc131 with mip chains: uploadPeakAllMB=191 of 192 (144 drops)
+
+    constexpr size_t kUploadSize = 864ull * 1024 * 1024;
 
     D3D12_HEAP_PROPERTIES props = {};
     props.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -2863,9 +3243,7 @@ bool D3D12Backend::CreateUploadHeap() {
     }
 
     m_uploadCapacity = kUploadSize;
-    // F-900: align region stride to 256 so CBV GPU VAs stay 256-aligned on all
-    // frames. Unaligned 1398101 gave frames 1/2 offsets 85/170 (measured).
-    // Align DOWN to 1398016 (total 4194048, 256 B slack in the 4 MiB heap).
+
     m_uploadRegionSize = (kUploadSize / kBufferCount) & ~static_cast<size_t>(255);
     if (m_mtRecorderCount > 1) {
         m_mtUploadSubRegionSize = (m_uploadRegionSize / (m_mtRecorderCount + 1)) & ~static_cast<size_t>(255);
@@ -2887,10 +3265,7 @@ bool D3D12Backend::CreateUploadHeap() {
 }
 
 bool D3D12Backend::CreateStaticIndexBuffer() {
-    // 6 R16_UINT indices for the deterministic triangle, written once into a
-    // dedicated upload resource and cached by ResourceCache. Later frames bind
-    // the cached GPU address instead of re-uploading unchanged data (Phase 3
-    // gate: "replaying the same frame twice does not reupload unchanged data").
+
     const uint16_t indices[6] = { 0, 1, 2, 0, 2, 3 };
     constexpr uint32_t kIndexBytes = sizeof(indices);
 
@@ -2926,7 +3301,7 @@ bool D3D12Backend::CreateStaticIndexBuffer() {
     m_staticIndexBuffer->Unmap(0, nullptr);
 
     const uint64_t ibGpu = m_staticIndexBuffer->GetGPUVirtualAddress();
-    const ResourceKey ibKey = { ResourceKind::Buffer, 0 /*synthetic test addr*/,
+    const ResourceKey ibKey = { ResourceKind::Buffer, 0 ,
                                 kIndexBytes, DXGI_FORMAT_R16_UINT, 1 };
     m_resourceCache.Insert(ibKey, ResourceEntry{ ibGpu, 1, false });
     m_stats.cacheMisses++;
@@ -2939,9 +3314,6 @@ uint8_t* D3D12Backend::MapUpload(size_t size, size_t alignment, D3D12_GPU_VIRTUA
     if (!m_uploadMap || size == 0) return nullptr;
     if (alignment == 0) alignment = 256;
 
-    // Offset is relative to this frame's region (region = back-buffer index),
-    // so the fence wait in BeginFrame() guarantees the GPU is done reading this
-    // region before we write it again. Region reuse requires offset < region.
     m_uploadOffset = (m_uploadOffset + alignment - 1) & ~(alignment - 1);
     const size_t mainCap = m_mainUploadRegionSize ? m_mainUploadRegionSize : m_uploadRegionSize;
     if (m_uploadOffset + size > mainCap) {
@@ -2961,7 +3333,7 @@ uint8_t* D3D12Backend::MapUpload(size_t size, size_t alignment, D3D12_GPU_VIRTUA
 }
 
 uint8_t* D3D12Backend::MapUpload(size_t size, size_t alignment, D3D12_GPU_VIRTUAL_ADDRESS& gpu, DrawRecorder& rec) {
-    // Phase 3 MT: allocate from this recorder's sub-region of the frame's upload region.
+
     if (!m_uploadMap || size == 0) return nullptr;
     if (alignment == 0) alignment = 256;
     const size_t subSize = rec.uploadSubRegionSize ? rec.uploadSubRegionSize : m_uploadRegionSize;
@@ -2982,12 +3354,7 @@ uint8_t* D3D12Backend::MapUpload(size_t size, size_t alignment, D3D12_GPU_VIRTUA
 
 bool D3D12Backend::CreateSrvHeap() {
     D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
-    // F-639: 17 slots, not 4. The root signature still binds only the first
-    // kShaderTextureSlotCount (t0..t3) -- the heap being deeper does not make t4
-    // reachable, because the translated HLSL has no t4 and the pipeline worker
-    // refuses reflected registers >= kShaderTextureSlotCount. The extra slots are
-    // the writable homes for DrawPacket::textureDescriptors[4..15], so binding
-    // index i lands at kTexture2DSlot + i instead of aliasing a live SRV.
+
     m_srvHeapDescriptorCount = SrvHeapDescriptorCount();
     heapDesc.NumDescriptors = m_srvHeapDescriptorCount;
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -3001,17 +3368,12 @@ bool D3D12Backend::CreateSrvHeap() {
     }
     m_srvDescriptorSize = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-    // D3D12 requires every descriptor in a bound table to be initialized.
-    // Prefill ALL slots with null SRVs: an unbound texture slot must read as a
-    // null SRV (a defined sample) and never as whatever the previous pass left
-    // behind, and CreateDecodedTexture/BindGuestTextures overwrite individual
-    // slots from here.
     D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv = {};
     nullSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     nullSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     nullSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     nullSrv.Texture2D.MipLevels = 1;
-    ResetStaticSrvDedupe();  // new heap: every static slot is null again
+    ResetStaticSrvDedupe();
     for (uint32_t i = 0; i < m_srvHeapDescriptorCount; ++i) {
         D3D12_CPU_DESCRIPTOR_HANDLE h(m_srvHeap->GetCPUDescriptorHandleForHeapStart());
         h.ptr += static_cast<size_t>(i) * m_srvDescriptorSize;
@@ -3031,11 +3393,13 @@ bool D3D12Backend::CreateStagingSrvHeap() {
         MCLA_LOG_ERROR("D3D12Backend: CreateStagingSrvHeap failed hr=0x{:08X}", static_cast<uint32_t>(hr));
         return false;
     }
-    m_srvStagingNext = 1;
+    m_srvStagingNext = 2;
     m_srvStagingFree.clear();
+    m_deferredStagingSrvFree.clear();
     m_srvTableEpoch = 1;
     m_mainSrvTableCache.Clear();
     for (auto& c : m_mtSrvTableCaches) c.Clear();
+    SrvPersistClear();
 
     D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv = {};
     nullSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
@@ -3043,6 +3407,19 @@ bool D3D12Backend::CreateStagingSrvHeap() {
     nullSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     nullSrv.Texture2D.MipLevels = 1;
     m_device->CreateShaderResourceView(nullptr, &nullSrv, m_srvStagingHeap->GetCPUDescriptorHandleForHeapStart());
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC whiteSrv = {};
+    whiteSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    whiteSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    whiteSrv.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
+        D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
+        D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
+        D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1,
+        D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
+    whiteSrv.Texture2D.MipLevels = 1;
+    D3D12_CPU_DESCRIPTOR_HANDLE hWhite = m_srvStagingHeap->GetCPUDescriptorHandleForHeapStart();
+    hWhite.ptr += m_srvDescriptorSize;
+    m_device->CreateShaderResourceView(nullptr, &whiteSrv, hWhite);
     return true;
 }
 
@@ -3057,34 +3434,27 @@ uint32_t D3D12Backend::AcquireStagingSrvSlot() {
     if (!m_srvStagingFree.empty()) {
         const uint32_t s = m_srvStagingFree.back();
         m_srvStagingFree.pop_back();
+        if (s < m_srvSlotGen.size()) ++m_srvSlotGen[s];
         return s;
     }
     if (m_srvStagingNext < kSrvStagingHeapSize) {
-        return m_srvStagingNext++;
+        const uint32_t s = m_srvStagingNext++;
+        if (s < m_srvSlotGen.size()) ++m_srvSlotGen[s];
+        return s;
     }
     return UINT32_MAX;
 }
 
 void D3D12Backend::ReleaseStagingSrvSlot(uint32_t slot) {
     if (slot == 0 || slot >= kSrvStagingHeapSize) return;
+    if (slot < m_srvSlotGen.size()) ++m_srvSlotGen[slot];
     m_srvStagingFree.push_back(slot);
-}
-
-static uint64_t HashSrvDesc64(const D3D12_SHADER_RESOURCE_VIEW_DESC& d) {
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(&d);
-    uint64_t h = 14695981039346656037ull;
-    for (size_t i = 0; i < sizeof(d); ++i) {
-        h ^= p[i];
-        h *= 1099511628211ull;
-    }
-    return h;
 }
 
 uint32_t D3D12Backend::GetOrCreateResidentStagingSrv(ResidentTexture* rt, const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc) {
     if (!m_srvStagingHeap || !rt || !rt->texture) return UINT32_MAX;
-    const uint64_t dh = HashSrvDesc64(srvDesc);
     for (const auto& entry : rt->stagingSrvs) {
-        if (entry.descHash == dh && std::memcmp(&entry.desc, &srvDesc, sizeof(srvDesc)) == 0) {
+        if (std::memcmp(&entry.desc, &srvDesc, sizeof(srvDesc)) == 0) {
             return entry.slot;
         }
     }
@@ -3092,7 +3462,6 @@ uint32_t D3D12Backend::GetOrCreateResidentStagingSrv(ResidentTexture* rt, const 
     if (slot == UINT32_MAX) return UINT32_MAX;
     (++g_dcSrv, m_device)->CreateShaderResourceView(rt->texture.Get(), &srvDesc, StagingSrvCpu(slot));
     ResidentTexture::StagingSrv s;
-    s.descHash = dh;
     s.desc = srvDesc;
     s.slot = slot;
     rt->stagingSrvs.push_back(s);
@@ -3101,7 +3470,7 @@ uint32_t D3D12Backend::GetOrCreateResidentStagingSrv(ResidentTexture* rt, const 
 
 uint32_t D3D12Backend::GetOrCreateResolvedStagingSrv(ResolvedTex& rt, const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc) {
     if (!m_srvStagingHeap || !rt.res) return UINT32_MAX;
-    // view key = format | component mapping, so two fetch swizzles of one resolve do not share a stale view
+
     const uint32_t fmtU32 = static_cast<uint32_t>(srvDesc.Format) | (srvDesc.Shader4ComponentMapping << 8);
     if (rt.srvStagingSlot != UINT32_MAX && rt.srvStagingRes == rt.res.Get() && rt.srvStagingFmt == fmtU32) {
         return rt.srvStagingSlot;
@@ -3111,25 +3480,27 @@ uint32_t D3D12Backend::GetOrCreateResolvedStagingSrv(ResolvedTex& rt, const D3D1
         if (rt.srvStagingSlot == UINT32_MAX) return UINT32_MAX;
     }
     (++g_dcSrv, m_device)->CreateShaderResourceView(rt.res.Get(), &srvDesc, StagingSrvCpu(rt.srvStagingSlot));
+    if (rt.srvStagingSlot < m_srvSlotGen.size()) ++m_srvSlotGen[rt.srvStagingSlot];
     rt.srvStagingRes = rt.res.Get();
     rt.srvStagingFmt = fmtU32;
-    ++m_srvTableEpoch;
+    AdvanceSrvTableEpoch();
     return rt.srvStagingSlot;
 }
 
-// MD-09: copy one resolved mip level into the parent's mipped host texture (full subresource; barriers restored).
-void D3D12Backend::ResolvedMipsCopyLevel(ResMipChain& c, uint32_t l, ResolvedTex& s, ID3D12GraphicsCommandList* cl) {
-    if (!c.created || !c.tex.res || !s.res || !cl || l >= c.levels) return;
+bool D3D12Backend::ResolvedMipsCopyLevel(ResMipChain& c, uint32_t l, ResolvedTex& s, ID3D12GraphicsCommandList* cl,
+                                         uint64_t commandOrder) {
+    if (!c.created || !c.tex.res || !s.res || !cl || l >= c.levels) return false;
     static std::atomic<uint64_t> s_cn{0};
     const D3D12_RESOURCE_DESC cd = c.tex.res->GetDesc(), sd = s.res->GetDesc();
     if (sd.Format != cd.Format || sd.Width != std::max<UINT64>(1, cd.Width >> l) || sd.Height != std::max<UINT>(1u, cd.Height >> l)) {
-        c.filledMask &= ~(1u << l);  // level changed shape: chain is incomplete until a matching resolve arrives
+        InvalidateResMipLevel(c, l);
         const uint64_t n = s_cn.fetch_add(1) + 1;
         if (n <= 8 || (n % 5000) == 0)
             MCLA_LOG_WARN("RESOLVED-MIPS-COPY-SKIP #{} parent={:08X} level={} src {}x{} fmt={} want {}x{} fmt={}", n, c.base[0], l,
                           sd.Width, sd.Height, uint32_t(sd.Format), std::max<UINT64>(1, cd.Width >> l), std::max<UINT>(1u, cd.Height >> l), uint32_t(cd.Format));
-        return;
+        return false;
     }
+    if (!BarrierBoundResolvedWrite(c.base[0], commandOrder, "mip-copy")) return false;
     D3D12_RESOURCE_BARRIER b[2] = {};
     UINT nb = 0;
     auto tr = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
@@ -3156,16 +3527,76 @@ void D3D12Backend::ResolvedMipsCopyLevel(ResMipChain& c, uint32_t l, ResolvedTex
     c.tex.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     const bool wasFull = c.filledMask == c.fullMask;
     c.filledMask |= (1u << l);
-    if (!wasFull && c.filledMask == c.fullMask) ++m_srvTableEpoch;  // bind memos must re-resolve onto the mipped SRV
+    c.filledEpoch[l] = m_mainSegmentEpoch;
+    if (!wasFull && c.filledMask == c.fullMask) AdvanceSrvTableEpoch();
     const uint64_t n = s_cn.fetch_add(1) + 1;
     if (n <= 12 || (n % 5000) == 0)
         MCLA_LOG_WARN("RESOLVED-MIPS-COPY #{} parent={:08X} level={}/{} {}x{} filled={:X}/{:X}", n, c.base[0], l, c.levels,
                       uint32_t(sd.Width), sd.Height, c.filledMask, c.fullMask);
+    if (s.lastWriteOrder > c.tex.lastWriteOrder) c.tex.lastWriteOrder = s.lastWriteOrder;
+    return true;
 }
 
-// MD-09: returns the complete mipped host texture for resolved base `gb`, or nullptr (not found / incomplete / disabled).
-// Creation and discovery happen only with a command list (main bind path); worker binds only look up.
-D3D12Backend::ResMipChain* D3D12Backend::ResolvedMipsFind(uint32_t gb, ResolvedTex& b, uint32_t mipAddr, uint32_t mipMax, ID3D12GraphicsCommandList* cl) {
+void D3D12Backend::AuditResolvedBarrier(bool ok, uint32_t key, uint64_t commandOrder, const char* kind) {
+    if (!p0_audit::Global().Enabled(p0_audit::kMaskResolved)) return;
+    p0_audit::P0ResolvedSnapshot snapshot;
+    snapshot.commandOrder = commandOrder;
+    snapshot.candidateKey = snapshot.winnerKey = key;
+    snapshot.candidateKnown = true;
+    snapshot.metadataKnown = true;
+    snapshot.barrierAttempted = true;
+    snapshot.barrierFailure = !ok;
+    snapshot.stagedResult = ok ? "barrier-ok" : "barrier-failed";
+    p0_audit::Global().Emit(p0_audit::kMaskResolved, "RESOLVED", p0_audit::ClassifyResolved(snapshot), {
+        {"commandOrder", std::to_string(commandOrder)}, {"key", p0_audit::Hex(key, 8)},
+        {"barrier", "1"}, {"kind", kind}, {"ok", ok ? "1" : "0"},
+    });
+}
+
+bool D3D12Backend::BarrierBoundResolvedWrite(uint32_t key, uint64_t commandOrder, const char* kind) {
+    if (!ResolvedOrderFixEnabled()) return true;
+    bool bound = false;
+    const auto primary = m_resolved.find(key);
+    if (primary != m_resolved.end() && primary->second.boundSinceFlush) bound = true;
+    const auto alt = m_resolvedAlt.find(key);
+    if (alt != m_resolvedAlt.end())
+        for (const ResolvedTex& texture : alt->second) bound = bound || texture.boundSinceFlush;
+    const auto mip = m_resMips.find(key);
+    if (mip != m_resMips.end() && mip->second.tex.boundSinceFlush) bound = true;
+    if (!bound) return true;
+    bool anyMtPending = false;
+    if (m_mtRecorderCount > 1) {
+        for (uint32_t r = 0; r < m_mtRecorderCount; ++r) {
+            if (m_mtRecorderState[r].drawIssued) {
+                anyMtPending = true;
+                break;
+            }
+        }
+    }
+    if (anyMtPending) {
+        if (!FlushActiveCommandLists()) {
+            AuditResolvedBarrier(false, key, commandOrder, kind);
+            return false;
+        }
+        for (auto& kv : m_resolved) kv.second.boundSinceFlush = false;
+        for (auto& kv : m_resolvedAlt)
+            for (ResolvedTex& texture : kv.second) texture.boundSinceFlush = false;
+        for (auto& kv : m_resMips) kv.second.tex.boundSinceFlush = false;
+    } else {
+        auto primaryMut = m_resolved.find(key);
+        if (primaryMut != m_resolved.end()) primaryMut->second.boundSinceFlush = false;
+        auto altMut = m_resolvedAlt.find(key);
+        if (altMut != m_resolvedAlt.end())
+            for (ResolvedTex& texture : altMut->second) texture.boundSinceFlush = false;
+        auto mipMut = m_resMips.find(key);
+        if (mipMut != m_resMips.end()) mipMut->second.tex.boundSinceFlush = false;
+    }
+    AuditResolvedBarrier(true, key, commandOrder, kind);
+    return true;
+}
+
+D3D12Backend::ResMipChain* D3D12Backend::ResolvedMipsFind(uint32_t gb, ResolvedTex& b, uint32_t mipAddr,
+        uint32_t mipMax, ID3D12GraphicsCommandList* cl, uint64_t drawOrder, uint64_t& pendingOrder) {
     if (!mipAddr || !m_device || !b.res || b.isDepth || b.w == 0 || b.h == 0) return nullptr;
     uint32_t fit = 1;
     for (uint32_t d = std::max(b.w, b.h); d > 1; d >>= 1) ++fit;
@@ -3174,12 +3605,13 @@ D3D12Backend::ResMipChain* D3D12Backend::ResolvedMipsFind(uint32_t gb, ResolvedT
     auto it = m_resMips.find(gb);
     if (it != m_resMips.end()) {
         ResMipChain& o = it->second;
-        if (o.mipAddr != mipAddr || o.levels < levels || o.tex.w != b.w  /* fewer levels requested: reuse the larger chain (r4a: 1300x recreate cycling 2->3->4) */ || o.tex.h != b.h || o.tex.fmt != b.fmt) {
+        if (o.mipAddr != mipAddr || o.levels < levels || o.tex.w != b.w   || o.tex.h != b.h || o.tex.fmt != b.fmt) {
             if (!cl) return nullptr;
+            if (o.tex.boundSinceFlush) return nullptr;
             if (o.tex.srvStagingSlot != UINT32_MAX) ReleaseStagingSrvSlot(o.tex.srvStagingSlot);
             if (o.tex.res) RetireTarget(o.tex.res);
             m_resMips.erase(it);
-            ++m_srvTableEpoch;
+            AdvanceSrvTableEpoch();
             it = m_resMips.end();
         }
     }
@@ -3197,11 +3629,11 @@ D3D12Backend::ResMipChain* D3D12Backend::ResolvedMipsFind(uint32_t gb, ResolvedT
         const auto lc = m_resolvedLastColour.find(base);
         if (lc == m_resolvedLastColour.end()) return nullptr;
         const auto r = m_resolved.find(lc->second);
-        return r == m_resolved.end() ? nullptr : &r->second;
+        return r == m_resolved.end() || !ResolveOrderAccepts(r->second.lastWriteOrder, drawOrder)
+            ? nullptr : &r->second;
     };
     if (cl && !c.created && (c.attempts++ < 8 || (c.attempts & 63u) == 0)) {
-        // Per-level guest base is not derivable from a contiguous-chain formula (measured 1F144000 -> 1F244000/1F284000/1F294000, r3a_90.log),
-        // so find the resolved entry of exactly the level's size at/after mipAddr (level 1) or after the previous level's base.
+
         bool all = true;
         for (uint32_t l = 1; l < c.levels; ++l) {
             if (c.base[l]) continue;
@@ -3223,7 +3655,7 @@ D3D12Backend::ResMipChain* D3D12Backend::ResolvedMipsFind(uint32_t gb, ResolvedT
             d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
             d.Width = uint64_t(b.w) * rs; d.Height = b.h * rs; d.DepthOrArraySize = 1; d.MipLevels = static_cast<UINT16>(c.levels);
             d.Format = b.fmt; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-            for (uint32_t l = 1; l < c.levels; ++l)  // D3D12 mip dims must equal the separately resolved (scaled) level sizes
+            for (uint32_t l = 1; l < c.levels; ++l)
                 if (std::max<UINT64>(1, d.Width >> l) != uint64_t(std::max(1u, b.w >> l)) * rs || std::max<UINT>(1u, d.Height >> l) != std::max(1u, b.h >> l) * rs) c.bad = true;
             D3D12_HEAP_PROPERTIES hp = {};
             hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -3241,16 +3673,19 @@ D3D12Backend::ResMipChain* D3D12Backend::ResolvedMipsFind(uint32_t gb, ResolvedT
     }
     if (!c.created) return nullptr;
     if (cl) {
-        for (uint32_t l = 0; l < c.levels; ++l) {  // initial fill from whatever each level already holds
+        for (uint32_t l = 0; l < c.levels; ++l) {
             if (c.filledMask & (1u << l)) continue;
             ResolvedTex* s = l == 0 ? &b : levelTex(c.base[l]);
-            if (s && s->valid && s->res) ResolvedMipsCopyLevel(c, l, *s, cl);
+            if (s && s->valid && s->res && !ResolvedMipsCopyLevel(c, l, *s, cl, drawOrder)) return nullptr;
         }
     }
-    return c.filledMask == c.fullMask ? &c : nullptr;
+    if (c.filledMask != c.fullMask) return nullptr;
+    if (ResolveOrderAccepts(c.tex.lastWriteOrder, drawOrder)) return &c;
+    if (pendingOrder == 0 || c.tex.lastWriteOrder < pendingOrder)
+        pendingOrder = c.tex.lastWriteOrder;
+    return nullptr;
 }
 
-// Phase 6: Create shader-visible sampler descriptor heap
 bool D3D12Backend::GuestSamplerTableEnabled() {
     static const bool s_on = [] {
         const char* e = std::getenv("MCLA_TEMP_GUEST_SAMPLER");
@@ -3268,9 +3703,7 @@ static D3D12_SAMPLER_DESC NeutralSamplerDesc() {
     neutral.MipLODBias = 0.0f;
     neutral.MaxAnisotropy = 1;
     neutral.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-    // D3D12_SAMPLER_DESC::BorderColor is a FLOAT[4]; the enum
-    // D3D12_STATIC_BORDER_COLOR_* only exists on D3D12_STATIC_SAMPLER_DESC,
-    // which this root signature no longer has.
+
     neutral.BorderColor[0] = 0.0f;
     neutral.BorderColor[1] = 0.0f;
     neutral.BorderColor[2] = 0.0f;
@@ -3295,11 +3728,11 @@ bool D3D12Backend::CreateSamplerHeap() {
     m_samplerDescriptorSize = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
     m_activeSamplerHeapIdx = 0;
     m_samplerHeapSwitched = false;
+    for (uint32_t i = 0; i < kSamplerHeapCount * kMaxSamplerBlocks; ++i) {
+        m_f9S13Desc[i].store(0, std::memory_order_relaxed);
+        m_f9S15Desc[i].store(0, std::memory_order_relaxed);
+    }
 
-    // F-644: slot 0 is the NEUTRAL sampler, not a magic constant. Every
-    // descriptor table must be initialised before the list executes. In table mode
-    // (G0, MCLA_TEMP_GUEST_SAMPLER=1), initialize all 16 entries at offset 0 and start
-    // m_samplerHeapOffset at 16 so every 16-entry block remains properly aligned.
     {
         const D3D12_SAMPLER_DESC neutral = NeutralSamplerDesc();
         const uint32_t neutralCount = GuestSamplerTableEnabled() ? renderer::kShaderSamplerCount : 1u;
@@ -3320,68 +3753,30 @@ bool D3D12Backend::CreateSamplerHeap() {
                 slot.ptr += static_cast<SIZE_T>(i) * m_samplerDescriptorSize;
                 m_device->CreateSampler(&neutral, slot);
             }
+            if (F9GarageT13Enabled() && neutralCount > kF9S13Slot) {
+                m_f9S13Desc[h * kMaxSamplerBlocks].store(
+                    F9S13Pack(kF9S13LayerNeutralBlock, h, 0u, static_cast<uint32_t>(neutral.Filter),
+                              static_cast<uint32_t>(neutral.AddressU), static_cast<uint32_t>(neutral.AddressV)),
+                    std::memory_order_relaxed);
+            }
+            if (ReflShadowEnabled() && neutralCount > kF9S15Slot) {
+                m_f9S15Desc[h * kMaxSamplerBlocks].store(
+                    F9S15Pack(kF9S13LayerNeutralBlock, h, 0u, static_cast<uint32_t>(neutral.Filter),
+                              static_cast<uint32_t>(neutral.AddressU), static_cast<uint32_t>(neutral.AddressV)),
+                    std::memory_order_relaxed);
+            }
             m_samplerHeaps[h].heapOffset = neutralCount;
             m_samplerHeaps[h].blockIndex.clear();
             m_samplerHeaps[h].blocks.fill({});
-            m_samplerHeaps[h].blockIndex.emplace(0, 0);  // key 0 = all-neutral block at base 0
+            m_samplerHeaps[h].blockIndex.emplace(0, 0);
         }
         m_samplerHeapOffset = neutralCount;
         m_guestSamplerIndex.clear();
-        m_guestSamplerBlockIndex = m_samplerHeaps[0].blockIndex;
-        m_samplerBlocks = m_samplerHeaps[0].blocks;
         m_samplerTableGpu = m_samplerHeap->GetGPUDescriptorHandleForHeapStart();
         MCLA_LOG_INFO("D3D12Backend: Created sampler descriptor heap ({} descriptors x {} heaps, {} neutral at 0, tableMode={})",
                       kSamplerHeapSize, kSamplerHeapCount, neutralCount, GuestSamplerTableEnabled() ? 1 : 0);
     }
     return true;
-}
-
-// Phase 6: Get or create sampler descriptor in the shader-visible heap
-D3D12Backend::SamplerDescriptor D3D12Backend::GetOrCreateSamplerDescriptor(const D3D12_SAMPLER_DESC& desc) {
-    SamplerCacheKey key{ desc };
-    auto it = m_samplerDescriptorIndex.find(key);
-    if (it != m_samplerDescriptorIndex.end()) {
-        uint32_t index = it->second;
-        D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = m_samplerHeap->GetCPUDescriptorHandleForHeapStart();
-        cpuHandle.ptr += static_cast<SIZE_T>(index) * m_samplerDescriptorSize;
-        D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle = m_samplerHeap->GetGPUDescriptorHandleForHeapStart();
-        gpuHandle.ptr += static_cast<SIZE_T>(index) * m_samplerDescriptorSize;
-        return { cpuHandle, gpuHandle };
-    }
-
-    // Allocate new descriptor
-    if (m_samplerHeapOffset >= kSamplerHeapSize) {
-        MCLA_LOG_ERROR("D3D12Backend: Sampler descriptor heap exhausted ({} slots)", kSamplerHeapSize);
-        return { {}, {} };
-    }
-
-    uint32_t index = m_samplerHeapOffset++;
-    m_samplerDescriptorIndex.emplace(key, index);
-
-    // Create the sampler in the heap
-    D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = m_samplerHeap->GetCPUDescriptorHandleForHeapStart();
-    cpuHandle.ptr += static_cast<SIZE_T>(index) * m_samplerDescriptorSize;
-    m_device->CreateSampler(&desc, cpuHandle);
-
-    D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle = m_samplerHeap->GetGPUDescriptorHandleForHeapStart();
-    gpuHandle.ptr += static_cast<SIZE_T>(index) * m_samplerDescriptorSize;
-
-    return { cpuHandle, gpuHandle };
-}
-
-// Bind the shader-visible sampler descriptor heap to the command list.
-// D3D12 unbinds previously bound heaps when a new SetDescriptorHeaps call names a
-// different set, so the SRV heap must be named here too or root param 0's SRV
-// table would reference an unbound heap.
-void D3D12Backend::BindSamplerHeap() {
-    if (!m_samplerHeap) return;
-    if (m_srvHeap) {
-        ID3D12DescriptorHeap* heaps[] = { m_srvHeap.Get(), m_samplerHeap.Get() };
-        SetDescriptorHeapsObserved(m_commandList.Get(), 2, heaps);
-    } else {
-        ID3D12DescriptorHeap* heaps[] = { m_samplerHeap.Get() };
-        SetDescriptorHeapsObserved(m_commandList.Get(), 1, heaps);
-    }
 }
 
 void D3D12Backend::SetDescriptorHeapsObserved(ID3D12GraphicsCommandList* cl, UINT count,
@@ -3413,6 +3808,13 @@ void D3D12Backend::SetDescriptorHeapsObserved(ID3D12GraphicsCommandList* cl, UIN
         recorder->descriptorHeapsSet = true;
         recorder->boundSamplerHeap = sampler;
     }
+}
+
+ID3D12DescriptorHeap* D3D12Backend::BoundSamplerHeapForList(ID3D12GraphicsCommandList* cl) const {
+    if (cl == m_commandList.Get()) return m_mainBoundSamplerHeap;
+    for (uint32_t r = 0; r < m_mtRecorderCount; ++r)
+        if (m_mtRecorderState[r].list == cl) return m_mtRecorderState[r].boundSamplerHeap;
+    return nullptr;
 }
 
 void D3D12Backend::AuditSampler(const p0_audit::P0SamplerOwner& owner, ID3D12GraphicsCommandList* cl,
@@ -3468,227 +3870,9 @@ void D3D12Backend::AuditPsoRtv(const p0_audit::P0PsoRtvSnapshot& snapshot, uint3
     }
 }
 
-// Phase 7: Render Graph implementation
-D3D12Backend::RenderGraphBuilder D3D12Backend::CreateRenderGraph() {
-    return RenderGraphBuilder(this);
-}
-
-D3D12Backend::RenderGraphBuilder::PassHandle D3D12Backend::RenderGraphBuilder::AddPass(
-    std::wstring name,
-    std::vector<ResourceAccess> resources,
-    std::function<void(ID3D12GraphicsCommandList*)> execute) {
-    RenderGraphPass pass;
-    pass.name = std::move(name);
-    pass.resources = std::move(resources);
-    pass.execute = std::move(execute);
-    PassHandle handle{ static_cast<uint32_t>(m_backend->m_renderGraphPasses.size()) };
-    m_backend->m_renderGraphPasses.push_back(std::move(pass));
-    return handle;
-}
-
-ID3D12Resource* D3D12Backend::RenderGraphBuilder::GetTransientResource(const TransientResourceDesc& desc) {
-    // Search for existing reusable resource
-    for (auto& entry : m_backend->m_transientResources) {
-        if (!entry.inUse && entry.desc.Width == desc.desc.Width &&
-            entry.desc.Height == desc.desc.Height &&
-            entry.desc.Format == desc.desc.Format &&
-            entry.desc.DepthOrArraySize == desc.desc.DepthOrArraySize &&
-            entry.desc.MipLevels == desc.desc.MipLevels &&
-            entry.desc.SampleDesc.Count == desc.desc.SampleDesc.Count &&
-            entry.desc.Flags == desc.desc.Flags) {
-            entry.inUse = true;
-            entry.lastUsedFrame = m_backend->m_frameIndex;
-            return entry.resource.Get();
-        }
-    }
-
-    // Create new resource
-    D3D12_HEAP_PROPERTIES heapProps = {};
-    heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-
-    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
-    HRESULT hr = m_backend->m_device->CreateCommittedResource(
-        &heapProps, D3D12_HEAP_FLAG_NONE, &desc.desc,
-        D3D12_RESOURCE_STATE_COMMON,
-        &desc.clearValue, IID_PPV_ARGS(&resource));
-
-    if (FAILED(hr)) {
-        MCLA_LOG_ERROR("RenderGraph: Failed to create transient resource '{}', hr=0x{:08X}",
-                     std::string(desc.name.begin(), desc.name.end()).c_str(),
-                     static_cast<uint32_t>(hr));
-        return nullptr;
-    }
-
-    TransientResourceEntry entry;
-    entry.name = desc.name;
-    entry.desc = desc.desc;
-    entry.clearValue = desc.clearValue;
-    entry.resource = resource;
-    entry.lastUsedFrame = m_backend->m_frameIndex;
-    entry.inUse = true;
-
-    m_backend->m_transientResources.push_back(std::move(entry));
-    return m_backend->m_transientResources.back().resource.Get();
-}
-
-bool D3D12Backend::RenderGraphBuilder::Build() {
-    auto& passes = m_backend->m_renderGraphPasses;
-    auto& resources = m_backend->m_transientResources;
-    auto& executionOrder = m_backend->m_renderGraphExecutionOrder;
-
-    // Build dependency graph based on resource access patterns
-    for (uint32_t i = 0; i < passes.size(); ++i) {
-        for (uint32_t j = i + 1; j < passes.size(); ++j) {
-            const auto& passA = passes[i];
-            const auto& passB = passes[j];
-
-            // Check for resource dependencies
-            bool hasDependency = false;
-            for (const auto& resA : passA.resources) {
-                for (const auto& resB : passB.resources) {
-                    if (resA.resource == resB.resource) {
-                        // Same resource accessed - check for write dependency
-                        if (resA.usage == ResourceUsage::Write || resB.usage == ResourceUsage::Write ||
-                            resA.usage == ResourceUsage::ReadWrite || resB.usage == ResourceUsage::ReadWrite) {
-                            hasDependency = true;
-                            break;
-                        }
-                    }
-                }
-                if (hasDependency) break;
-            }
-            if (hasDependency) {
-                passes[i].dependents.push_back(j);
-                passes[j].dependencies.push_back(i);
-            }
-        }
-    }
-
-    // Topological sort (Kahn's algorithm)
-    std::vector<uint32_t> inDegree(passes.size(), 0);
-    for (const auto& pass : passes) {
-        for (uint32_t dep : pass.dependencies) {
-            inDegree[dep]++;
-        }
-    }
-
-    std::queue<uint32_t> q;
-    for (uint32_t i = 0; i < passes.size(); ++i) {
-        if (inDegree[i] == 0) q.push(i);
-    }
-
-    executionOrder.clear();
-    while (!q.empty()) {
-        uint32_t u = q.front();
-        q.pop();
-        executionOrder.push_back(u);
-        for (uint32_t v : passes[u].dependents) {
-            if (--inDegree[v] == 0) {
-                q.push(v);
-            }
-        }
-    }
-
-    if (executionOrder.size() != passes.size()) {
-        MCLA_LOG_ERROR("RenderGraph: Cycle detected in pass dependencies");
-        return false;
-    }
-
-    // Allocate transient resources
-    for (auto& res : resources) {
-        if (!res.inUse) {
-            // Already allocated or will be allocated on first use
-        }
-    }
-
-    m_backend->m_renderGraphBuilt = true;
-    return true;
-}
-
-void D3D12Backend::RenderGraphBuilder::Execute() {
-    if (!m_backend->m_renderGraphBuilt) return;
-
-    auto& passes = m_backend->m_renderGraphPasses;
-    auto& executionOrder = m_backend->m_renderGraphExecutionOrder;
-
-    for (uint32_t idx : executionOrder) {
-        const auto& pass = passes[idx];
-
-        // Emit barriers for resource state transitions
-        std::vector<D3D12_RESOURCE_BARRIER> barriers;
-        for (const auto& res : pass.resources) {
-            if (res.resource) {
-                D3D12_RESOURCE_BARRIER barrier = {};
-                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                barrier.Transition.pResource = res.resource;
-                barrier.Transition.StateBefore = res.beforeState;
-                barrier.Transition.StateAfter = res.afterState;
-                barrier.Transition.Subresource = res.subresource;
-                barriers.push_back(barrier);
-            }
-        }
-        if (!barriers.empty()) {
-            m_backend->m_commandList->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
-        }
-
-        // Execute the pass
-        if (pass.execute) {
-            pass.execute(m_backend->m_commandList.Get());
-        }
-
-        // Emit UAV barriers for resources written
-        std::vector<D3D12_RESOURCE_BARRIER> uavBarriers;
-        for (const auto& res : pass.resources) {
-            if (res.resource && (res.usage == ResourceUsage::Write || res.usage == ResourceUsage::ReadWrite)) {
-                D3D12_RESOURCE_BARRIER uavBarrier = {};
-                uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                uavBarrier.UAV.pResource = res.resource;
-                uavBarriers.push_back(uavBarrier);
-            }
-        }
-        if (!uavBarriers.empty()) {
-            m_backend->m_commandList->ResourceBarrier(static_cast<UINT>(uavBarriers.size()), uavBarriers.data());
-        }
-    }
-
-    // Mark transient resources as no longer in use
-    for (auto& res : m_backend->m_transientResources) {
-        res.inUse = false;
-    }
-}
-
-void D3D12Backend::RenderGraphBuilder::Reset() {
-    m_backend->m_renderGraphPasses.clear();
-    m_backend->m_renderGraphExecutionOrder.clear();
-    m_backend->m_renderGraphBuilt = false;
-    // Note: transient resources are kept for reuse, only marked as not in use
-    for (auto& res : m_backend->m_transientResources) {
-        res.inUse = false;
-    }
-}
-// ============================================================================
-// Phase 4 texture import: plan-driven (F-638)
-// ============================================================================
-//
-// Phase 4 uploads host-linear decoded pixel bytes (already untiled by
-// texture_decode) into a DEFAULT-heap texture and exposes it as a shader-visible
-// SRV. The backend never touches guest memory here.
-//
-// F-638 replaced the old two-case `switch (format) { R8G8B8A8, R8 }` gate with
-// the plan's own nativeDxgiFormat plus a block-format bytes-per-BLOCK table, so
-// the BC1/BC2/BC3/BC4/BC5 forms PlanTextureImport already declares as
-// DirectBlockCopy are importable zero-copy. The gate is now "is the format in
-// the table", and a format that is not is a refusal with a name, never a
-// substituted R8G8B8A8.
-
 bool D3D12Backend::CreateDecodedTexture(const uint8_t* linearPixels, uint32_t width,
                                         uint32_t height, uint32_t dxgiFormat) {
-    // Legacy 4-arg form. tools/validators/texture_import_validator.cpp:379 calls
-    // it with a scalar RGBA payload, so the forwarder synthesises the scalar
-    // plan that PlanTextureImport would have produced and hands it to the
-    // plan-driven path. This is NOT a new format gate: the switch below is the
-    // same two cases as before, so the validator's observable behaviour is
-    // unchanged.
+
     switch (static_cast<DXGI_FORMAT>(dxgiFormat)) {
         case DXGI_FORMAT_R8G8B8A8_UNORM:
         case DXGI_FORMAT_R8_UNORM:
@@ -3702,10 +3886,7 @@ bool D3D12Backend::CreateDecodedTexture(const uint8_t* linearPixels, uint32_t wi
             return false;
     }
     if (!linearPixels || width == 0 || height == 0) {
-        // F-649: this branch used to be a SILENT count bump with no log at all --
-        // the one refusal site in this file that produced neither a marker nor a
-        // reason, which is exactly how a row becomes uncountable by a soak that
-        // only reads lines. Now named and bucketed.
+
         ++g_textureImportRefusalOther;
         ++g_textureImportBackendRefusals[static_cast<uint32_t>(
             TextureBackendRefusal::LegacyBadArgs)];
@@ -3740,12 +3921,25 @@ bool D3D12Backend::CreateDecodedTexture(const uint8_t* linearPixels, uint32_t wi
 }
 
 bool D3D12Backend::AllocateTextureHeapRange(uint64_t size, uint64_t alignment,
-                                            uint32_t& heapIndexOut, uint64_t& offsetOut) {
+                                            uint32_t& heapIndexOut, uint64_t& offsetOut, bool buffers) {
     if (!m_device || size == 0 || size > kTextureHeapMaxPlacedSize) return false;
     if (alignment == 0) alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+    static const bool prefetchTextureHeap = [] {
+        const char* value = std::getenv("MCLA_PREFETCH_TEXTURE_HEAP");
+        return value && value[0] == '1';
+    }();
+    const auto heapDesc = [buffers] {
+        D3D12_HEAP_DESC desc{};
+        desc.SizeInBytes = kTextureHeapSize;
+        desc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        desc.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+        desc.Flags = buffers ? D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+        return desc;
+    };
+    std::vector<TextureHeap>& heaps = buffers ? m_geoHeaps : m_textureHeaps;
     auto tryFind = [&](uint32_t startHeap) -> bool {
-        for (uint32_t hi = startHeap; hi < static_cast<uint32_t>(m_textureHeaps.size()); ++hi) {
-            TextureHeap& heap = m_textureHeaps[hi];
+        for (uint32_t hi = startHeap; hi < static_cast<uint32_t>(heaps.size()); ++hi) {
+            TextureHeap& heap = heaps[hi];
             for (auto it = heap.freeRanges.begin(); it != heap.freeRanges.end(); ++it) {
                 const uint64_t rangeStart = it->first;
                 const uint64_t rangeEnd = rangeStart + it->second;
@@ -3754,12 +3948,32 @@ bool D3D12Backend::AllocateTextureHeapRange(uint64_t size, uint64_t alignment,
                     const uint64_t prefix = aligned - rangeStart;
                     const uint64_t suffix = rangeEnd - (aligned + size);
                     const uint64_t suffixStart = aligned + size;
-                    heap.freeRanges.erase(it);
-                    if (prefix > 0) heap.freeRanges.emplace(rangeStart, prefix);
-                    if (suffix > 0) heap.freeRanges.emplace(suffixStart, suffix);
+                    if (prefix > 0) {
+                        it->second = prefix;
+                        if (suffix > 0) heap.freeRanges.emplace_hint(std::next(it), suffixStart, suffix);
+                    } else if (suffix > 0) {
+                        const auto after = std::next(it);
+                        auto remainder = heap.freeRanges.extract(it);
+                        remainder.key() = suffixStart;
+                        remainder.mapped() = suffix;
+                        heap.freeRanges.insert(after, std::move(remainder));
+                    } else {
+                        heap.freeRanges.erase(it);
+                    }
                     heap.used += size;
-                    heapIndexOut = hi;
+                    heapIndexOut = buffers ? (hi | kGeoHeapBit) : hi;
                     offsetOut = aligned;
+                    if (prefetchTextureHeap && !buffers && !m_pendingTextureHeap.valid() &&
+                        hi + 1 == heaps.size() && heap.used >= kTextureHeapSize - kTextureHeapMaxPlacedSize) {
+                        try {
+                            m_pendingTextureHeap = std::async(std::launch::async, [device = m_device, desc = heapDesc()] {
+                                Microsoft::WRL::ComPtr<ID3D12Heap> heap;
+                                if (FAILED(device->CreateHeap(&desc, IID_PPV_ARGS(&heap)))) heap.Reset();
+                                return heap;
+                            });
+                        } catch (const std::system_error&) {
+                        }
+                    }
                     return true;
                 }
             }
@@ -3772,13 +3986,19 @@ bool D3D12Backend::AllocateTextureHeapRange(uint64_t size, uint64_t alignment,
         if (tryFind(0)) return true;
     }
     if (size > kTextureHeapSize || alignment > kTextureHeapSize) return false;
-    D3D12_HEAP_DESC hd = {};
-    hd.SizeInBytes = kTextureHeapSize;
-    hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
-    hd.Alignment = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
     TextureHeap nh;
-    const HRESULT hr = m_device->CreateHeap(&hd, IID_PPV_ARGS(&nh.heap));
+    const bool traceHeap = !buffers && g_dcFrameEnabled && TempPerfStagesEnabled();
+    const bool prefetchReady = !buffers && m_pendingTextureHeap.valid() &&
+        m_pendingTextureHeap.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
+    if (prefetchReady) nh.heap = m_pendingTextureHeap.get();
+    const bool usedPrefetch = nh.heap != nullptr;
+    HRESULT hr = S_OK;
+    if (!nh.heap) {
+        const D3D12_HEAP_DESC hd = heapDesc();
+        const auto heapStart = traceHeap ? DcNowNs() : 0;
+        hr = m_device->CreateHeap(&hd, IID_PPV_ARGS(&nh.heap));
+        if (traceHeap) BindFrameCharge(BindPhase::HeapCreate, DcNowNs() - heapStart);
+    }
     if (FAILED(hr) || !nh.heap) {
         static bool s_logged = false;
         if (!s_logged) {
@@ -3790,14 +4010,17 @@ bool D3D12Backend::AllocateTextureHeapRange(uint64_t size, uint64_t alignment,
         return false;
     }
     nh.freeRanges.emplace(0, kTextureHeapSize);
-    const uint32_t newIdx = static_cast<uint32_t>(m_textureHeaps.size());
-    m_textureHeaps.push_back(std::move(nh));
+    if (traceHeap) MCLA_LOG_ERROR("TEX-PLACED-HEAP count={} prefetched={}", heaps.size() + 1, usedPrefetch);
+    const uint32_t newIdx = static_cast<uint32_t>(heaps.size());
+    heaps.push_back(std::move(nh));
     return tryFind(newIdx);
 }
 
 void D3D12Backend::FreeTextureHeapRange(uint32_t heapIndex, uint64_t offset, uint64_t size) {
-    if (heapIndex >= m_textureHeaps.size() || size == 0) return;
-    TextureHeap& heap = m_textureHeaps[heapIndex];
+    std::vector<TextureHeap>& heaps = (heapIndex & kGeoHeapBit) ? m_geoHeaps : m_textureHeaps;
+    heapIndex &= ~kGeoHeapBit;
+    if (heapIndex >= heaps.size() || size == 0) return;
+    TextureHeap& heap = heaps[heapIndex];
     heap.used = (heap.used >= size) ? (heap.used - size) : 0;
     auto [it, inserted] = heap.freeRanges.emplace(offset, size);
     if (!inserted) {
@@ -3820,12 +4043,17 @@ void D3D12Backend::FreeTextureHeapRange(uint32_t heapIndex, uint64_t offset, uin
 bool D3D12Backend::AllocateTexUploadSlice(uint64_t totalBytes, ID3D12Resource*& outResource,
                                           uint8_t*& outCpuPtr, uint64_t& outOffset) {
     if (!m_device || totalBytes == 0) return false;
-    const uint64_t done = m_fence ? m_fence->GetCompletedValue() : 0;
+    uint64_t done = 0;
+    bool haveFenceValue = false;
     auto tryChunks = [&]() -> bool {
         for (auto& chunk : m_texUploadChunks) {
             if (!chunk.buffer || !chunk.mapped) continue;
-            if (!chunk.inCurrentFrame && chunk.fenceValue <= done) {
-                chunk.used = 0;
+            if (!chunk.inCurrentFrame) {
+                if (!haveFenceValue) {
+                    done = m_fence ? m_fence->GetCompletedValue() : 0;
+                    haveFenceValue = true;
+                }
+                if (chunk.fenceValue <= done) chunk.used = 0;
             }
             const uint64_t aligned = (chunk.used + (D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1)) &
                                      ~uint64_t(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1);
@@ -3842,13 +4070,35 @@ bool D3D12Backend::AllocateTexUploadSlice(uint64_t totalBytes, ID3D12Resource*& 
     };
     if (tryChunks()) return true;
 
-    constexpr uint64_t kDefaultChunkBytes = UINT64_C(16) << 20;
-    const uint64_t cap = std::max(kDefaultChunkBytes, totalBytes);
+    static const bool growUploadChunks = [] {
+        const char* value = std::getenv("MCLA_TEX_UPLOAD_GROW_CHUNKS");
+        return value && value[0] == '1';
+    }();
+    const uint64_t normalCapacity = std::max(kTexUploadChunkBytes, totalBytes);
+    uint64_t capacity = normalCapacity;
+    if (growUploadChunks) {
+        const size_t steps = 1 + std::min<size_t>(m_texUploadChunks.size(), 2);
+        capacity = std::max(normalCapacity, kTexUploadChunkBytes * steps);
+    }
+    if (!AddTexUploadChunk(capacity) &&
+        (capacity == normalCapacity || !AddTexUploadChunk(normalCapacity))) return false;
+    auto& chunk = m_texUploadChunks.back();
+    chunk.used = totalBytes;
+    chunk.inCurrentFrame = true;
+    outResource = chunk.buffer.Get();
+    outCpuPtr = chunk.mapped;
+    outOffset = 0;
+    return true;
+}
+
+bool D3D12Backend::AddTexUploadChunk(uint64_t capacity) {
+    const bool trace = g_dcFrameEnabled && TempPerfStagesEnabled();
+    const auto start = trace ? DcNowNs() : 0;
     D3D12_HEAP_PROPERTIES upProps = {};
     upProps.Type = D3D12_HEAP_TYPE_UPLOAD;
     D3D12_RESOURCE_DESC bufDesc = {};
     bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bufDesc.Width = cap;
+    bufDesc.Width = capacity;
     bufDesc.Height = 1;
     bufDesc.DepthOrArraySize = 1;
     bufDesc.MipLevels = 1;
@@ -3856,7 +4106,7 @@ bool D3D12Backend::AllocateTexUploadSlice(uint64_t totalBytes, ID3D12Resource*& 
     bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
 
     TexUploadChunk nc;
-    nc.capacity = cap;
+    nc.capacity = capacity;
     HRESULT hr = m_device->CreateCommittedResource(
         &upProps, D3D12_HEAP_FLAG_NONE, &bufDesc,
         D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&nc.buffer));
@@ -3865,12 +4115,11 @@ bool D3D12Backend::AllocateTexUploadSlice(uint64_t totalBytes, ID3D12Resource*& 
     hr = nc.buffer->Map(0, nullptr, &mapped);
     if (FAILED(hr) || !mapped) return false;
     nc.mapped = static_cast<uint8_t*>(mapped);
-    nc.used = totalBytes;
-    nc.inCurrentFrame = true;
-    outResource = nc.buffer.Get();
-    outCpuPtr = nc.mapped;
-    outOffset = 0;
     m_texUploadChunks.push_back(std::move(nc));
+    if (trace) {
+        MCLA_LOG_ERROR("TEX-UPLOAD-CHUNK count={} bytes={} init={} createMapUs={}",
+                       m_texUploadChunks.size(), capacity, !m_initialized, (DcNowNs() - start) / 1000);
+    }
     return true;
 }
 
@@ -3886,15 +4135,6 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
 
     const native::TextureImportPlan& plan = *desc.plan;
 
-    // --- Gate 0 (F-649): THE MARKER. `TEX-IMPORT` did not exist as a source
-    // literal before this line, so its absence in every historical soak measured
-    // the absence of a log call and nothing else. It is placed BEFORE Gate 1 and
-    // OUTSIDE the refusal branch so it fires on every plan -- accepted or
-    // refused -- because a refusal that does not print is a refusal nobody
-    // learns from, and "plans attempted" is the row that distinguishes "the
-    // title never reached the import path" from "it reached it and every plan
-    // died here". The counter is bumped unconditionally; the house bound
-    // (n <= kRefuseLogFirst || n % kRefuseLogEvery == 0) gates the TEXT only.
     const uint64_t planNo = ++g_textureImportPlans;
     if (ShouldLogRefusal(planNo)) {
         MCLA_LOG_INFO("TEX-IMPORT #{} fmt={} {} dxgi={} mode={} {}x{} mips={} blockB={} ok={} "
@@ -3906,10 +4146,6 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
                       native::TextureRefusalName(plan.refusal), desc.srvSlot);
     }
 
-    // --- Gate 1: the plan itself. A plan with ok == false carries a named
-    // refusal; it is logged by that name and counted in its own bucket, so a
-    // soak can attribute every missing texture to a reason instead of noticing
-    // "the texture is black" much later.
     if (!plan.ok) {
         const uint64_t n = ++g_textureImportRefusals[static_cast<uint32_t>(plan.refusal)];
         if (ShouldLogRefusal(n)) {
@@ -3921,20 +4157,6 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
         return false;
     }
 
-    // --- Gate 2: can THIS backend carry the payload's REAL post-expansion
-    // format? F-900 HIGH-3 HALF 2: for CpuExpand plans the payload that
-    // reaches the copy is in importDxgiFormat (RGBA8/R8 after
-    // ExpandTextureToImportBytes), NOT nativeDxgiFormat (the BC form) -- using
-    // native here built a BC3 resource, sized the footprint from BC3, and then
-    // copied RGBA8 bytes under a BC3 source pitch (first 1024 of 4096 B), while
-    // the cache-hit SRV was created with key.importDxgiFormat over that same BC3
-    // resource = an illegal RGBA8-over-BC3 view (undefined behaviour; debug layer
-    // was off, so nothing named it). For DirectBlockCopy/ScalarCopy plans
-    // importDxgiFormat == native, so those paths are byte-identical; behaviour
-    // changes only for CpuExpand (18/19/20/51/52/53 -> RGBA8, 58/59 -> R8).
-    // FindHostFormat returning nullptr is the "no table row" refusal. It is
-    // deliberately not a fallback: sampling a payload under a format it was not
-    // produced in is a different image, not a blurrier one.
     const DXGI_FORMAT format = static_cast<DXGI_FORMAT>(
         plan.importDxgiFormat ? plan.importDxgiFormat : plan.nativeDxgiFormat);
     const HostFormatFootprint* fp = FindHostFormat(format);
@@ -3960,15 +4182,7 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
         return false;
     }
 
-    // --- Gate 3: the mip chain. Three mutually exclusive shapes, and the
-    // caller must say which: one uploaded level, N uploaded levels, or N levels
-    // derived by the mipgen PSO. A caller that supplies neither a payload per
-    // level nor generateMipChain is refused rather than given MipLevels = 1
-    // with the guest's level count silently discarded.
-    static const bool s_noCpuExpandMips = [] {
-        const char* e = std::getenv("MCLA_NO_CPUEXPAND_MIPS");
-        return e && e[0] == '1';
-    }();
+    static const bool s_noCpuExpandMips = MclaEnvFlagOn("MCLA_NO_CPUEXPAND_MIPS");
     const bool clampCpuExpandMips =
         (plan.mode == native::TextureUploadMode::CpuExpand && desc.mipCount > 1 && s_noCpuExpandMips);
     const uint32_t mipCount = clampCpuExpandMips ? 1u : desc.mipCount;
@@ -3989,9 +4203,7 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
         return false;
     }
     if (mipCount > 1) {
-        // Mip N's texel extent is max(1, extent >> N); D3D12 requires the full
-        // chain down to 1x1, so a chain that stops short of it is refused here
-        // rather than left as undefined subresource content.
+
         for (uint32_t i = 0; i < mipCount; ++i) {
             if (!desc.mipPayloads[i] || desc.mipBytes[i] == 0) {
                 ++g_textureImportRefusalOther;
@@ -4020,19 +4232,6 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
         return false;
     }
 
-    // --- CpuExpand: the payload is not the import form yet.
-    //
-    // texture_decode.h:398-406 makes this the CPU twin of Xenia's load shaders
-    // and REFUSES a ragged payload rather than partially writing, so the check is
-    // one call. The output lands in a member scratch buffer so the draw path
-    // does not allocate per texture.
-    //
-    // F-914 tofu Fix 1: SKIPPED when the caller already handed post-expand
-    // bytes (desc.payloadAlreadyExpanded, set by BindGuestTextures' MISS path
-    // -- those bytes are the very buffer the content hash, halo fix and
-    // testpat ran on, so hash and upload finally agree). Re-expanding them
-    // would alias m_importScratch against itself (F-900, :2541-2548) and
-    // upload zeros under a cache key that claims real pixels.
     const uint8_t* level0 = desc.mipPayloads[0];
     uint32_t level0Bytes = desc.mipBytes[0];
     uint32_t mipExpandedOff[native::kTextureMaxMips] = {};
@@ -4055,9 +4254,7 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
             level0 = m_importScratch.data();
             level0Bytes = static_cast<uint32_t>(m_importScratch.size());
         }
-        // Multi-mip CpuExpand (#15): expand levels 1..mipCount-1 into m_importMipScratch, leaving
-        // m_importScratch intact (desc.payloadAlreadyExpanded aliases m_importScratch for level 0)
-        // and cropping sub-block/NPOT mips (e.g. 2x2/1x1) from expanded block width to mipW.
+
         if (mipCount > 1 && !desc.generateMipChain) {
             m_importMipScratch.clear();
             for (uint32_t i = 1; i < mipCount; ++i) {
@@ -4069,7 +4266,9 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
                 mipPlan.linearByteSize = static_cast<uint32_t>(
                     uint64_t(mipPlan.blocksX) * mipPlan.blocksY * plan.blockBytes * mipPlan.arraySize);
                 native::TextureRefusal expandRefusal = native::TextureRefusal::None;
-                if (!native::ExpandTextureToImportBytes(mipPlan, desc.mipPayloads[i], desc.mipBytes[i],
+                if (desc.expMipPayloads[i]) {
+                    m_importMipLevelTmp.assign(desc.expMipPayloads[i], desc.expMipPayloads[i] + desc.expMipBytes[i]);
+                } else if (!native::ExpandTextureToImportBytes(mipPlan, desc.mipPayloads[i], desc.mipBytes[i],
                                                         m_importMipLevelTmp, &expandRefusal)) {
                     const uint64_t n = ++g_textureImportRefusals[static_cast<uint32_t>(expandRefusal)];
                     if (ShouldLogRefusal(n)) {
@@ -4120,7 +4319,6 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
         return false;
     }
 
-    // --- Resource creation.
     D3D12_HEAP_PROPERTIES defProps = {};
     defProps.Type = D3D12_HEAP_TYPE_DEFAULT;
     defProps.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
@@ -4134,8 +4332,7 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
     texDesc.MipLevels = mipCount;
     texDesc.SampleDesc.Count = 1;
     texDesc.Format = format;
-    // RGBA8/BC1-3 are created TYPELESS so each bind can view them UNORM or _SRGB (Xenos gamma
-    // fetch sign, docs/AUDIT_GAMMA_SRGB.md 3A). A generated mip chain keeps the typed format (UAV).
+
     if (!desc.generateMipChain) {
         switch (format) {
             case DXGI_FORMAT_R8G8B8A8_UNORM: texDesc.Format = DXGI_FORMAT_R8G8B8A8_TYPELESS; break;
@@ -4146,21 +4343,35 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
         }
     }
     texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-    // F-641: the UAV flag is the contract GenerateMipmaps checks at
-    // :1389 (texture_decode's own note and the old code agreed: CreateDecoded-
-    // Texture set MipLevels = 1 with NO UAV flag, then GenerateMipmaps errored
-    // "lacks ALLOW_UNORDERED_ACCESS" for the same resource). Now the flag and
-    // the mip count are decided by the same `desc`, so the two can no longer
-    // disagree: a single-mip texture is created WITHOUT the flag and must not be
-    // followed by GenerateMipmaps; a generated chain is created WITH it.
+
     if (desc.generateMipChain) {
         texDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     }
 
-    static const bool s_noPlacedTex = [] {
-        const char* e = std::getenv("MCLA_NO_PLACED_TEX");
-        return e && e[0] == '1';
+    static const bool s_noPlacedTex = MclaEnvFlagOn("MCLA_NO_PLACED_TEX");
+
+    static const bool s_cacheTextureUploadLayouts = [] {
+        const char* value = std::getenv("MCLA_TEXTURE_UPLOAD_LAYOUT_CACHE");
+        return value && value[0] == '1';
     }();
+    TextureUploadLayout* layout = nullptr;
+    if (s_cacheTextureUploadLayouts) {
+        const uint64_t layoutKey = uint64_t(desc.width) * 0x9E3779B185EBCA87ull ^
+                                   uint64_t(desc.height) * 0xC2B2AE3D27D4EB4Full ^
+                                   uint64_t(texDesc.Format) * 0x165667B19E3779F9ull ^
+                                   uint64_t(mipCount) * 0x85EBCA77C2B2AE63ull ^ texDesc.Flags;
+        layout = &m_textureUploadLayouts[(layoutKey ^ (layoutKey >> 32)) % m_textureUploadLayouts.size()];
+        if (layout->width != desc.width || layout->height != desc.height ||
+            layout->format != texDesc.Format || layout->mipCount != mipCount || layout->flags != texDesc.Flags) {
+            layout->width = desc.width;
+            layout->height = desc.height;
+            layout->format = texDesc.Format;
+            layout->mipCount = mipCount;
+            layout->flags = texDesc.Flags;
+            layout->allocation = {};
+            layout->bytes = 0;
+        }
+    }
 
     Microsoft::WRL::ComPtr<ID3D12Resource> texture;
     uint32_t placedHeapIndex = UINT32_MAX;
@@ -4168,15 +4379,26 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
     uint64_t placedHeapSize = 0;
     HRESULT hr = E_FAIL;
 
+    const bool traceImport = g_dcFrameEnabled && TempPerfStagesEnabled();
+    const int64_t resourceStart = traceImport ? DcNowNs() : 0;
     if (!s_noPlacedTex) {
-        const D3D12_RESOURCE_ALLOCATION_INFO allocInfo =
-            m_device->GetResourceAllocationInfo(0, 1, &texDesc);
-        if (allocInfo.SizeInBytes > 0 && allocInfo.SizeInBytes <= kTextureHeapMaxPlacedSize &&
-            AllocateTextureHeapRange(allocInfo.SizeInBytes, allocInfo.Alignment,
-                                     placedHeapIndex, placedHeapOffset)) {
+        D3D12_RESOURCE_ALLOCATION_INFO allocInfo = layout ? layout->allocation : D3D12_RESOURCE_ALLOCATION_INFO{};
+        if (allocInfo.SizeInBytes == 0) {
+            const auto infoStart = traceImport ? DcNowNs() : 0;
+            allocInfo = m_device->GetResourceAllocationInfo(0, 1, &texDesc);
+            if (traceImport) BindFrameCharge(BindPhase::AllocationInfo, DcNowNs() - infoStart);
+            if (layout) layout->allocation = allocInfo;
+        }
+        const auto rangeStart = traceImport ? DcNowNs() : 0;
+        const bool hasRange = allocInfo.SizeInBytes > 0 && allocInfo.SizeInBytes <= kTextureHeapMaxPlacedSize &&
+            AllocateTextureHeapRange(allocInfo.SizeInBytes, allocInfo.Alignment, placedHeapIndex, placedHeapOffset);
+        if (traceImport) BindFrameCharge(BindPhase::HeapRange, DcNowNs() - rangeStart);
+        if (hasRange) {
+            const auto placedStart = traceImport ? DcNowNs() : 0;
             hr = m_device->CreatePlacedResource(
                 m_textureHeaps[placedHeapIndex].heap.Get(), placedHeapOffset,
                 &texDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture));
+            if (traceImport) BindFrameCharge(BindPhase::PlacedTexture, DcNowNs() - placedStart);
             if (FAILED(hr) || !texture) {
                 FreeTextureHeapRange(placedHeapIndex, placedHeapOffset, allocInfo.SizeInBytes);
                 placedHeapIndex = UINT32_MAX;
@@ -4188,21 +4410,17 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
     }
 
     if (!texture) {
+        const auto committedStart = traceImport ? DcNowNs() : 0;
         hr = m_device->CreateCommittedResource(
             &defProps, D3D12_HEAP_FLAG_NONE, &texDesc, D3D12_RESOURCE_STATE_COPY_DEST,
             nullptr, IID_PPV_ARGS(&texture));
+        if (traceImport) BindFrameCharge(BindPhase::CommittedTexture, DcNowNs() - committedStart);
     }
+    const int64_t uploadStart = traceImport ? DcNowNs() : 0;
+    if (traceImport) BindFrameCharge(BindPhase::TextureResource, uploadStart - resourceStart);
     if (FAILED(hr) || !texture) {
         ++g_textureImportRefusalOther;
-        // F-900: ONE-SHOT DEVICE-REMOVED REASON PROBE. The first failure in
-        // build/g961.log was hr=0x887A0005 thrown from inside this call
-        // (CreateDecodedTexture+0x8D6 <- BindGuestTextures+0xF22), and NVIDIA
-        // drivers are known to report DXGI_ERROR_DEVICE_REMOVED from creation
-        // APIs as a generic creation-failure code -- GetDeviceRemovedReason
-        // distinguishes "the device really died" (S_OK would be impossible) from
-        // "a creation path failed while reporting 0x887A0005". S_OK here proves
-        // the device was never removed. Nothing in src/ called this before
-        // (grep: 0 hits), so no soak could tell the two apart.
+
         static bool s_removedReasonLogged = false;
         if (!s_removedReasonLogged) {
             s_removedReasonLogged = true;
@@ -4231,16 +4449,25 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
         }
     };
 
-    // F-900: RECORD THE TRACKED STATE AT CREATION. The resource is created in
-    // COPY_DEST (the CreateCommittedResource initial state above), but the
-    // tracker had no entry for it, so TrackedState() returned COMMON for this
-    // "untracked" resource and the post-copy barrier emitted
-    // COMMON -> PIXEL_SHADER_RESOURCE on a resource the driver actually held in
-    // COPY_DEST -- a spec violation (the comment at the barrier site asserting
-    // "Common is what CreateCommittedResource left it in" is false for this
-    // path; the debug layer was off in g961/g962, so it never said so).
     SetTrackedState(texture.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                     D3D12_RESOURCE_STATE_COPY_DEST);
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[native::kTextureMaxMips] = {};
+    const UINT numFootprints = desc.generateMipChain ? 1u : mipCount;
+    const bool layoutHit = layout && layout->bytes != 0 && layout->bytes != UINT64_MAX;
+    UINT64 totalBytes = 0;
+    if (layoutHit) {
+        totalBytes = layout->bytes;
+        std::copy_n(layout->footprints, numFootprints, footprints);
+    } else {
+        m_device->GetCopyableFootprints(&texDesc, 0, numFootprints, 0, footprints,
+                                        nullptr, nullptr, &totalBytes);
+        if (layout && totalBytes != 0 && totalBytes != UINT64_MAX) {
+            layout->bytes = totalBytes;
+            std::copy_n(footprints, numFootprints, layout->footprints);
+        }
+    }
+    if (traceImport) (layoutHit ? g_uploadLayoutHits : g_uploadLayoutMisses).fetch_add(1, std::memory_order_relaxed);
 
     if (!m_inFrame) {
         if (!BeginFrame()) {
@@ -4249,46 +4476,15 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
         }
     }
 
-    // --- Upload. One staging buffer for the whole chain, laid out by
-    // GetCopyableFootprints per subresource, so the destination row pitch comes
-    // from the driver and only the SOURCE pitch has to be derived from the
-    // format. For a 4x4 block format that is
-    // blocksX * bytesPerBlock, not width * bytesPerBlock -- the distinction the
-    // old bytesPerPixel = 4-per-texel assumption could not express.
-    //
-    // GetCopyableFootprints needs the destination buffer's SIZE to place the
-    // layouts, so it is called twice: once with no layouts to learn the total,
-    // then again with a base of 0 so Footprint.Offset is a byte offset into that
-    // same buffer and can be used directly as the per-level staging offset. (The
-    // old code asked for one footprint of one subresource and threw the rest
-    // away, which is why there was no way to express a chain at all.)
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprints[native::kTextureMaxMips] = {};
-    UINT64 totalBytes = 0;
-    const UINT numFootprints = desc.generateMipChain ? 1u : mipCount;
-    {
-        UINT rows = 0;
-        UINT64 rowSize = 0;
-        m_device->GetCopyableFootprints(&texDesc, 0, numFootprints, 0, nullptr, nullptr,
-                                        &rowSize, &totalBytes);
-    }
-    if (totalBytes == 0) {
+    if (totalBytes == 0 || totalBytes == UINT64_MAX) {
         releaseUnusedPlaced();
         ++g_textureImportRefusalOther;
-        MCLA_LOG_ERROR("D3D12Backend: texture import refused: GetCopyableFootprints returned 0 "
+        MCLA_LOG_ERROR("D3D12Backend: texture import refused: GetCopyableFootprints returned {} "
                        "bytes for {}x{} mips={}",
-                       desc.width, desc.height, numFootprints);
-        // 2026-10-02: second `m_inFrame` leak, same shape as the draw body's.
-        // BeginFrame() was called at :1522 and set the latch; this return is
-        // before anything is presented, so the frame is dropped and released.
-        // Without this the texture-import refusal wedges every later frame.
+                       totalBytes, desc.width, desc.height, numFootprints);
+
         AbandonFrame("texture-import:zero-footprint");
         return false;
-    }
-    {
-        UINT rows = 0;
-        UINT64 rowSize = 0;
-        m_device->GetCopyableFootprints(&texDesc, 0, numFootprints, 0, footprints, &rows,
-                                        &rowSize, &totalBytes);
     }
 
     Microsoft::WRL::ComPtr<ID3D12Resource> staging;
@@ -4296,7 +4492,7 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
     uint8_t* uploadCpuBase = nullptr;
     uint64_t uploadSliceOffset = 0;
     if (!s_noPlacedTex && AllocateTexUploadSlice(totalBytes, uploadRes, uploadCpuBase, uploadSliceOffset)) {
-        // Reused pooled upload staging slice; no bespoke CreateCommittedResource / Map / Unmap.
+
     } else {
         D3D12_HEAP_PROPERTIES upProps = {};
         upProps.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -4337,7 +4533,13 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
         uploadSliceOffset = 0;
     }
 
+    const int64_t fillStart = traceImport ? DcNowNs() : 0;
+    if (traceImport) BindFrameCharge(BindPhase::UploadSetup, fillStart - uploadStart);
     uint64_t copyLevels = 0;
+    const bool bcVerify = BcVerifyOn() && plan.mode == native::TextureUploadMode::DirectBlockCopy &&
+                          native::BcUploadsNatively(plan.xenosFormat, desc.width, desc.height) &&
+                          g_bcVerifyStarted[plan.xenosFormat & 63u].fetch_add(1, std::memory_order_relaxed) < BcVerifyLimit();
+    bool bcVerifyGood = true;
     if (!desc.generateMipChain) {
         for (uint32_t i = 0; i < mipCount; ++i) {
             const uint32_t mipW = std::max<uint32_t>(1, desc.width >> i);
@@ -4362,9 +4564,7 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
                 src = m_importMipScratch.data() + mipExpandedOff[i];
                 srcBytes = mipExpandedBytes[i];
             }
-            // A short payload is refused, not clipped: copying only the rows
-            // that happen to be present would upload a half-texture and leave
-            // the rest as whatever the heap contained.
+
             const uint64_t need = (blocksY > 0 && srcRowStride > srcPitch)
                 ? ((static_cast<uint64_t>(blocksY - 1u) * srcRowStride) + srcPitch)
                 : (srcPitch * blocksY);
@@ -4381,18 +4581,14 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
             }
             uint8_t* dst = uploadCpuBase + footprints[i].Offset;
             const UINT64 dstPitch = footprints[i].Footprint.RowPitch;
-            // TEMP DIAGNOSTIC (F-900): is the payload actually non-zero? If the
-            // full-screen quad samples a texture of zeros, oC0 = 0*coord = 0 and
-            // the draws paint BLACK over the (navy) clear -- indistinguishable
-            // from "clear never executed" in the readback. Count nonzero dwords
-            // of the source bytes this upload is about to stage.
-            {
+
+            static uint32_t s_payloadDiag = 0;
+            const uint32_t pd = ++s_payloadDiag;
+            if ((pd <= 6 || (pd % 200) == 0) && spdlog::should_log(spdlog::level::info)) {
                 uint32_t nonzero = 0, dwords = srcBytes / 4;
                 const uint32_t* sp = reinterpret_cast<const uint32_t*>(src);
                 for (uint32_t w = 0; w < dwords; ++w) if (sp[w] != 0) ++nonzero;
-                static uint32_t s_payloadDiag = 0;
-                const uint32_t pd = ++s_payloadDiag;
-                if (pd <= 6 || (pd % 200) == 0) {
+                {
                     MCLA_LOG_INFO("PAYLOAD-CONTENT #{} {}x{} fmt={} bytes={} "
                                   "nonzeroDwords={}/{} first32={:08X} {:08X} "
                                   "{:08X} {:08X}",
@@ -4403,9 +4599,7 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
                                   dwords > 1 ? sp[1] : 0u,
                                   dwords > 2 ? sp[2] : 0u,
                                   dwords > 3 ? sp[3] : 0u);
-                    // F-900: row map of non-zero texels (which rows have content?).
-                    // Quad UVs cluster at v 0.03-0.16 (rows ~8-41 of 256); if the
-                    // content lives elsewhere the UVs are systematically wrong.
+
                     if (desc.width == 256 && desc.height == 256 && dwords == 65536) {
                         char bands[9] = {};
                         for (int b = 0; b < 8; ++b) {
@@ -4422,9 +4616,7 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
                         MCLA_LOG_INFO("PAYLOAD-ROWMAP #{} 256x256 bands32={} "
                                       "(each char = 32 rows, X=has-nonzero)",
                                       pd, bands);
-                        // TEMP F-900 GRID16 (remove with ROWMAP after UV/content
-                        // overlap is settled): 16x16 cells, X=cell has nonzero.
-                        // Distinguishes "top rows filled" from "small rect filled".
+
                         for (int gy = 0; gy < 16; ++gy) {
                             char row[17] = {};
                             for (int gx = 0; gx < 16; ++gx) {
@@ -4447,23 +4639,24 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
                             src + static_cast<size_t>(y) * srcRowStride,
                             static_cast<size_t>(srcPitch));
             }
-            // D3D12_PLACED_SUBRESOURCE_FOOTPRINT has no TotalBytes field
-            // (d3d12.h: Offset + D3D12_SUBRESOURCE_FOOTPRINT{Format,Width,Height,
-            // Depth,RowPitch}), so the level's byte extent is RowPitch * Height.
-            // For a 2D texture that is exactly the block-row pitch times the
-            // block-row count, which is what blocksY is.
+            if (bcVerify)
+                bcVerifyGood &= BcVerifyLevel(plan, i, mipW, mipH, blocksX, blocksY, srcPitch, src, srcBytes,
+                                              dst, dstPitch, footprints[i].Footprint.Format);
+
             ++copyLevels;
         }
     }
+    if (bcVerify) {
+        const uint64_t vt = g_bcVerifyTex.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (vt <= 4u || (vt % 32u) == 0u || !bcVerifyGood)
+            MCLA_LOG_ERROR("BC-VERIFY textures={} levels={} badLevels={} badTexels={} last fmt={} {}x{} mips={} ok={}",
+                           vt, g_bcVerifyLevels.load(), g_bcVerifyBadLevels.load(), g_bcVerifyBadTexels.load(),
+                           plan.xenosFormat, desc.width, desc.height, mipCount, bcVerifyGood ? 1 : 0);
+    }
     if (staging) staging->Unmap(0, nullptr);
 
-    // --- Copies, with a PER-SUBRESOURCE transition on the way in.
-    //
-    // F-641: the old code emitted one COPY_DEST->PIXEL_SHADER_RESOURCE barrier
-    // on ALL_SUBRESOURCES after a single mip-0 copy, which is only correct for a
-    // one-mip texture. With a real chain each level is transitioned on its own,
-    // from the state the tracker holds for that subresource (COMMON for a fresh
-    // resource, which is what CreateCommittedResource actually left it in).
+    const int64_t copyStart = traceImport ? DcNowNs() : 0;
+    if (traceImport) BindFrameCharge(BindPhase::UploadFill, copyStart - fillStart);
     for (uint32_t i = 0; i < copyLevels; ++i) {
         D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
         dstLoc.pResource = texture.Get();
@@ -4479,16 +4672,12 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
 
     TEMP_RMCHK("import-post-copy");
     if (copyLevels == mipCount && mipCount > 0) {
-        for (uint32_t i = 0; i < mipCount; ++i) {
-            TransitionResource(texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, i, cl);
-        }
+        TransitionResource(texture.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                           D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, cl);
     }
+    if (traceImport) BindFrameCharge(BindPhase::CopyCommands, DcNowNs() - copyStart);
 
-    // --- The generated chain. GenerateMipmaps needs a frame, the GPU fence and
-    // its own descriptor heap, and it returns false if the UAV flag is absent --
-    // so a failure here is reported and the texture is left with an uploaded
-    // mip 0 rather than being presented as if the whole chain existed.
     if (desc.generateMipChain && allowMipgen) {
         if (!GenerateMipmaps(texture.Get(), mipCount)) {
             RetireTarget(std::move(texture));
@@ -4507,26 +4696,23 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
         }
     }
 
-    // --- SRV at the requested slot.
-    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-    srvDesc.Format = format;
-    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srvDesc.Texture2D.MipLevels = mipCount;
-    srvDesc.Texture2D.MostDetailedMip = 0;
+    if (!desc.outTexture || desc.outSrvGpu) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srvDesc.Format = format;
+        srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvDesc.Texture2D.MipLevels = mipCount;
 
-    D3D12_CPU_DESCRIPTOR_HANDLE srvHandle(m_srvHeap->GetCPUDescriptorHandleForHeapStart());
-    srvHandle.ptr += static_cast<size_t>(desc.srvSlot) * m_srvDescriptorSize;
-    TEMP_RMCHK("import-pre-srv");
-    ResetStaticSrvDedupe();  // publishes into any static slot (kTexture2DSlot = 1 and up)
-    m_device->CreateShaderResourceView(texture.Get(), &srvDesc, srvHandle);
-    TEMP_RMCHK("import-post-srv");
-    m_decodedTextureSrvGpu = m_srvHeap->GetGPUDescriptorHandleForHeapStart();
-    m_decodedTextureSrvGpu.ptr += static_cast<size_t>(desc.srvSlot) * m_srvDescriptorSize;
+        D3D12_CPU_DESCRIPTOR_HANDLE srvHandle(m_srvHeap->GetCPUDescriptorHandleForHeapStart());
+        srvHandle.ptr += static_cast<size_t>(desc.srvSlot) * m_srvDescriptorSize;
+        TEMP_RMCHK("import-pre-srv");
+        ResetStaticSrvDedupe();
+        m_device->CreateShaderResourceView(texture.Get(), &srvDesc, srvHandle);
+        TEMP_RMCHK("import-post-srv");
+        m_decodedTextureSrvGpu = m_srvHeap->GetGPUDescriptorHandleForHeapStart();
+        m_decodedTextureSrvGpu.ptr += static_cast<size_t>(desc.srvSlot) * m_srvDescriptorSize;
+    }
 
-    // --- Commit. The copy is enqueued into the current frame's command list
-    // above, so the staging buffer must outlive the draw; the previous staging is
-    // replaced only now that everything succeeded.
     if (desc.outHeapIndex) *desc.outHeapIndex = placedHeapIndex;
     if (desc.outHeapOffset) *desc.outHeapOffset = placedHeapOffset;
     if (desc.outHeapSize) *desc.outHeapSize = placedHeapSize;
@@ -4549,33 +4735,28 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
 
     if (desc.outSrvGpu) *desc.outSrvGpu = m_decodedTextureSrvGpu;
 
-    // F-649: the success counter, on the ONE success exit. Measured, not
-    // assumed: `CreateDecodedTexture(const TextureImportDesc&)` contains
-    // exactly one `return true` statement -- the one below -- and 18
-    // `return false`. Every other path (Gate 1, Gate 2, the five Gate-3
-    // checks, the short-payload check and the mipgen failure) refuses.
-    // Counted unconditionally; the house bound gates the text only.
-    //
-    // NOTE (F-649, checked against renderer/texture_decode.h:513-515 rather than
-    // assumed): `NoteTextureImport` is deliberately NOT called here. It is
-    // already invoked from PlanTextureImport's single success exit
-    // (renderer/texture_decode.cpp:1059), and its own header states that a
-    // consumer must not call it directly or the census double-counts. The brief's
-    // instruction to "call NoteTextureImport(plan) on the accepted path" is
-    // therefore already satisfied upstream; calling it here would inflate
-    // TextureImportAcceptedTotal by every backend-side import. The names in the
-    // brief are also stale: the accessors are TextureImportAcceptedCount /
-    // TextureImportAcceptedTotal / TextureImportLastMode
-    // (renderer/texture_decode.h:527-532), not TextureImportCountAccepted /
-    // TextureImportCountLastMode.
     const uint64_t n = ++g_textureImportOk;
+    NoteTexFmtImport(plan.xenosFormat, static_cast<uint32_t>(plan.mode), totalBytes, desc.width, desc.height);
+    static const bool s_texImpDiag = MclaEnvFlagOn("MCLA_TEX_IMP_DIAG");
+    if (s_texImpDiag && desc.mipPayloads[0] && desc.mipBytes[0]) {
+        uint64_t ih = 1469598103934665603ull;
+        const size_t hn = std::min<size_t>(256u, desc.mipBytes[0]);
+        for (size_t i = 0; i < hn; ++i) {
+            ih ^= desc.mipPayloads[0][i];
+            ih *= 1099511628211ull;
+        }
+        if (n <= 500 || (n % 100) == 0)
+            MCLA_LOG_INFO("TEX-IMP-DIAG #{} ih={:016X} {}x{} fmt={} bytes={}",
+                          n, ih, desc.width, desc.height,
+                          plan.xenosFormat, desc.mipBytes[0]);
+    }
     if (n <= kRefuseLogFirst || (n % kRefuseLogEvery) == 0) {
         MCLA_LOG_INFO("TEX-IMPORT #{} fmt={} {} dxgi={} mode={} {}x{} mips={} blockB={}",
             n, plan.xenosFormat, plan.formatName, static_cast<uint32_t>(format),
             (uint32_t)plan.mode, desc.width, desc.height, plan.mipCount, plan.blockBytes);
     }
 
-    static std::atomic<uint64_t> s_texImpLog{0};  // MD-32
+    static std::atomic<uint64_t> s_texImpLog{0};
     if (const uint64_t ti = ++s_texImpLog; ti <= 200 || (ti % 100) == 0)
     MCLA_LOG_INFO("D3D12Backend: texture imported {}x{} mips={} fmt={} ({}B/block) slot=t{}",
                   desc.width, desc.height, mipCount, static_cast<uint32_t>(format),
@@ -4583,67 +4764,44 @@ bool D3D12Backend::CreateDecodedTexture(const TextureImportDesc& desc, ID3D12Gra
     return true;
 }
 
-// ============================================================================
-// F-639: DrawPacket::textureDescriptors[] -> resident textures -> SRVs
-// ============================================================================
-
-// Resident-pool handle <-> ResidentTexture. handle is (pool index + 1) so 0 can
-// mean "no resource". Kept out of line in the header comment: the pool's only
-// invariant is that a slot's ComPtrs outlive every command list that could still
-// read them, which is why eviction (not a frame tick) is what frees a slot.
 uint32_t D3D12Backend::AcquireTexturePoolSlot() {
     if (!m_texturePoolFree.empty()) {
         const uint32_t idx = m_texturePoolFree.back();
         m_texturePoolFree.pop_back();
         m_texturePoolByHandle[idx] = &m_texturePoolSlots[idx];
-        // TEMP-MEMO-GEN: recycled index -> new occupant -> bump the generation so a memo
-        // recorded against the previous occupant can be detected and rejected.
+
         ++m_texturePoolSlots[idx].gen;
         return idx + 1;
     }
+    const size_t oldCapacity = m_texturePoolSlots.capacity();
     m_texturePoolSlots.emplace_back();
     ++m_texturePoolSlots.back().gen;
     m_texturePoolByHandle.push_back(&m_texturePoolSlots.back());
-    // F-900 (2026-10-28): emplace_back may REALLOCATE m_texturePoolSlots,
-    // dangling every ResidentTexture* stored in m_texturePoolByHandle by
-    // earlier calls. MEASURED: BIND-S stage trace (build/g998.log) shows the
-    // last row before the AV is pass=3007 st=hit-srv-in -- the HIT path's
-    // CreateShaderResourceView dereferences
-    // m_texturePoolByHandle[hit.handle-1]->texture, i.e. a pointer written
-    // before a later pool growth moved the slots vector. g994 read 0x8F900,
-    // g996 read 0x7FF700000010, g997 executed heap: three signatures, one
-    // use-after-realloc. Rebuild the table after any growth (released slots
-    // stay null). handle-1 == slot index always (slots are never removed,
-    // only reset in place), so this is exact, not a heuristic.
-    for (uint32_t i = 0; i < static_cast<uint32_t>(m_texturePoolSlots.size()); ++i) {
-        if (m_texturePoolByHandle[i] != nullptr)
-            m_texturePoolByHandle[i] = &m_texturePoolSlots[i];
+
+    if (m_texturePoolSlots.capacity() != oldCapacity) {
+        for (size_t i = 0; i < m_texturePoolSlots.size(); ++i) {
+            if (m_texturePoolByHandle[i] != nullptr)
+                m_texturePoolByHandle[i] = &m_texturePoolSlots[i];
+        }
     }
     return static_cast<uint32_t>(m_texturePoolSlots.size());
 }
-
-static void InvalidateFrameTexturesForHandle(uint32_t handle);
 
 void D3D12Backend::ReleaseTexturePoolSlot(uint64_t handle) {
     if (handle == 0 || handle > m_texturePoolByHandle.size()) return;
     const uint32_t idx = static_cast<uint32_t>(handle - 1);
     m_texturePoolByHandle[idx] = nullptr;
-    static const bool s_noFrameMemoInvalidateFix = [] {
-        const char* e = std::getenv("MCLA_NO_FRAMEMEMO_INVALIDATE_FIX");
-        return e && e[0] == '1';
-    }();
-    if (!s_noFrameMemoInvalidateFix) {
-        InvalidateFrameTexturesForHandle(static_cast<uint32_t>(handle));
-        ++m_texturePoolSlots[idx].gen;
-    }
+    ++m_texturePoolSlots[idx].gen;
     if (!m_texturePoolSlots[idx].stagingSrvs.empty()) {
         for (const auto& s : m_texturePoolSlots[idx].stagingSrvs) {
-            ReleaseStagingSrvSlot(s.slot);
+            if (s.slot != 0 && s.slot < kSrvStagingHeapSize) {
+                if (s.slot < m_srvSlotGen.size()) ++m_srvSlotGen[s.slot];
+                m_deferredStagingSrvFree.push_back(s.slot);
+            }
         }
         m_texturePoolSlots[idx].stagingSrvs.clear();
-        ++m_srvTableEpoch;
     }
-    // Evicted mid-frame: the open list may already sample it, so defer the release.
+
     RetireTarget(std::move(m_texturePoolSlots[idx].texture));
     if (m_texturePoolSlots[idx].heapIndex != UINT32_MAX) {
         m_retiredPlacedRanges.push_back({ UINT64_MAX,
@@ -4658,19 +4816,16 @@ void D3D12Backend::ReleaseTexturePoolSlot(uint64_t handle) {
     m_texturePoolFree.push_back(idx);
 }
 
-static uint64_t s_loggedTextureHashes[32] = {};
-static uint32_t s_loggedTextureHashCount = 0;
-
-// Render thread only. O(1) direct-mapped epoch table so high-draw 3D scenes
-// with hundreds of resident textures skip Plan/Find/Touch/Expand per draw.
 struct FrameTextureMemo {
     uint64_t epoch = 0;
     uint8_t descriptorBytes[24];
     uint32_t handle;
     uint32_t dxgiFormat;
     uint32_t mipCount = 1;
-    uint64_t gen = 0;        // TEMP-MEMO-GEN: generation of the pool occupant at record time
+    uint64_t gen = 0;
     uint64_t contentId = 0;
+    uint32_t modW = 0;
+    uint32_t modH = 0;
 };
 static constexpr uint32_t kFrameTextureMemoSlots = 1024;
 static FrameTextureMemo s_frameTextures[kFrameTextureMemoSlots];
@@ -4701,7 +4856,7 @@ static const FrameTextureMemo* FindFrameTexture(const uint8_t* descriptorBytes, 
 
 static void RecordFrameTexture(const uint8_t* descriptorBytes, uint32_t handle,
                                uint32_t dxgiFormat, uint64_t gen, uint64_t contentId,
-                               uint32_t mipCount) {
+                               uint32_t mipCount, uint32_t modW = 0, uint32_t modH = 0) {
     FrameTextureMemo& m = s_frameTextures[HashFrameTexDesc(descriptorBytes)];
     m.epoch = s_frameTextureEpoch;
     std::memcpy(m.descriptorBytes, descriptorBytes, 24);
@@ -4710,22 +4865,8 @@ static void RecordFrameTexture(const uint8_t* descriptorBytes, uint32_t handle,
     m.mipCount = mipCount;
     m.gen = gen;
     m.contentId = contentId;
-}
-
-static void InvalidateFrameTexturesForHandle(uint32_t handle) {
-    if (handle == 0) return;
-    for (uint32_t i = 0; i < kFrameTextureMemoSlots; ++i) {
-        if (s_frameTextures[i].handle == handle) {
-            s_frameTextures[i].epoch = 0;
-            s_frameTextures[i].handle = 0;
-            s_frameTextures[i].gen = 0;
-            std::memset(s_frameTextures[i].descriptorBytes, 0, sizeof(s_frameTextures[i].descriptorBytes));
-        }
-    }
-}
-
-bool D3D12Backend::HasFrameTexture(const uint8_t* descriptorBytes) {
-    return FindFrameTexture(descriptorBytes) != nullptr;
+    m.modW = modW;
+    m.modH = modH;
 }
 
 void D3D12Backend::ClearFrameTextures() {
@@ -4736,27 +4877,45 @@ void D3D12Backend::ClearFrameTextures() {
     }
 }
 
-// PERF 2026-11-15 REVERTED (perf2.log / perf3.log A/B): the create-once SRV
-// view cache was a net LOSS and has been removed. Measured 150 s city runs,
-// same harness: perf1 7.70 fps / texbind 8.68 us per draw; perf2 (cache +
-// CopyDescriptorsSimple) 6.31 fps / 15.8 us; perf3 (cache + memcpy of the
-// 32-byte descriptor) 5.86 fps / 22.9 us. The map lookup -- an unordered_map
-// whose key carries a ComPtr and a 24-byte desc, 12 times per draw -- cost
-// more than the CreateShaderResourceView it replaced, and memcpy did not
-// recover it. Do not re-add without a counter that proves the lookup is
-// cheaper than the create on this machine.
 uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
     const GuestTextureEntry* entries, uint32_t count,
     ID3D12GraphicsCommandList* uploadCl, bool allowMipgen,
     uint32_t (&outStagedSlots)[kShaderTextureSlotCount],
     uint64_t& outTableHash, std::vector<FallbackSrv>* outFallbackSrvs,
-    uint64_t commandOrder) {
+    uint64_t commandOrder, bool* outUsedResolvedRt,
+    uint32_t* outResolvedKeys, uint64_t* outResolvedWriteOrders,
+    uint64_t* outResolvedContentGens, uint64_t* outResolvedPendingOrders,
+    uint8_t* outResolvedFallbackFlags, uint64_t psProgramHash,
+    F9T13Bind* outF9T13, uint32_t* outResolvedChainKeys, uint64_t* outResolvedChainOrders) {
+    if (count > kMaxGuestTextureDescriptors) count = kMaxGuestTextureDescriptors;
+    if (outUsedResolvedRt) *outUsedResolvedRt = false;
+    if (outResolvedKeys) {
+        for (uint32_t i = 0; i < count; ++i) outResolvedKeys[i] = 0;
+    }
+    if (outResolvedWriteOrders) {
+        for (uint32_t i = 0; i < count; ++i) outResolvedWriteOrders[i] = 0;
+    }
+    if (outResolvedContentGens) {
+        for (uint32_t i = 0; i < count; ++i) outResolvedContentGens[i] = 0;
+    }
+    if (outResolvedPendingOrders) {
+        for (uint32_t i = 0; i < count; ++i) outResolvedPendingOrders[i] = 0;
+    }
+    if (outResolvedFallbackFlags) {
+        for (uint32_t i = 0; i < count; ++i) outResolvedFallbackFlags[i] = 0;
+    }
+    if (outResolvedChainKeys) {
+        for (uint32_t i = 0; i < count; ++i) outResolvedChainKeys[i] = UINT32_MAX;
+    }
+    if (outResolvedChainOrders) {
+        for (uint32_t i = 0; i < count; ++i) outResolvedChainOrders[i] = 0;
+    }
     for (uint32_t s = 0; s < kShaderTextureSlotCount; ++s) outStagedSlots[s] = 0;
     outTableHash = 0;
     if (outFallbackSrvs) outFallbackSrvs->clear();
     if (!m_srvHeap || !m_device) return 0;
-    if (count > kMaxGuestTextureDescriptors) count = kMaxGuestTextureDescriptors;
     if (count == 0 || entries == nullptr) return 0;
+    if (uploadCl && uploadCl == m_commandList.Get() && !m_mainListOpen) return 0;
 
     uint32_t bound = 0;
     ++m_textureBindPasses;
@@ -4769,40 +4928,28 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
     std::vector<FallbackSrv> localFallbackSrvs;
     std::vector<FallbackSrv>& fallbackSrvs = outFallbackSrvs ? *outFallbackSrvs : localFallbackSrvs;
 
-    // F-900 CRASH-FORENSICS (2026-10-28): render thread AVs inside this
-    // function (g994: C0000005 reading 0x8F900, rsi=r8=0x8F900, rdi=0) after
-    // ~3258 binds. Log the entry pointer/count plus the first entry's raw
-    // fields so the next soak names the wild value instead of guessing.
     if (m_textureBindPasses <= 4 || (m_textureBindPasses % 500) == 0) {
-        // NOTE: entries[0] is deliberately NOT read here: if the caller
-        // handed us a wild pointer, the read below must happen inside the
-        // loop's named refusal path, not inside a diagnostic.
+
         MCLA_LOG_INFO("BIND-PHASE #{} entries={} count={}",
                       m_textureBindPasses, static_cast<const void*>(entries), count);
     }
 
     for (uint32_t e = 0; e < count; ++e) {
         const GuestTextureEntry& entry = entries[e];
-        // Fetch-constant swizzle (dword 3 bits 1..12, 3 bits per component: 0..3 = X..W, 4 = 0, 5 = 1;
-        // the same encoding as D3D12's component mapping). Applied only where the host format keeps the
-        // guest XYZW order (RGBA8, BC1-3); measured: the START glyph's alpha is forced to 1 by it.
-        // Xenos gamma fetch (d0 sign bits 2..7 == 3 for x,y,z): view the TYPELESS resource as _SRGB.
-        // shortcut: sRGB approximates the Xenos PWL curve (max 9/255, AUDIT_GAMMA_SRGB.md); exact PWL needs the shader.
+        const uint64_t drawOrder = entry.drawOrder != 0 ? entry.drawOrder : commandOrder;
+
         const bool gammaView = [&] {
             const uint8_t* b = entry.descriptorBytes;
             const uint32_t d0 = (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | b[3];
             return ((d0 >> 2) & 63u) == 63u;
         }();
-        // Xenos sign per channel, same 2-bit fields as the gamma test above
-        // (x at bits 2..3, y at 4..5, z at 6..7; GuestTextureSign 1 = Signed).
-        // 21 = 0b010101 = x,y,z all Signed. Only formats that HAVE an _SNORM
-        // view are converted; everything else keeps its UNORM view.
+
         const bool signedView = [&] {
             const uint8_t* b = entry.descriptorBytes;
             const uint32_t d0 = (uint32_t(b[0]) << 24) | (uint32_t(b[1]) << 16) | (uint32_t(b[2]) << 8) | b[3];
             return ((d0 >> 2) & 63u) == 21u;
         }();
-        // Typed view for a guest texture: TYPELESS resources need an explicit UNORM/_SRGB format.
+
         const auto viewFormat = [&](uint32_t dxgi) -> DXGI_FORMAT {
             switch (dxgi) {
                 case 27u: case 28u: case 29u:
@@ -4814,30 +4961,16 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                 default: return static_cast<DXGI_FORMAT>(dxgi);
             }
         };
-        // components 6/7 map to 0/1 as Xenia does (texture_cache.cc:270-273, v & 0b101).
-        // also apply the swizzle to R8 (61), R8G8 (49) and BC4 (80) with Xenia's host
-        // composition (texture_cache.cc:264-281): R8 host swizzle is RRRR, R8G8 is RGGG.
-        // Both are opt-in until a boot proves them; unset = the old path byte-for-byte.
-        // guestMapping defined below, after gtd decode. (No texture-side R/B swap: k_8_8_8_8 carries .zyxw in guest swizzle and BC1-3 decode as RGBA.)
+
         const uint32_t idx = entry.descriptorIndex;
         const uint32_t slot = idx;
-        // F-900 CRASH-FORENSICS: per-entry values at the same cadence as
-        // BIND-PHASE. entries[] is proven readable (BIND-PHASE fired 1000+
-        // times on a stable pointer in g996); this names a wild idx/slot or
-        // payload pointer BEFORE the D3D12 call that AVs on it.
-        //
-        // BIND-ODD fires EVERY pass whose entry is out of contract (no
-        // cadence gate): a wild idx/slot means CreateShaderResourceView gets
-        // a wild DestDescriptor; a wild payload means the hash/expand reads
-        // garbage. Silence here + a crash means the entry is sane and the
-        // fault is in the upload/SRV path, not the data.
+
         {
             const bool oddIdx = (idx >= kShaderTextureSlotCount);
             const bool oddPtr = (entry.mipPayloads[0] != nullptr &&
                                  (entry.mipPayloads[0] < reinterpret_cast<const uint8_t*>(0x100000u) ||
                                   entry.mipBytes[0] == 0 || entry.mipBytes[0] > 16777216u));
-            // descriptorBytes are big-endian: dword_0 = bytes[0..3] with the
-            // type field (bits 1:0) in the LOW bits = bytes[3], not bytes[0].
+
             const bool oddType = ((entry.descriptorBytes[3] & 3u) != 2u);
             if (oddIdx || oddPtr || oddType) {
                 MCLA_LOG_ERROR("BIND-ODD pass={} e={} idx={} slot={} pay={} bytes={} mips={} "
@@ -4850,7 +4983,7 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                                oddIdx ? 1 : 0, oddPtr ? 1 : 0, oddType ? 1 : 0);
             }
         }
-        static std::atomic<uint64_t> s_bindEntryLog{0};  // MD-32: one pass logs every entry; cap rows
+        static std::atomic<uint64_t> s_bindEntryLog{0};
         if ((m_textureBindPasses <= 4 || (m_textureBindPasses % 500) == 0) && ShouldLogRefusal(++s_bindEntryLog)) {
             MCLA_LOG_INFO("BIND-ENTRY pass={} e={} idx={} slot={} pay={} bytes={} mips={} d0={:02X}{:02X}{:02X}{:02X}",
                           m_textureBindPasses, e, idx, slot,
@@ -4859,21 +4992,16 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                           entry.descriptorBytes[0], entry.descriptorBytes[1],
                           entry.descriptorBytes[2], entry.descriptorBytes[3]);
         }
-        // Every index that this pass does not end up giving a real texture gets
-        // a null SRV, so a refused or out-of-range descriptor samples a defined
-        // colour instead of whatever the previous pass left in the heap.
-        auto writeNullSrv = [&]() {
+
+        auto writeNullSrv = [&](bool whiteFallback = false, int site = __builtin_LINE()) {
             if (idx < kShaderTextureSlotCount) {
-                stagedSlots[idx] = 0;  // staging slot 0 is the shared Null SRV
+                stagedSlots[idx] = whiteFallback ? 1u : 0u;
             }
+            if (NullSrvTraceOn()) g_nullSrvSite[static_cast<uint32_t>(site) & 2047u].fetch_add(1, std::memory_order_relaxed);
         };
 
         if (idx >= kShaderTextureSlotCount) {
-            // F-639: the heap has the slot, but the ROOT SIGNATURE binds only
-            // t0..t3, so a descriptor at t4+ cannot be sampled by any shader the
-            // translator produces. Writing a real texture here would look
-            // successful and sample nothing. Counted and named; when the table
-            // grows to 16 this gate moves with it.
+
             const uint64_t n = ++g_textureBindRefusals;
             if (ShouldLogRefusal(n)) {
                 MCLA_LOG_ERROR("D3D12Backend: t{} refused #{}: root signature binds t0..t{} only "
@@ -4884,8 +5012,6 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             continue;
         }
 
-        // --- Decode the 24-byte fetch-constant snapshot. Pure function of those
-        // bytes (explicit big-endian shifts inside), so this is NOT a guest read.
         native::GuestTextureDesc gtd = {};
         if (!native::DecodeGuestTextureDescriptor(entry.descriptorBytes, gtd)) {
             const uint64_t n = ++g_textureBindRefusals;
@@ -4907,44 +5033,145 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             uint32_t c[4];
             for (uint32_t i = 0; i < 4; ++i) {
                 const uint32_t v = (swz >> (3 * i)) & 7u;
-                if (v >= 4u) c[i] = v & 5u;      // 4/5 stay, 6 -> 0, 7 -> 1
-                else c[i] = v <= 5u ? v : i;                               // original behaviour
-                if (hostSwz && v < 4u) c[i] = (dxgi == 49u && v != 0u) ? 1u : 0u;  // host RRRR / RGGG
+                if (v >= 4u) c[i] = v & 5u;
+                else c[i] = v <= 5u ? v : i;
+                if (hostSwz && v < 4u) c[i] = (dxgi == 49u && v != 0u) ? 1u : 0u;
+            }
+            struct SwizProbeCfg { bool on; uint32_t slot; uint32_t c[4]; };
+            static const SwizProbeCfg s_probe = [] {
+                SwizProbeCfg cfg{false, 0u, {0u, 1u, 2u, 3u}};
+                const char* e = std::getenv("MCLA_SWIZ_PROBE");
+                if (!e || !e[0]) return cfg;
+                char* end = nullptr;
+                const unsigned long slot = std::strtoul(e, &end, 10);
+                if (!end || *end != ':') return cfg;
+                const char* p = end + 1;
+                for (uint32_t i = 0; i < 4u; ++i) {
+                    const char ch = p[i];
+                    if (ch < '0' || ch > '5') return SwizProbeCfg{false, 0u, {0u, 1u, 2u, 3u}};
+                    cfg.c[i] = static_cast<uint32_t>(ch - '0');
+                }
+                cfg.on = true;
+                cfg.slot = static_cast<uint32_t>(slot);
+                return cfg;
+            }();
+            if (s_probe.on && entry.descriptorIndex == s_probe.slot) {
+                for (uint32_t i = 0; i < 4u; ++i) c[i] = s_probe.c[i];
+                static std::atomic<uint64_t> s_pn{0};
+                const uint64_t pn = s_pn.fetch_add(1, std::memory_order_relaxed) + 1u;
+                if (pn <= 8u || (pn % 5000u) == 0u)
+                    MCLA_LOG_WARN("SWIZ-PROBE #{} slot={} fmt={} base={:08X} guestSwz={:03X} "
+                                  "forced={},{},{},{}",
+                                  pn, entry.descriptorIndex, dxgi,
+                                  ((uint32_t(b[4]) << 24) | (uint32_t(b[5]) << 16) |
+                                   (uint32_t(b[6]) << 8) | b[7]) & 0xFFFFF000u,
+                                  swz, c[0], c[1], c[2], c[3]);
             }
             return D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(c[0], c[1], c[2], c[3]);
         };
-        // --- Plan. `tiled`/`packedMips`/dimension are all already in gtd.
-        {   // RT-CACHE phase 3: a texture whose base is a Resolve destination binds the
-            // host texture that resolve wrote, instead of importing stale guest memory.
+
+        {
+
             const uint32_t gb = ((uint32_t(entry.descriptorBytes[4]) << 24) | (uint32_t(entry.descriptorBytes[5]) << 16) |
                                  (uint32_t(entry.descriptorBytes[6]) << 8) | uint32_t(entry.descriptorBytes[7])) & 0xFFFFF000u;
             const uint32_t fetchFmt = entry.descriptorBytes[7] & 0x3Fu;
-            const bool wantsDepth = fetchFmt == 22u || fetchFmt == 23u;  // k_24_8 / k_24_8_FLOAT
+            const bool isBlockCompressed = (fetchFmt == 18u || fetchFmt == 19u || fetchFmt == 20u);
+            const bool wantsDepth = fetchFmt == 22u || fetchFmt == 23u;
             uint32_t colourKey = gb;
             const char* selectionPriority = "none";
             const char* selectionSource = "none";
             const uint64_t resolveMaxAge = MaxResolveAgeFrames();
             const bool resolveAgePolicyEnabled = resolveMaxAge != ~uint64_t(0);
-            // ExecuteGuestResolve keys colour resolves by the source EDRAM RT DXGI format
-            // (never R8_UNORM=61); k_8 (fetchFmt=2) resolves originate from k_8_8_8_8
-            // EDRAM (dxgi=28) with RB_COPY_DEST_INFO.copy_dest_format=2, so pref=28u lets
-            // Priority 1/3 match them directly (even with MCLA_NO_LASTCOLOUR=1).
+            static const bool s_strictDim = MclaEnvFlagOn("MCLA_RBIND_DIM_MATCH");
+            static const bool s_strictVinylDim = MclaEnvFlagOn("MCLA_VINYL_STRICT_RESOLVE_DIM");
+            const auto p4DimsMatch = [&](const ResolvedTex& rt) {
+                if (rt.w == gtd.width && rt.h == gtd.height) return true;
+                if (rt.w == 640u && rt.h == 720u && gtd.width == 1280u && gtd.height == 720u) return false;
+                const bool vinylFetch = fetchFmt == 6u && gtd.width == gtd.height &&
+                                        (gtd.width == 512u || gtd.width == 1024u);
+                if (s_strictVinylDim && vinylFetch && rt.vinylBaseAtlas) {
+                    static std::atomic<uint32_t> rejected{0};
+                    if (rejected.fetch_add(1, std::memory_order_relaxed) < 12u) {
+                        MCLA_LOG_ERROR("VINYL-RESOLVE-DIM rejected base={:08X} fetch={}x{} resolve={}x{}",
+                                       gb, gtd.width, gtd.height, rt.w, rt.h);
+                    }
+                    return false;
+                }
+                return !s_strictDim;
+            };
+            static const bool s_resolvedPageEpoch = MclaEnvFlagOn("MCLA_RESOLVED_PAGE_EPOCH");
+            const auto isGuestPageClean = [&](const ResolvedTex& rt) -> bool {
+                if (!s_resolvedPageEpoch || !rt.hasGuestPageEpoch || !mcla::kernel::g_writeWatchActive.load(std::memory_order_acquire)) return true;
+                const uint32_t pg = gb >> 12;
+                if (pg >= mcla::kernel::kGuestPageCount) return true;
+                return mcla::kernel::g_guestPageEpoch[pg].load(std::memory_order_acquire) == rt.guestPageEpoch;
+            };
+
             const uint32_t pref = wantsDepth ? 0u : ((fetchFmt == 2u || fetchFmt == 6u) ? 28u :
                                   (fetchFmt == 26u || fetchFmt == 29u || fetchFmt == 32u) ? 10u : 0u);
             const auto isColorDxgi = [](uint32_t f) {
                 return f == 10u || f == 28u || f == 24u || f == 11u;
             };
-            // A1: swap any parked multi-size variant matching the requested fetch dims into the primary slot.
+            const auto colourCompatible = [&](uint32_t f) {
+                if (pref == 0u || f == pref) return true;
+                return isColorDxgi(pref) && isColorDxgi(f);
+            };
+            uint64_t resolvePendingOrder = 0;
+            const auto acceptResolveOrder = [&](const ResolvedTex& rt) {
+                if (ResolveOrderAccepts(rt.lastWriteOrder, drawOrder)) return true;
+                if (rt.valid && rt.res &&
+                    (resolvePendingOrder == 0 || rt.lastWriteOrder < resolvePendingOrder))
+                    resolvePendingOrder = rt.lastWriteOrder;
+                return false;
+            };
+
             const auto preferSize = [&](uint32_t key, bool wantDepth) -> bool {
                 auto pi = m_resolved.find(key);
-                if (pi == m_resolved.end() || pi->second.isDepth != wantDepth ||
-                    (pi->second.w == gtd.width && pi->second.h == gtd.height)) return false;
+                if (pi == m_resolved.end() || pi->second.isDepth != wantDepth) return false;
                 auto ai = m_resolvedAlt.find(key);
+                if (pi->second.w == gtd.width && pi->second.h == gtd.height) {
+                    if (!ResolvedOrderFixEnabled() || drawOrder == 0 || ai == m_resolvedAlt.end())
+                        return false;
+                    if (pi->second.lastWriteOrder == 0 || !pi->second.valid || !pi->second.res)
+                        return false;
+                    const bool primaryFuture = pi->second.lastWriteOrder > drawOrder;
+                    const auto altUsable = [&](const ResolvedTex& rt) {
+                        if (!rt.valid || !rt.res || rt.isDepth != wantDepth) return false;
+                        if (rt.w != gtd.width || rt.h != gtd.height) return false;
+                        if (rt.fmt != pi->second.fmt || rt.srvFmt != pi->second.srvFmt) return false;
+                        if (!isGuestPageClean(rt)) return false;
+                        return wantDepth ||
+                               m_presentedFrames - rt.lastPresent <= MaxResolveAgeFrames();
+                    };
+                    if (!primaryFuture) {
+                        if (!isGuestPageClean(pi->second)) return false;
+                        if (!wantDepth &&
+                            m_presentedFrames - pi->second.lastPresent > MaxResolveAgeFrames())
+                            return false;
+                    }
+                    ResolvedTex* best = nullptr;
+                    for (ResolvedTex& alt : ai->second) {
+                        if (!altUsable(alt)) continue;
+                        if (!acceptResolveOrder(alt)) continue;
+                        if (alt.lastWriteOrder == 0) continue;
+                        if (best == nullptr || alt.lastWriteOrder > best->lastWriteOrder) best = &alt;
+                    }
+                    if (best == nullptr) return false;
+                    if (!primaryFuture) {
+                        if (best->lastWriteOrder <= pi->second.lastWriteOrder) return false;
+                    } else {
+                        acceptResolveOrder(pi->second);
+                    }
+                    std::swap(pi->second, *best);
+                    AdvanceSrvTableEpoch();
+                    return true;
+                }
                 if (ai == m_resolvedAlt.end()) return false;
                 for (ResolvedTex& alt : ai->second) {
                     if (alt.valid && alt.res && alt.isDepth == wantDepth &&
-                        alt.w == gtd.width && alt.h == gtd.height) {
+                        alt.w == gtd.width && alt.h == gtd.height && acceptResolveOrder(alt)) {
                         std::swap(pi->second, alt);
+                        AdvanceSrvTableEpoch();
                         return true;
                     }
                 }
@@ -4953,10 +5180,12 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             bool colourMatched = false;
             const auto isFreshColour = [&](auto it) {
                 return it != m_resolved.end() && it->second.valid && it->second.res && !it->second.isDepth &&
-                       (m_presentedFrames - it->second.lastPresent <= MaxResolveAgeFrames());
+                       isGuestPageClean(it->second) &&
+                       (m_presentedFrames - it->second.lastPresent <= MaxResolveAgeFrames()) &&
+                       acceptResolveOrder(it->second);
             };
-            if (!wantsDepth) {
-                // Priority 1: exact preferred format key gb | (pref << 2).
+            if (!wantsDepth && !isBlockCompressed) {
+
                 if (pref != 0u) {
                     const uint32_t pk = gb | (pref << 2);
                     const bool primaryAlt = preferSize(pk, false);
@@ -4970,17 +5199,17 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                         selectionSource = primaryAlt ? "alt" : "primary";
                     }
                 }
-                // Priority 2: m_resolvedLastColour[gb] (allows compatible colour DXGI format).
+
                 if (!colourMatched && !NoLastColour()) {
                     auto lc = m_resolvedLastColour.find(gb);
                     if (lc != m_resolvedLastColour.end()) {
                         const bool lastColourAlt = preferSize(lc->second, false);
                         auto it = m_resolved.find(lc->second);
-                        const bool fmtAgree = (pref == 0u || (it != m_resolved.end() && static_cast<uint32_t>(it->second.fmt) == pref));
+                        const bool fmtAgree = it != m_resolved.end() &&
+                            colourCompatible(static_cast<uint32_t>(it->second.fmt));
                         const bool dimAgree = it != m_resolved.end() &&
                             it->second.w == gtd.width && it->second.h == gtd.height;
-                        if (isFreshColour(it) && dimAgree &&
-                            (fmtAgree || isColorDxgi(pref))) {
+                        if (isFreshColour(it) && dimAgree && fmtAgree) {
                             colourKey = lc->second;
                             colourMatched = true;
                             selectionPriority = "2";
@@ -4988,7 +5217,7 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                         }
                     }
                 }
-                // Priority 3: fallback other colour keys at gb (e.g. 1280x720 fmt=10 for fetchFmt=6 pref=28).
+
                 if (!colourMatched && isColorDxgi(pref)) {
                     for (uint32_t cf : { 10u, 28u, 24u, 11u }) {
                         const uint32_t ck = gb | (cf << 2);
@@ -5003,16 +5232,15 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                         }
                     }
                 }
-                // Priority 4: when no exact-dimension resolve matched at gb (e.g. split-tile resolve or minimap/road
-                // resolve whose written rect differs from the fetch descriptor), prefer binding the fresh resolved
-                // colour texture at gb rather than falling through to payload==nullptr -> NULL SRV (opaque black).
-                static const bool s_noP4 = [] { const char* e = std::getenv("MCLA_NO_RBIND_P4"); return e && e[0] == '1'; }();
+
+                static const bool s_noP4 = MclaEnvFlagOn("MCLA_NO_RBIND_P4");
                 if (!colourMatched && !NoLastColour() && !s_noP4) {
                     auto lc = m_resolvedLastColour.find(gb);
                     if (lc != m_resolvedLastColour.end()) {
                         const bool p4LastAlt = preferSize(lc->second, false);
                         auto it = m_resolved.find(lc->second);
-                        if (isFreshColour(it)) {
+                        if (isFreshColour(it) && p4DimsMatch(it->second) &&
+                            colourCompatible(static_cast<uint32_t>(it->second.fmt))) {
                             colourKey = lc->second;
                             colourMatched = true;
                             selectionPriority = "4";
@@ -5024,7 +5252,7 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                             const uint32_t ck = gb | (cf << 2);
                             const bool p4Alt = preferSize(ck, false);
                             auto cit = m_resolved.find(ck);
-                            if (isFreshColour(cit)) {
+                            if (isFreshColour(cit) && p4DimsMatch(cit->second)) {
                                 colourKey = ck;
                                 colourMatched = true;
                                 selectionPriority = "4";
@@ -5033,7 +5261,7 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                             }
                         }
                     }
-                    if (colourMatched) {   // RBIND-P4 census: dims/format the fetch asked for vs the resolve it got
+                    if (colourMatched) {
                         static std::atomic<uint64_t> s_p4{0};
                         static std::set<uint64_t> s_p4Seen;
                         auto pit = m_resolved.find(colourKey);
@@ -5052,16 +5280,21 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             }
             const bool finalAlt = preferSize(wantsDepth ? (gb | 1u) : colourKey, wantsDepth);
             if (finalAlt) selectionSource = "alt";
-            auto rit = m_resolved.find(wantsDepth ? (gb | 1u) : colourKey);
+            auto rit = isBlockCompressed ? m_resolved.end() : m_resolved.find(wantsDepth ? (gb | 1u) : colourKey);
             if (!wantsDepth && !colourMatched)
                 rit = m_resolved.end();
             ResolvedTex* observedResolved = rit != m_resolved.end() ? &rit->second : nullptr;
             uint32_t observedResolveKey = rit != m_resolved.end() ? rit->first : (wantsDepth ? (gb | 1u) : colourKey);
+            const bool resolveOrderEligible = observedResolved == nullptr ||
+                acceptResolveOrder(*observedResolved);
+            if (!resolveOrderEligible) rit = m_resolved.end();
+            if (rit != m_resolved.end() && !isGuestPageClean(rit->second))
+                rit = m_resolved.end();
             if (rit != m_resolved.end() && !wantsDepth && m_presentedFrames - rit->second.lastPresent > MaxResolveAgeFrames())
-                rit = m_resolved.end();  // stale resolve target: the guest has since put a CPU texture at this base (TEXRACE: 128x128 at age 43)
-            {   // TEMP-RBIND2: unique (base, fetchFmt, hit) for fetches of a resolve destination; m_mutex is held.
+                rit = m_resolved.end();
+            {
                 static std::set<uint64_t> s_seen;
-                if (s_seen.size() < 300) {
+                if (mcla::log::DebugProbes() && s_seen.size() < 300) {
                     const bool known = rit != m_resolved.end() || m_resolvedLastColour.count(gb) || m_resolved.count(gb);
                     const int hit = rit != m_resolved.end() && rit->second.valid && rit->second.res ? 1 : (rit != m_resolved.end() ? 2 : 0);
                     if (known && s_seen.insert((uint64_t(gb) << 16) | (fetchFmt << 4) | uint64_t(hit)).second)
@@ -5073,21 +5306,44 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                                        m_activeRt ? int(m_activeRt->base) : -1);
                 }
             }
-            const bool fmtOk = wantsDepth || colourMatched || pref == 0u ||
-                (rit != m_resolved.end() && rit->second.fmt == static_cast<DXGI_FORMAT>(pref)) ||
+            const bool fmtOk = wantsDepth || pref == 0u ||
                 (rit != m_resolved.end() && !rit->second.isDepth &&
-                 isColorDxgi(pref) && isColorDxgi(static_cast<uint32_t>(rit->second.fmt)) &&
-                 rit->second.w == gtd.width && rit->second.h == gtd.height);
+                 colourCompatible(static_cast<uint32_t>(rit->second.fmt)));
             const bool dimOk = wantsDepth || colourMatched || rit == m_resolved.end() ||
                 (rit->second.w == gtd.width && rit->second.h == gtd.height);
             const bool resolvedSelected = rit != m_resolved.end() && rit->second.valid && rit->second.res && fmtOk && dimOk;
             const uint32_t requestedResolveKey = wantsDepth ? (gb | 1u) : colourKey;
-            const bool resolveCandidateKnown = observedResolved != nullptr || m_resolvedLastColour.count(gb) || m_resolved.count(gb);
+            const bool resolveCandidateKnown = observedResolved != nullptr || resolvePendingOrder != 0 ||
+                m_resolvedLastColour.count(gb) || m_resolved.count(gb);
+            static const bool s_texSelProbe = std::getenv("MCLA_TEX_SEL_PROBE") != nullptr;
+            if (s_texSelProbe && gb == 0x1F148000u) {
+                static std::atomic<uint32_t> s_texSel{0};
+                const uint32_t sn = s_texSel.fetch_add(1) + 1;
+                if (sn <= 200u || (sn % 64u) == 0u) {
+                    const ResolvedTex* sel = (rit != m_resolved.end()) ? &rit->second : nullptr;
+                    MCLA_LOG_WARN("TEX-SEL-1F148000 #{} prio={} src={} matched={} key={:08X} sel={} w={} h={} lw={} lp={} presented={}",
+                                  sn, selectionPriority, selectionSource, colourMatched ? 1 : 0, colourKey,
+                                  sel ? 1 : 0, sel ? sel->w : 0u, sel ? sel->h : 0u,
+                                  sel ? sel->lastWriteOrder : 0ull, sel ? sel->lastPresent : 0ull,
+                                  m_presentedFrames);
+                }
+            }
+            if (outUsedResolvedRt && resolveCandidateKnown) *outUsedResolvedRt = true;
+            if (resolveCandidateKnown) {
+                if (outResolvedKeys) outResolvedKeys[e] = resolvedSelected ? rit->first : 0;
+                if (outResolvedWriteOrders) outResolvedWriteOrders[e] = resolvedSelected ? rit->second.lastWriteOrder : 0;
+                if (outResolvedContentGens) outResolvedContentGens[e] = resolvedSelected ? rit->second.contentGen : 0;
+                if (outResolvedPendingOrders) outResolvedPendingOrders[e] = resolvePendingOrder;
+                if (outResolvedFallbackFlags) outResolvedFallbackFlags[e] = resolvedSelected ? 0u : 1u;
+            }
             const auto emitResolvedAudit = [&](bool selected, const char* stagedResult) {
                 if (!p0_audit::Global().Enabled(p0_audit::kMaskResolved) || !resolveCandidateKnown) return;
                 const auto lastColour = m_resolvedLastColour.find(gb);
                 p0_audit::P0ResolvedSnapshot snapshot;
                 snapshot.commandOrder = commandOrder;
+                snapshot.drawOrder = drawOrder;
+                snapshot.lastWriteOrder = observedResolved != nullptr ? observedResolved->lastWriteOrder : 0;
+                snapshot.orderEligible = resolveOrderEligible;
                 snapshot.slot = idx;
                 snapshot.candidateKey = requestedResolveKey;
                 snapshot.winnerKey = observedResolveKey;
@@ -5102,7 +5358,9 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                 snapshot.ageFrames = observedResolved != nullptr && !snapshot.frameUnderflow
                     ? m_presentedFrames - observedResolved->lastPresent : 0;
                 snapshot.formatCompatible = observedResolved != nullptr &&
-                    (wantsDepth ? observedResolved->isDepth : fmtOk);
+                    (wantsDepth ? observedResolved->isDepth
+                                : (pref == 0u || (!observedResolved->isDepth &&
+                                   colourCompatible(static_cast<uint32_t>(observedResolved->fmt)))));
                 snapshot.formatExact = observedResolved != nullptr &&
                     (wantsDepth ? observedResolved->isDepth
                                 : (pref == 0u || observedResolved->fmt == static_cast<DXGI_FORMAT>(pref)));
@@ -5117,7 +5375,10 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                 snapshot.resolvedFormat = observedResolved != nullptr ? static_cast<uint32_t>(observedResolved->fmt) : 0;
                 snapshot.stagedResult = stagedResult;
                 p0_audit::Global().Emit(p0_audit::kMaskResolved, "RESOLVED", p0_audit::ClassifyResolved(snapshot), {
-                    {"commandOrder", std::to_string(commandOrder)}, {"slot", std::to_string(idx)},
+                    {"commandOrder", std::to_string(commandOrder)}, {"drawOrder", std::to_string(drawOrder)},
+                    {"lastWriteOrder", std::to_string(snapshot.lastWriteOrder)},
+                    {"orderEligible", std::to_string(resolveOrderEligible ? 1 : 0)},
+                    {"slot", std::to_string(idx)},
                     {"candidateKey", p0_audit::Hex(requestedResolveKey, 8)},
                     {"winnerKey", p0_audit::Hex(snapshot.winnerKey, 8)},
                     {"priority", selectionPriority}, {"source", selectionSource},
@@ -5137,27 +5398,28 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                 rsd.Format = rit->second.srvFmt != DXGI_FORMAT_UNKNOWN ? rit->second.srvFmt : rit->second.fmt;
                 rsd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
                 rsd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                {   // Honour the fetch swizzle's FORCED constants (4/6 -> 0, 5/7 -> 1) on resolved textures; channel order stays
-                    // identity (a resolve is already in host order), EXCEPT k_8 (fetchFmt=2): hardware k_8 resolves extract
-                    // only .r (.b if copy_dest_swap=1), so non-constant swizzle nibbles replicate that scalar channel.
-                    static const bool s_off = [] { const char* e = std::getenv("MCLA_NO_RESOLVED_SWZ"); return e && e[0] == '1'; }();
+                {
+
+                    static const bool s_off = MclaEnvFlagOn("MCLA_NO_RESOLVED_SWZ");
                     const uint8_t* b = entry.descriptorBytes;
                     const uint32_t d3 = (uint32_t(b[12]) << 24) | (uint32_t(b[13]) << 16) | (uint32_t(b[14]) << 8) | b[15];
                     const uint32_t swz = (d3 >> 1) & 0xFFFu;
-                    // MD-40: a depth resolve (fetchFmt 22 k_24_8 / 23 k_24_8_FLOAT) is R32_FLOAT here = (d,0,0,1); Xenia binds it with host
-                    // swizzle RRRR (d3d12_texture_cache.cc:202-208) so every guest channel reads d. MCLA_NO_DEPTH_RRRR=1 = identity.
-                    static const bool s_noRrrr = [] { const char* e = std::getenv("MCLA_NO_DEPTH_RRRR"); return e && e[0] == '1'; }();
+
+                    static const bool s_noRrrr = MclaEnvFlagOn("MCLA_NO_DEPTH_RRRR");
                     const bool k8Scalar = (fetchFmt == 2u) || (wantsDepth && !s_noRrrr);
-                    const uint32_t k8Src = (!wantsDepth && rit->second.destSwap) ? 2u : 0u;
+                    const bool guestSwap = !wantsDepth && rit->second.destSwap;
+                    const uint32_t k8Src = guestSwap ? 2u : 0u;
                     uint32_t c[4]; bool forced = false;
                     for (uint32_t i = 0; i < 4; ++i) {
                         const uint32_t v = (swz >> (3 * i)) & 7u;
-                        c[i] = v >= 4u ? (v & 5u) : (k8Scalar ? k8Src : i);
-                        forced |= (v >= 4u) || k8Scalar;
+                        const uint32_t colourComponent = guestSwap && (v == 0u || v == 2u) ? (v ^ 2u) : v;
+                        const uint32_t s = v >= 4u ? (v & 5u)
+                                          : (k8Scalar ? k8Src : (wantsDepth ? i : colourComponent));
+                        c[i] = s;
+                        forced |= (v >= 4u) || k8Scalar || s != i;
                     }
                     if (!s_off && forced) rsd.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(c[0], c[1], c[2], c[3]);
-                    // SHADOW-CONST (experiment, MCLA_DEPTH_SRV_CONST=0|1[,<hexbase>]): every depth-resolve fetch (or only <hexbase>) reads
-                    // a constant 0 or 1 in all channels. Tells whether road darkness comes from depth/atlas sampling at all.
+
                     static const int s_dc = [] { const char* e = std::getenv("MCLA_DEPTH_SRV_CONST"); return (e && (e[0] == '0' || e[0] == '1')) ? e[0] - '0' : -1; }();
                     static const uint32_t s_dcBase = [] { const char* e = std::getenv("MCLA_DEPTH_SRV_CONST"); const char* p = e ? std::strchr(e, ',') : nullptr; return p ? static_cast<uint32_t>(std::strtoul(p + 1, nullptr, 16)) & 0x1FFFFFFFu : 0u; }();
                     if (s_dc >= 0 && (wantsDepth || s_dcBase != 0u) && (s_dcBase == 0u || (gb & 0x1FFFFFFFu) == s_dcBase)) {
@@ -5168,13 +5430,28 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                     }
                 }
                 ResolvedTex* srvTex = &rit->second;
+                if (outUsedResolvedRt) *outUsedResolvedRt = true;
                 ResMipChain* mipChain = nullptr;
                 rsd.Texture2D.MipLevels = 1;
-                if (gtd.mipMaxLevel > 0 && !wantsDepth && !ResolvedMipsDisabled()) {  // MD-09: bind the assembled mip chain when complete
+                if (gtd.mipMaxLevel > 0 && !wantsDepth && !ResolvedMipsDisabled()) {
                     const uint8_t* mb = entry.descriptorBytes;
                     const uint32_t md5 = (uint32_t(mb[20]) << 24) | (uint32_t(mb[21]) << 16) | (uint32_t(mb[22]) << 8) | mb[23];
-                    mipChain = ResolvedMipsFind(gb, rit->second, (md5 >> 12) << 12, gtd.mipMaxLevel, allowMipgen ? uploadCl : nullptr);
-                    if (mipChain) { srvTex = &mipChain->tex; rsd.Texture2D.MipLevels = mipChain->levels; }
+                    mipChain = ResolvedMipsFind(gb, rit->second, (md5 >> 12) << 12, gtd.mipMaxLevel,
+                                                allowMipgen ? uploadCl : nullptr, drawOrder, resolvePendingOrder);
+                    if (!mipChain && uploadCl && uploadCl == m_commandList.Get() && !m_mainListOpen) {
+                        for (uint32_t s = 0; s < kShaderTextureSlotCount; ++s) outStagedSlots[s] = 0;
+                        outTableHash = 0;
+                        if (outFallbackSrvs) outFallbackSrvs->clear();
+                        if (outUsedResolvedRt) *outUsedResolvedRt = false;
+                        if (outF9T13) *outF9T13 = F9T13Bind{};
+                        return 0;
+                    }
+                    if (outResolvedPendingOrders) outResolvedPendingOrders[e] = resolvePendingOrder;
+                    if (mipChain) {
+                        srvTex = &mipChain->tex; rsd.Texture2D.MipLevels = mipChain->levels;
+                        if (outResolvedChainKeys) outResolvedChainKeys[e] = gb;
+                        if (outResolvedChainOrders) outResolvedChainOrders[e] = mipChain->tex.lastWriteOrder;
+                    }
                 }
                 const uint32_t stagingSlot = GetOrCreateResolvedStagingSrv(*srvTex, rsd);
                 if (stagingSlot != UINT32_MAX) {
@@ -5182,7 +5459,32 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                 } else {
                     fallbackSrvs.push_back({ idx, srvTex->res.Get(), rsd });
                 }
+                if (ResolvedOrderFixEnabled()) srvTex->boundSinceFlush = true;
+                if (outF9T13 && outF9T13->present && e == outF9T13->entryIndex && idx == 13u) {
+                    outF9T13->resolved = true;
+                    outF9T13->mipChain = mipChain != nullptr;
+                    outF9T13->resolveKey = rit->first;
+                    outF9T13->writeOrder = srvTex->lastWriteOrder;
+                    outF9T13->logicalW = srvTex->w;
+                    outF9T13->logicalH = srvTex->h;
+                    outF9T13->stagedSlot = stagingSlot;
+                    outF9T13->usedFallback = stagingSlot == UINT32_MAX;
+                    outF9T13->res = srvTex->res;
+                    outF9T13->srv = rsd;
+                    outF9T13->stateBefore = srvTex->state;
+                    outF9T13->isDepth = srvTex->isDepth;
+                }
                 if (mipChain) selectionSource = "mip";
+                if (ReflCensusEnabled() && g_f9State.load(std::memory_order_relaxed) == 2 &&
+                    m_mainListOpen && uploadCl == m_commandList.Get()) {
+                    ReflCensusCapture(gb, rit->first, *srvTex, rsd, idx, stagingSlot, drawOrder,
+                                      commandOrder, selectionPriority, selectionSource, mipChain != nullptr,
+                                      psProgramHash, uploadCl);
+                    if (ReflShadowEnabled())
+                        ReflCensusCaptureShadow(gb, rit->first, *srvTex, rsd, idx, stagingSlot, drawOrder,
+                                                commandOrder, selectionPriority, selectionSource,
+                                                mipChain != nullptr, psProgramHash, uploadCl);
+                }
                 emitResolvedAudit(true, stagingSlot != UINT32_MAX ? "staged" : "fallback-srv");
                 ++bound;
                 if (capturePixProbe && !wantsDepth && rit->second.w >= 640u && rit->second.h >= 360u) {
@@ -5193,7 +5495,7 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                 if (rn <= 16 || (rn % 5000) == 0)
                     MCLA_LOG_WARN("TEMP-RESOLVED-BIND #{} base={:08X} idx={} {}x{} fmt={} resolvesSoFar={}", rn, gb, idx,
                                   rit->second.w, rit->second.h, static_cast<uint32_t>(rit->second.fmt), rit->second.resolves);
-                if (gtd.mipMaxLevel > 0) {  // MD-09 census: assembled=1 once the mipped host texture is complete and bound
+                if (gtd.mipMaxLevel > 0) {
                     static std::atomic<uint64_t> s_rma{0};
                     const uint64_t an = s_rma.fetch_add(1) + 1;
                     if (an <= 8 || (an % 5000) == 0)
@@ -5201,7 +5503,7 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                                       an, gb, rit->second.w, rit->second.h, gtd.mipMaxLevel, gtd.packedMips ? 1 : 0, mipChain ? 1 : 0,
                                       mipChain ? mipChain->levels : 0u, mipChain ? mipChain->filledMask : 0u, mipChain ? mipChain->fullMask : 0u);
                 }
-                {   // EXPADJ-CENSUS: net exposure of a resolved texture = 2^(resolve bias + fetch-constant exp_adjust)
+                {
                     static std::set<uint64_t> s_seen;
                     if (s_seen.size() < 256) {
                         const uint8_t* db = entry.descriptorBytes;
@@ -5216,15 +5518,15 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             emitResolvedAudit(false, "rejected");
         }
         const bool is3D = gtd.dimension == native::GuestTextureDimension::ThreeD;
-        if (gtd.expAdjust != 0) {   // EXPADJ-CPU census: a non-resolved texture whose fetch asks for x 2^exp_adjust, which no host path applies
+        if (gtd.expAdjust != 0) {
             static std::atomic<uint64_t> s_ea{0};
             const uint64_t en = s_ea.fetch_add(1, std::memory_order_relaxed) + 1;
             if (en <= 16 || (en % 20000) == 0)
                 MCLA_LOG_WARN("EXPADJ-CPU #{} xenosFmt={} {}x{} expAdjust={} (not applied)", en, static_cast<uint32_t>(gtd.xenosFormat),
                               gtd.width, gtd.height, gtd.expAdjust);
         }
-        {   // MD-16 census (log-only; every SRV is created as TEXTURE2D). Counts ALL dims (2D = positive control, rule 19);
-            // dimension is decoded from fetch dword_5 bits 9..10 (texture_decode.cpp:1544; .research/xenia/src/xenia/gpu/xenos.h:1280).
+        {
+
             static std::atomic<uint64_t> s_dimN[4]{};
             static std::atomic<uint64_t> s_dimTot{0};
             const uint32_t di2 = static_cast<uint32_t>(gtd.dimension) & 3u;
@@ -5253,8 +5555,7 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             continue;
         }
 
-        // P2b: the producer supplies every level (entry.mipCount); the chain is identified only by the
-        // producer's content id, so a byte-hash request without one is bound as mip 0.
+        NoteTexFmtBind(plan.xenosFormat, signedView, gammaView);
         uint32_t mipCount = (entry.mipCount != 0) ? entry.mipCount : plan.mipCount;
         if (mipCount > 1 && entry.contentId == 0) mipCount = 1;
 
@@ -5263,17 +5564,14 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             ID3D12Resource* const res = rtPtr->texture.Get();
             D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
             srvDesc.Format = static_cast<DXGI_FORMAT>(dxgiFormat);
-            // a contentId cache hit can hand back a texture created with another format;
-            // a view that mismatches its resource removes the device (gt2/gt3: id=28 -> id=232).
-            if (res) { const DXGI_FORMAT rf = res->GetDesc().Format; if (rf != srvDesc.Format && rf != DXGI_FORMAT_R24G8_TYPELESS) srvDesc.Format = rf; }
+
+            if (res && rtPtr->resourceFormat != DXGI_FORMAT_R24G8_TYPELESS)
+                srvDesc.Format = rtPtr->resourceFormat;
             srvDesc.Format = viewFormat(static_cast<uint32_t>(srvDesc.Format));
             srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
             srvDesc.Shader4ComponentMapping = guestMapping(static_cast<uint32_t>(srvDesc.Format));
-            srvDesc.Texture2D.MipLevels = res ? static_cast<UINT>(res->GetDesc().MipLevels) : 1u;
-            static const bool s_mipMinFix = [] {
-                const char* e = std::getenv("MCLA_NO_MIP_MINLEVEL_FIX");
-                return !(e && e[0] == '1');
-            }();
+            srvDesc.Texture2D.MipLevels = res ? rtPtr->mipLevels : 1u;
+            static const bool s_mipMinFix = !MclaEnvFlagOn("MCLA_NO_MIP_MINLEVEL_FIX");
             if (s_mipMinFix && gtd.mipMinLevel > 0u) {
                 srvDesc.Texture2D.ResourceMinLODClamp = static_cast<float>(gtd.mipMinLevel);
             }
@@ -5285,30 +5583,24 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             }
             ++bound;
         };
-        static const bool s_noFrameMemo = [] { const char* e = std::getenv("MCLA_TEMP_NO_FRAMEMEMO"); return e && e[0] == '1'; }();
+        static const bool s_noFrameMemo = MclaEnvFlagOn("MCLA_TEMP_NO_FRAMEMEMO");
         if (const FrameTextureMemo* memo = s_noFrameMemo ? nullptr : FindFrameTexture(entry.descriptorBytes, entry.contentId, mipCount, entry.mipPayloads[0] != nullptr)) {
-            if (memo->handle <= m_texturePoolByHandle.size() &&
+            if (memo->handle != 0 && memo->handle <= m_texturePoolByHandle.size() &&
                 m_texturePoolByHandle[memo->handle - 1] != nullptr &&
                 m_texturePoolByHandle[memo->handle - 1]->texture) {
-                // TEMP-MEMO-GEN (log-only): the key is the 24 descriptor bytes, but the value is
-                // a pool INDEX with no generation. ReleaseTexturePoolSlot frees the index and
-                // AcquireTexturePoolSlot can hand the SAME index to another texture, so the memo
-                // can bind a different image under an identical descriptor. Generation is the
-                // only discriminator.
+
                 const bool genOk = memo->gen == m_texturePoolByHandle[memo->handle - 1]->gen;
-                const bool dimsFmtOk = (m_texturePoolByHandle[memo->handle - 1]->width == gtd.width &&
-                                        m_texturePoolByHandle[memo->handle - 1]->height == gtd.height &&
-                                        m_texturePoolByHandle[memo->handle - 1]->xenosFormat == static_cast<uint32_t>(gtd.xenosFormat));
-                static const bool s_noFrameMemoInvalidateFix = [] {
-                    const char* e = std::getenv("MCLA_NO_FRAMEMEMO_INVALIDATE_FIX");
-                    return e && e[0] == '1';
-                }();
+                const ResidentTexture& memoRt = *m_texturePoolByHandle[memo->handle - 1];
+                const bool modDims = memo->modW != 0 && memoRt.width == memo->modW && memoRt.height == memo->modH;
+                const bool dimsFmtOk = ((memoRt.width == gtd.width && memoRt.height == gtd.height) || modDims) &&
+                                       memoRt.xenosFormat == static_cast<uint32_t>(gtd.xenosFormat);
+                static const bool s_noFrameMemoInvalidateFix = MclaEnvFlagOn("MCLA_NO_FRAMEMEMO_INVALIDATE_FIX");
                 const bool validMemo = genOk && (s_noFrameMemoInvalidateFix ? true : dimsFmtOk);
                 {
                     static std::atomic<uint64_t> s_hit{0}, s_mism{0};
                     const uint64_t h = s_hit.fetch_add(1, std::memory_order_relaxed) + 1;
                     const uint64_t m = validMemo ? 0 : s_mism.fetch_add(1, std::memory_order_relaxed) + 1;
-                    if (h <= 32 || (h % 100000) == 0 || m)
+                    if (h <= 32 || (h % 100000) == 0 || (m && (m <= 32 || (m % 100000) == 0)))
                         MCLA_LOG_WARN("TEMP-MEMO-IDENT hit={} validMemo={} genOk={} dimsFmtOk={} handle={} memoGen={} slotGen={} want={}x{} fmt={} have={}x{} fmt={}",
                                       h, validMemo ? 1 : 0, genOk ? 1 : 0, dimsFmtOk ? 1 : 0, memo->handle, memo->gen,
                                       m_texturePoolByHandle[memo->handle - 1]->gen, gtd.width, gtd.height,
@@ -5317,9 +5609,9 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                                       m_texturePoolByHandle[memo->handle - 1]->height,
                                       m_texturePoolByHandle[memo->handle - 1]->xenosFormat);
                 }
-                // refuse a stale memo hit and import normally
+
                 if (!validMemo) {
-                    // stale occupant or dimension/format mismatch: fall through to the normal import path
+
                 } else {
                     bindResident(memo->handle, memo->dxgiFormat);
                     continue;
@@ -5327,12 +5619,9 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             }
         }
 
-        // --- Hash the UPLOAD payload (post-expand, not pre-expand): a cache hit
-        // must be provably the same bytes the GPU would receive.
         const uint8_t* payload = entry.mipPayloads[0];
         uint32_t payloadBytes = entry.mipBytes[0];
-        // Dump one decoded texture payload by guest base (MCLA_DUMP_TEX_BASE=<hex>).
-        // Log-only: writes w/h/fmt + payload to texdump/<base>.bin once.
+
         {
             static const uint32_t s_dumpTexBase = [] {
                 const char* e = std::getenv("MCLA_DUMP_TEX_BASE");
@@ -5362,11 +5651,7 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                 }
             }
         }
-        // F-900 CRASH-GUARD: refuse wild host pointers/sizes instead of
-        // hashing them. A valid payload is a heap vector (>>16 MiB on Win64);
-        // anything below 1 MiB is a truncated/garbage pointer, and >64 MiB
-        // is a corrupt size. Both previously went straight into FNV/Hash and
-        // ExpandTexture reads (the g994 AV read 0x8F900 = 587 KiB).
+
         if (payload != nullptr &&
             (payload < reinterpret_cast<const uint8_t*>(0x100000u) || payloadBytes > 67108864u)) {
             const uint64_t n = ++g_textureBindRefusals;
@@ -5377,14 +5662,7 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             writeNullSrv();
             continue;
         }
-        // F-900 HIGH-3: keep the ORIGINAL (un-expanded) payload for the upload
-        // path. The pre-expansion below is for the HASH ONLY -- CreateDecodedTexture
-        // expands CpuExpand plans itself (Gate 5), so passing it the already-
-        // expanded bytes made it expand a SECOND time with out==the same
-        // m_importScratch that owned the source: ExpandTextureToImportBytes
-        // out.assign() zero-filled the buffer in place, the second decode read
-        // all zeros, and a solid-black BC3 was uploaded while the cache key
-        // (hashed over the correct first expansion) claimed real pixels.
+
         const uint8_t* rawPayload = entry.mipPayloads[0];
         uint32_t rawPayloadBytes = entry.mipBytes[0];
         if (payload == nullptr || payloadBytes == 0) {
@@ -5397,10 +5675,10 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             writeNullSrv();
             continue;
         }
-        // PERF: producer-supplied content id -> cache lookup before expand/hash.
-        // Key space is separate from the byte-hash keys (hostFlags bit 30).
+
         const bool useContentId = entry.contentId != 0;
-        static std::unordered_set<uint64_t> s_refusedIds;  // contentIds CreateDecodedTexture refused
+        bool cacheHit = false;
+        static std::unordered_set<uint64_t> s_refusedIds;
         if (useContentId && !s_refusedIds.empty() && s_refusedIds.count(entry.contentId)) {
             writeNullSrv();
             continue;
@@ -5427,15 +5705,77 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                 idHit.handle != 0 && idHit.handle <= m_texturePoolByHandle.size() &&
                 m_texturePoolByHandle[idHit.handle - 1] != nullptr &&
                 m_texturePoolByHandle[idHit.handle - 1]->texture) {
+                cacheHit = true;
                 bindResident(idHit.handle, idKey.importDxgiFormat);
                 RecordFrameTexture(entry.descriptorBytes, idHit.handle, idKey.importDxgiFormat,
                                    m_texturePoolByHandle[idHit.handle - 1]->gen, entry.contentId, mipCount);
                 continue;
             }
         }
+        static const bool s_modEarly = !MclaEnvFlagOn("MCLA_NO_MOD_EARLY");
+        if (useContentId && s_modEarly) {
+            if (const auto earlyOv = renderer::ModTextureManager::Instance().FindOverride(entry.contentId, gtd.baseAddress)) {
+                TextureCacheKey ek = {};
+                ek.contentHash = entry.contentId;
+                ek.guestAddress = gtd.baseAddress;
+                ek.payloadBytes = static_cast<uint32_t>(earlyOv->rgba.size());
+                ek.xenosFormat = plan.xenosFormat;
+                ek.importDxgiFormat = static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM);
+                ek.width = earlyOv->width;
+                ek.height = earlyOv->height;
+                ek.depthOrArraySize = 1;
+                ek.mipCount = 1u;
+                ek.hostFlags = 1u;
+                ek.dataVersion = 0;
+                TextureCacheEntry eh = {};
+                if (m_textureCache.Find(ek, eh) && eh.residency != TextureResidency::Absent &&
+                    eh.handle != 0 && eh.handle <= m_texturePoolByHandle.size() &&
+                    m_texturePoolByHandle[eh.handle - 1] != nullptr &&
+                    m_texturePoolByHandle[eh.handle - 1]->texture) {
+                    bindResident(eh.handle, ek.importDxgiFormat);
+                    RecordFrameTexture(entry.descriptorBytes, eh.handle, ek.importDxgiFormat,
+                                       m_texturePoolByHandle[eh.handle - 1]->gen, entry.contentId, 1u,
+                                       earlyOv->width, earlyOv->height);
+                    continue;
+                }
+            }
+        }
+        static const bool s_texBindDiag = MclaEnvFlagOn("MCLA_TEXBIND_DIAG");
+        if (s_texBindDiag) {
+            static std::atomic<uint64_t> s_tbd{0};
+            const uint64_t q = ++s_tbd;
+            if (q <= 500 || (q % 100) == 0) {
+                uint64_t d0 = 0, d1 = 0, d2 = 0;
+                std::memcpy(&d0, entry.descriptorBytes, 8);
+                std::memcpy(&d1, entry.descriptorBytes + 8, 8);
+                std::memcpy(&d2, entry.descriptorBytes + 16, 8);
+                uint64_t ph = 1469598103934665603ull;
+                if (entry.mipPayloads[0]) {
+                    const size_t hn = std::min<size_t>(256u, entry.mipBytes[0]);
+                    for (size_t i = 0; i < hn; ++i) {
+                        ph ^= entry.mipPayloads[0][i];
+                        ph *= 1099511628211ull;
+                    }
+                }
+                MCLA_LOG_INFO("TEXBIND-DIAG #{} cid={} use={} hit={} base={:08X} {}x{} fmt={} mips={} ph={:016X} d={:016X}{:016X}{:016X}",
+                              q, entry.contentId, useContentId ? 1 : 0, cacheHit ? 1 : 0,
+                              gtd.baseAddress, gtd.width, gtd.height, gtd.xenosFormat, mipCount,
+                              ph, d0, d1, d2);
+            }
+        }
         const int64_t dcE0 = DcNowNs();
         struct DcEx { int64_t t; ~DcEx() { if (TempPerfStagesEnabled()) g_dcExpandNs += DcNowNs() - t; } } dcEx{dcE0};
         if (plan.mode == native::TextureUploadMode::CpuExpand) {
+            (entry.expPayloads[0] ? g_prepExpandUsed : g_renderExpand).fetch_add(1, std::memory_order_relaxed);
+            const uint64_t pu = g_prepExpandUsed.load(std::memory_order_relaxed);
+            const uint64_t re = g_renderExpand.load(std::memory_order_relaxed);
+            if (((pu + re) % 2000u) == 0u)
+                MCLA_LOG_ERROR("TEX-EXPAND-SITE prep={} render={} (off: MCLA_NO_PREP_EXPAND=1)", pu, re);
+        }
+        if (plan.mode == native::TextureUploadMode::CpuExpand && entry.expPayloads[0]) {
+            payload = entry.expPayloads[0];
+            payloadBytes = entry.expBytes[0];
+        } else if (plan.mode == native::TextureUploadMode::CpuExpand) {
             native::TextureRefusal expandRefusal = native::TextureRefusal::None;
             if (!native::ExpandTextureToImportBytes(plan, payload, payloadBytes, m_importScratch,
                                                     &expandRefusal)) {
@@ -5453,25 +5793,17 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             payloadBytes = static_cast<uint32_t>(m_importScratch.size());
         }
 
-            // F-914 (c): the legals font atlas has a white-transparent halo (RGB=255,
-            // alpha=0) around every glyph stroke. In ga058 (video), raw BC2 white
-            // was kept, rendering visible text. Rewriting white to black causes quads
-            // sampling the halo to render black (disappearing text). Default OFF (0);
-            // enable with MCLA_HALO_FIX=1.
             if (payload != nullptr && payloadBytes > 0) {
                 static int s_enableHaloFix = -1;
                 if (s_enableHaloFix < 0) {
-                    const char* e = std::getenv("MCLA_HALO_FIX");
-                    s_enableHaloFix = (e && e[0] == '1') ? 1 : 0;
+                    const char* halo = std::getenv("MCLA_HALO_FIX");
+                    s_enableHaloFix = (halo && halo[0] == '1') ? 1 : 0;
                 }
                 uint32_t haloFixed = 0;
                 uint8_t minA = 255, maxA = 0;
                 uint32_t whiteTransp = 0;
-                // PERF: the scan is diagnostic-only unless the fix is on; run it only on the
-                // rows HALO-DIAG actually prints (same cadence as s_haloDiagRows below).
-                static std::atomic<uint32_t> s_haloPeek{0};
-                const uint32_t hpk = s_haloPeek.fetch_add(1, std::memory_order_relaxed) + 1u;
-                const bool doHaloScan = s_enableHaloFix == 1 || hpk <= kRefuseLogFirst || (hpk % kRefuseLogEvery) == 0u;
+
+                const bool doHaloScan = s_enableHaloFix == 1 && plan.mode != native::TextureUploadMode::DirectBlockCopy;
                 for (uint32_t k = 0; doHaloScan && k + 3 < payloadBytes; k += 4) {
                     if (payload[k+3] < minA) minA = payload[k+3];
                     if (payload[k+3] > maxA) maxA = payload[k+3];
@@ -5486,16 +5818,7 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                         }
                     }
                 }
-                // F-914: both rows are PER-BIND -- ga062 carries 166,456
-                // HALO-DIAG (#3 marker) and 91,322 HALO-FIX (#5) rows, ~13% of
-                // the log together. House cadence (kRefuseLogFirst=8 /
-                // kRefuseLogEvery=200, :266-269): first 8 then every 200th, so
-                // the census still fires (rule 19: a silent marker's zero is
-                // vacuous). HALO-DIAG's format is kept BYTE-IDENTICAL --
-                // `HALO-DIAG guest=` is cited verbatim in
-                // docs/analysis-20261028/random-glyphs.md. HALO-FIX previously
-                // printed a hardcoded `#1` on all 91,322 rows; it now prints its
-                // true counter.
+
                 static std::atomic<uint32_t> s_haloDiagRows{0};
                 const uint32_t hdN =
                     s_haloDiagRows.fetch_add(1, std::memory_order_relaxed) + 1u;
@@ -5513,71 +5836,35 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
                 }
             }
 
-            // F-918 ATLAS-TESTPAT: the font atlas decodes to real glyphs (viewed:
-            // read bleeding ABCDEF/0123 row bands), so the tofu must be in the
-            // quads. Paint a 2-texel-row rainbow over every alpha>0 texel of the
-            // atlas ONLY, keeping alpha. Then every glyph block on screen shows the
-            // row band its quad samples in colour -- the user's readout of v.
-            // Must run BEFORE the content hash so the cache key matches what is
-            // uploaded. Toggle off with env MCLA_ATLAS_TESTPAT=0.
-            {
-                static const bool s_testPat = [](){
-                    const char* e = std::getenv("MCLA_ATLAS_TESTPAT");
-                    return (e != nullptr && e[0] == '1');
-                }();
-                if (s_testPat && gtd.baseAddress == 0x13BCC000u &&
-                    gtd.width == 256u && gtd.height == 256u && payloadBytes == 262144u) {
-                    static const uint8_t kBands[7][3] = {
-                        {255, 64, 64},   // red
-                        {64, 255, 64},   // green
-                        {64, 64, 255},   // blue
-                        {255, 255, 64},  // yellow
-                        {255, 64, 255},  // magenta
-                        {64, 255, 255},  // cyan
-                        {255, 255, 255}, // white
-                    };
-                    for (uint32_t y = 0u; y < 256u; ++y) {
-                        const uint8_t* band = kBands[(y / 2u) % 7u];
-                        uint8_t* row = const_cast<uint8_t*>(payload) + static_cast<size_t>(y) * 1024u;
-                        for (uint32_t x = 0u; x < 256u; ++x) {
-                            uint8_t* t = row + static_cast<size_t>(x) * 4u;
-                            if (t[3] != 0) {
-                                t[0] = band[0];
-                                t[1] = band[1];
-                                t[2] = band[2];
-                            }
-                        }
-                    }
-                    static std::atomic<uint32_t> s_testPatCount{0};
-                    const uint32_t tn = s_testPatCount.fetch_add(1) + 1;
-                    if (tn <= 4 || (tn % 5000) == 0) {
-                        MCLA_LOG_WARN("ATLAS-TESTPAT #{} painted 256x256 atlas (2-row bands, "
-                                      "7 colours) -- alpha preserved",
-                                      tn);
-                    }
-                }
-            }
-        // --- Cache key: content hash + the geometry that determines the host
-        // resource (resource_cache.h:112-133). dataVersion is left 0: the
-        // producer has no version counter today, and the content hash already
-        // discriminates a changed payload -- which is the point of keying on it.
         const int64_t dcH0 = (!useContentId && TempPerfStagesEnabled()) ? DcNowNs() : 0;
         const uint64_t contentHash = useContentId ? entry.contentId : HashTextureContent(payload, payloadBytes);
         if (!useContentId && TempPerfStagesEnabled()) { g_dcHashNs += DcNowNs() - dcH0; g_dcHashBytes += payloadBytes; }
+        const auto modOv = renderer::ModTextureManager::Instance().FindOverride(contentHash, gtd.baseAddress);
+        if (modOv) {
+            static std::unordered_set<uint64_t> s_modReplacedLogged;
+            if (s_modReplacedLogged.insert(contentHash).second) {
+                MCLA_LOG_INFO("MOD-TEX: replaced hash={:016X} ({}x{})", contentHash, modOv->width, modOv->height);
+            }
+        } else {
+            renderer::ModTextureManager::Instance().MaybeDumpTexture(
+                contentHash, gtd.baseAddress, gtd.width, gtd.height,
+                payload, payloadBytes,
+                plan.importDxgiFormat ? plan.importDxgiFormat : plan.nativeDxgiFormat);
+        }
         TextureCacheKey key = {};
         key.contentHash = contentHash;
         key.guestAddress = gtd.baseAddress;
-        key.payloadBytes = payloadBytes;
+        key.payloadBytes = modOv ? static_cast<uint32_t>(modOv->rgba.size()) : payloadBytes;
         key.xenosFormat = plan.xenosFormat;
-        key.importDxgiFormat = plan.importDxgiFormat ? plan.importDxgiFormat
-                                                     : plan.nativeDxgiFormat;
-        key.width = gtd.width;
-        key.height = gtd.height;
-        key.depthOrArraySize = 1;  // Refuse(Cube/3D) means only 2D reaches here
-        key.mipCount = mipCount;  // chain level count; the chain's identity is contentHash
-        key.hostFlags = 0;  // no UAV
+        key.importDxgiFormat = modOv ? static_cast<uint32_t>(DXGI_FORMAT_R8G8B8A8_UNORM)
+                                     : (plan.importDxgiFormat ? plan.importDxgiFormat : plan.nativeDxgiFormat);
+        key.width = modOv ? modOv->width : gtd.width;
+        key.height = modOv ? modOv->height : gtd.height;
+        key.depthOrArraySize = 1;
+        key.mipCount = modOv ? 1u : mipCount;
+        key.hostFlags = modOv ? 1u : 0u;
         key.dataVersion = 0;
-        if (useContentId) fillIdKey(key);  // miss inserts under the id key the pre-check looks up
+        if (useContentId && !modOv) fillIdKey(key);
 
         TextureCacheEntry hit = {};
         if (m_textureCache.Find(key, hit) && hit.residency != TextureResidency::Absent &&
@@ -5586,46 +5873,64 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             m_texturePoolByHandle[hit.handle - 1]->texture) {
             bindResident(hit.handle, key.importDxgiFormat);
             RecordFrameTexture(entry.descriptorBytes, hit.handle, key.importDxgiFormat,
-                               m_texturePoolByHandle[hit.handle - 1]->gen, entry.contentId, mipCount);
+                               m_texturePoolByHandle[hit.handle - 1]->gen, entry.contentId, key.mipCount,
+                               modOv ? modOv->width : 0u, modOv ? modOv->height : 0u);
             continue;
         }
 
-        // --- MISS: upload once, then intern. Note the deliberate split from
-        // CreateDecodedTexture(TextureImportDesc): that entry point owns a
-        // single bootstrap texture and commits it as m_decodedTexture, whereas a
-        // cached texture must outlive the frame, so it goes into the resident
-        // pool with its staging buffer attached and is freed only by eviction.
+        native::TextureImportPlan modPlan = {};
         TextureImportDesc imp = {};
-        imp.plan = &plan;
-        if (plan.mode == native::TextureUploadMode::CpuExpand) {
-            imp.mipPayloads[0] = payload;
-            imp.mipBytes[0] = payloadBytes;
-            imp.payloadAlreadyExpanded = true;
+        if (modOv) {
+            modPlan.ok = true;
+            modPlan.mode = native::TextureUploadMode::ScalarCopy;
+            modPlan.nativeDxgiFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            modPlan.importDxgiFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+            modPlan.blockWidth = 1;
+            modPlan.blockHeight = 1;
+            modPlan.texelBytes = 4;
+            modPlan.blockBytes = 4;
+            modPlan.blocksX = modOv->width;
+            modPlan.blocksY = modOv->height;
+            modPlan.formatName = "mod-rgba8";
+            modPlan.linearByteSize = static_cast<uint32_t>(modOv->rgba.size());
+            imp.plan = &modPlan;
+            imp.mipPayloads[0] = modOv->rgba.data();
+            imp.mipBytes[0] = modPlan.linearByteSize;
+            imp.mipCount = 1;
+            imp.width = modOv->width;
+            imp.height = modOv->height;
         } else {
-            imp.mipPayloads[0] = rawPayload;
-            imp.mipBytes[0] = rawPayloadBytes;
+            imp.plan = &plan;
+            if (plan.mode == native::TextureUploadMode::CpuExpand) {
+                imp.mipPayloads[0] = payload;
+                imp.mipBytes[0] = payloadBytes;
+                imp.payloadAlreadyExpanded = true;
+            } else {
+                imp.mipPayloads[0] = rawPayload;
+                imp.mipBytes[0] = rawPayloadBytes;
+            }
+            imp.mipCount = mipCount;
+            for (uint32_t i = 1; i < mipCount; ++i) {
+                imp.mipPayloads[i] = entry.mipPayloads[i];
+                imp.mipBytes[i] = entry.mipBytes[i];
+                imp.expMipPayloads[i] = entry.expPayloads[i];
+                imp.expMipBytes[i] = entry.expBytes[i];
+            }
+            imp.width = gtd.width;
+            imp.height = gtd.height;
         }
-        imp.mipCount = mipCount;
-        for (uint32_t i = 1; i < mipCount; ++i) {   // mips 1..N-1 are raw (CpuExpand expands them inside CreateDecodedTexture)
-            imp.mipPayloads[i] = entry.mipPayloads[i];
-            imp.mipBytes[i] = entry.mipBytes[i];
-        }
-        imp.width = gtd.width;
-        imp.height = gtd.height;
         imp.srvSlot = slot;
 
         Microsoft::WRL::ComPtr<ID3D12Resource> resident;
-        D3D12_GPU_DESCRIPTOR_HANDLE srvGpu = {};
         uint32_t impHeapIdx = UINT32_MAX;
         uint64_t impHeapOffset = 0;
         uint64_t impHeapSize = 0;
         imp.outTexture = &resident;
-        imp.outSrvGpu = &srvGpu;
         imp.outHeapIndex = &impHeapIdx;
         imp.outHeapOffset = &impHeapOffset;
         imp.outHeapSize = &impHeapSize;
         ++g_dcMiss; g_dcMissBytes += payloadBytes; g_dcCache = &m_textureCache;
-        if (TempPerfStagesEnabled()) {   // TEMP-DC-TIMERS: why a miss? never seen / same content again (evicted or key mismatch) / content changed
+        if (TempPerfStagesEnabled()) {
             static std::unordered_map<uint64_t, uint64_t> s_lastContent;
             const uint64_t mk = (uint64_t(gtd.baseAddress) << 24) ^ (uint64_t(gtd.width) << 12) ^ gtd.height ^ (uint64_t(plan.xenosFormat) << 50) ^ (uint64_t(rawPayloadBytes) << 32);
             auto lit = s_lastContent.find(mk);
@@ -5633,12 +5938,20 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
             else if (lit->second == contentHash) ++g_dcMissSame;
             else { ++g_dcMissChanged; lit->second = contentHash; }
         }
+        if (NullSrvTraceOn() && m_presentedFrames >= 2000u && m_presentedFrames < 3200u)
+            MCLA_LOG_ERROR("TEX-IMPORT presented={} base={:08X} {}x{} fmt={} bytes={} cid={:016X} mtRec={} slot={}",
+                           m_presentedFrames, gtd.baseAddress, gtd.width, gtd.height, plan.xenosFormat, payloadBytes,
+                           entry.contentId, uploadCl != m_commandList.Get() ? 1 : 0, slot);
         const int64_t dcM0 = DcNowNs();
         const bool dcOk = CreateDecodedTexture(imp, uploadCl, allowMipgen);
-        if (TempPerfStagesEnabled()) g_dcMissNs += DcNowNs() - dcM0;
+        if (TempPerfStagesEnabled()) {
+            const int64_t elapsed = DcNowNs() - dcM0;
+            g_dcMissNs += elapsed;
+            BindFrameCharge(BindPhase::Import, elapsed);
+        }
         if (!dcOk || !resident) {
-            // CreateDecodedTexture already named and counted the reason.
-            if (useContentId) { if (s_refusedIds.size() > 4096) s_refusedIds.clear(); s_refusedIds.insert(entry.contentId); }  // static refusal (e.g. NoHostFormat): do not re-expand/hash every draw
+
+            if (useContentId) { if (s_refusedIds.size() > 4096) s_refusedIds.clear(); s_refusedIds.insert(entry.contentId); }
             writeNullSrv();
             continue;
         }
@@ -5658,43 +5971,43 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
         rt.heapIndex = impHeapIdx;
         rt.heapOffset = impHeapOffset;
         rt.heapSize = impHeapSize;
-        // No rt.upload: CreateDecodedTexture already retires each upload buffer to the frame fence
-        // (:3334); pinning it for the texture's whole life doubled the cache's real memory.
-        rt.width = gtd.width;
-        rt.height = gtd.height;
-        rt.mipLevels = mipCount;
+
+        rt.width = key.width;
+        rt.height = key.height;
+        const D3D12_RESOURCE_DESC resourceDesc = resident->GetDesc();
+        rt.mipLevels = resourceDesc.MipLevels;
+        rt.resourceFormat = resourceDesc.Format;
         rt.xenosFormat = plan.xenosFormat;
-        rt.importDxgiFormat = key.importDxgiFormat;
 
         TextureCacheEntry ent = {};
         ent.handle = handle;
         ent.uploadedVersion = 0;
         ent.descriptorIndex = slot;
-        ent.residentBytes = payloadBytes;
-        ent.payloadBytes = payloadBytes;
+        uint64_t accountedBytes = impHeapSize;
+        if (accountedBytes == 0) {
+            for (uint32_t m = 0; m < key.mipCount; ++m) {
+                accountedBytes += imp.mipBytes[m];
+            }
+            accountedBytes = (accountedBytes + 65535ull) & ~65535ull;
+            if (accountedBytes == 0) accountedBytes = key.payloadBytes;
+        }
+        ent.residentBytes = static_cast<uint32_t>(std::min<uint64_t>(accountedBytes, UINT32_MAX));
+        ent.payloadBytes = key.payloadBytes;
         ent.residency = TextureResidency::Resident;
-        ent.inFlight = false;  // released at EndFrame by the caller that owns it
+        ent.inFlight = false;
 
-        // Insert may evict. The returned entries are already out of the map and
-        // are MINE to release before adding our own staging SRV.
         std::vector<TextureCache::EvictedTexture> evicted = m_textureCache.Insert(key, ent);
         if (!evicted.empty()) {
+            ++m_texUploadEpoch;
             for (const TextureCache::EvictedTexture& v : evicted) {
                 ReleaseTexturePoolSlot(v.entry.handle);
             }
         }
         bindResident(static_cast<uint32_t>(handle), key.importDxgiFormat);
         RecordFrameTexture(entry.descriptorBytes, static_cast<uint32_t>(handle), key.importDxgiFormat,
-                           rt.gen, entry.contentId, mipCount);
+                           rt.gen, entry.contentId, mipCount, modOv ? modOv->width : 0u, modOv ? modOv->height : 0u);
     }
 
-    // P1 FOLIAGE-BIND (MCLA_FOLIAGE_BIND=1): per-draw 24-byte descriptor ->
-    // staged-SRV dump so a drawn-but-invisible impostor can be joined to its PS
-    // and host SRV. stagedSlots[] is fully resolved here, so this is the honest
-    // "what this draw actually bound" view, unlike TREE-GATE's guest gate byte.
-    // Bounded: passes 1..8 then every 1000th. psHash/pcapDrawSeq come from the
-    // PIXPROBE capture in DrawGuest and are 0 unless MCLA_PIXPROBE=1; drawSeq
-    // (m_cachePipelineDraws) is always live and is the join key with PIXPROBE off.
     if (FoliageBindEnabled() &&
         (m_cachePipelineDraws <= 20 || (m_cachePipelineDraws % 100) == 0)) {
         std::string slots;
@@ -5730,6 +6043,129 @@ uint32_t D3D12Backend::ResolveGuestTexturesToStaging(
     return bound;
 }
 
+void D3D12Backend::GatherStagedGens(const uint32_t (&stagedSlots)[kShaderTextureSlotCount],
+                                    uint32_t (&outGens)[kShaderTextureSlotCount]) {
+    for (uint32_t s = 0; s < kShaderTextureSlotCount; ++s) {
+        const uint32_t slot = stagedSlots[s];
+        outGens[s] = (slot < m_srvSlotGen.size()) ? m_srvSlotGen[slot] : 0u;
+    }
+}
+
+void D3D12Backend::DiagCountDraw(uint32_t guestBase, bool colorWrites) {
+    if (!m_diagEnabled) return;
+    ++m_diagDrawn;
+    if (!colorWrites) return;
+    if (guestBase == 0x400u) ++m_diagWorldDraws;
+    else if (guestBase == 0x1A0u) ++m_diagLightDraws;
+}
+
+void D3D12Backend::SrvPersistClear() {
+    m_srvPersistPending.clear();
+    m_srvPersistPending.reserve(kSrvPersistTables);
+    for (auto& e : m_srvPersist) {
+        e.valid = false;
+        e.keyHash = 0;
+        e.lastUseFence = 0;
+        e.tableIdx = 0;
+    }
+    if (m_srvSlotGen.size() != kSrvStagingHeapSize) m_srvSlotGen.assign(kSrvStagingHeapSize, 0u);
+    else std::fill(m_srvSlotGen.begin(), m_srvSlotGen.end(), 0u);
+}
+
+void D3D12Backend::FillSrvTable(uint32_t tableBaseSlot,
+                                const uint32_t (&stagedSlots)[kShaderTextureSlotCount]) {
+    D3D12_CPU_DESCRIPTOR_HANDLE dstStart(m_srvHeap->GetCPUDescriptorHandleForHeapStart());
+    dstStart.ptr += static_cast<size_t>(tableBaseSlot) * m_srvDescriptorSize;
+    if (m_srvStagingHeap) {
+        D3D12_CPU_DESCRIPTOR_HANDLE srcHandles[kShaderTextureSlotCount];
+        for (uint32_t s = 0; s < kShaderTextureSlotCount; ++s) {
+            srcHandles[s] = StagingSrvCpu(stagedSlots[s]);
+        }
+        const UINT dstRangeSize = kShaderTextureSlotCount;
+        m_device->CopyDescriptors(1, &dstStart, &dstRangeSize,
+                                  kShaderTextureSlotCount, srcHandles, nullptr,
+                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    } else {
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv = {};
+        nullSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        nullSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        nullSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        nullSrv.Texture2D.MipLevels = 1;
+        for (uint32_t s = 0; s < kShaderTextureSlotCount; ++s) {
+            D3D12_CPU_DESCRIPTOR_HANDLE h = dstStart;
+            h.ptr += static_cast<size_t>(s) * m_srvDescriptorSize;
+            m_device->CreateShaderResourceView(nullptr, &nullSrv, h);
+        }
+    }
+    m_srvTableRebuilds.fetch_add(1, std::memory_order_relaxed);
+}
+
+D3D12_GPU_DESCRIPTOR_HANDLE D3D12Backend::SrvPersistTry(
+    const uint32_t (&stagedSlots)[kShaderTextureSlotCount], uint64_t tableHash,
+    bool* outHit, bool* outBuilt) {
+    if (outHit) *outHit = false;
+    if (outBuilt) *outBuilt = false;
+    if (!m_srvHeap || !m_device || !m_srvStagingHeap) return {};
+    if (m_srvSlotGen.size() != kSrvStagingHeapSize) return {};
+    uint32_t gens[kShaderTextureSlotCount] = {};
+    GatherStagedGens(stagedSlots, gens);
+    const uint32_t set = static_cast<uint32_t>(tableHash ^ (tableHash >> 32)) & (kSrvPersistSets - 1u);
+    SrvPersistEntry* ways = &m_srvPersist[static_cast<size_t>(set) * kSrvPersistWays];
+    auto markPending = [this](SrvPersistEntry& entry, uint32_t index) {
+        if (entry.lastUseFence != UINT64_MAX) {
+            entry.lastUseFence = UINT64_MAX;
+            m_srvPersistPending.push_back(index);
+        }
+    };
+    SrvPersistEntry* victim = nullptr;
+    for (uint32_t w = 0; w < kSrvPersistWays; ++w) {
+        SrvPersistEntry& e = ways[w];
+        if (!e.valid) {
+            if (!victim) victim = &e;
+            continue;
+        }
+        if (e.keyHash != tableHash) continue;
+        if (std::memcmp(e.slotVers, stagedSlots, sizeof(stagedSlots)) != 0) continue;
+        if (std::memcmp(e.slotGens, gens, sizeof(gens)) != 0) continue;
+        markPending(e, e.tableIdx);
+        m_srvPersistHits.fetch_add(1, std::memory_order_relaxed);
+        if (outHit) *outHit = true;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu = m_srvHeap->GetGPUDescriptorHandleForHeapStart();
+        gpu.ptr += static_cast<size_t>(SrvPersistBaseSlot() + e.tableIdx * kShaderTextureSlotCount) *
+                   m_srvDescriptorSize;
+        return gpu;
+    }
+    if (!victim) {
+        const uint64_t completed = m_fence ? m_fence->GetCompletedValue() : 0ull;
+        uint64_t oldest = UINT64_MAX;
+        for (uint32_t w = 0; w < kSrvPersistWays; ++w) {
+            SrvPersistEntry& e = ways[w];
+            if (e.valid && e.lastUseFence <= completed && e.lastUseFence < oldest) {
+                oldest = e.lastUseFence;
+                victim = &e;
+            }
+        }
+    }
+    if (!victim) {
+        m_srvPersistFull.fetch_add(1, std::memory_order_relaxed);
+        return {};
+    }
+    const uint32_t tableIdx = static_cast<uint32_t>(victim - m_srvPersist);
+    FillSrvTable(SrvPersistBaseSlot() + tableIdx * kShaderTextureSlotCount, stagedSlots);
+    victim->keyHash = tableHash;
+    std::memcpy(victim->slotVers, stagedSlots, sizeof(stagedSlots));
+    std::memcpy(victim->slotGens, gens, sizeof(gens));
+    markPending(*victim, tableIdx);
+    victim->tableIdx = tableIdx;
+    victim->valid = true;
+    m_srvPersistBuilds.fetch_add(1, std::memory_order_relaxed);
+    if (outBuilt) *outBuilt = true;
+    D3D12_GPU_DESCRIPTOR_HANDLE gpu = m_srvHeap->GetGPUDescriptorHandleForHeapStart();
+    gpu.ptr += static_cast<size_t>(SrvPersistBaseSlot() + tableIdx * kShaderTextureSlotCount) *
+               m_srvDescriptorSize;
+    return gpu;
+}
+
 D3D12_GPU_DESCRIPTOR_HANDLE D3D12Backend::CommitSrvTableFromStaging(
     const uint32_t (&stagedSlots)[kShaderTextureSlotCount], uint64_t tableHash,
     DrawRecorder* rec, const std::vector<FallbackSrv>* fallbackSrvs,
@@ -5748,20 +6184,41 @@ D3D12_GPU_DESCRIPTOR_HANDLE D3D12Backend::CommitSrvTableFromStaging(
     const uint32_t cacheIdx =
         static_cast<uint32_t>((tableHash ^ (tableHash >> 32)) & (kSrvTableCacheSlots - 1u));
     SrvTableCacheEntry& ce = cache.entries[cacheIdx];
-    static const bool s_noSrvCache = std::getenv("MCLA_NO_SRV_TABLE_CACHE") != nullptr;  // A/B kill-switch
+    static const bool s_noSrvCache = std::getenv("MCLA_NO_SRV_TABLE_CACHE") != nullptr;
+    bool genMatch = false;
     if (!s_noSrvCache && noFallbacks && ce.valid && ce.epoch == m_srvTableEpoch &&
         ce.frameSlot == frameSlot && ce.keyHash == tableHash &&
         std::memcmp(ce.slotVers, stagedSlots, sizeof(stagedSlots)) == 0) {
+        uint32_t gens[kShaderTextureSlotCount] = {};
+        GatherStagedGens(stagedSlots, gens);
+        genMatch = (std::memcmp(ce.slotGens, gens, sizeof(gens)) == 0);
+        if (!genMatch) {
+            m_srvGenStale.fetch_add(1, std::memory_order_relaxed);
+            ce.valid = false;
+        }
+    }
+    if (genMatch) {
         if (mtRec) rec->srvTableGpu = ce.gpu; else m_currentSrvTableGpu = ce.gpu;
+        m_srvTableCacheHits.fetch_add(1, std::memory_order_relaxed);
         if (outCacheHits) *outCacheHits += boundCount;
         else if (!mtRec) m_stats.cacheHits += boundCount;
         return ce.gpu;
     }
 
-    static const bool s_noSrvRingExpand = [] {
-        const char* e = std::getenv("MCLA_NO_SRV_RING_EXPAND");
-        return e && e[0] == '1';
-    }();
+    static const bool s_srvPersistOptIn = std::getenv("MCLA_SRV_TABLE_PERSIST") != nullptr;
+    static const bool s_noSrvPersist = std::getenv("MCLA_NO_SRV_TABLE_PERSIST") != nullptr;
+    if (s_srvPersistOptIn && !s_noSrvPersist && !mtRec && noFallbacks) {
+        bool pHit = false, pBuilt = false;
+        const D3D12_GPU_DESCRIPTOR_HANDLE pgpu = SrvPersistTry(stagedSlots, tableHash, &pHit, &pBuilt);
+        if (pgpu.ptr != 0) {
+            m_currentSrvTableGpu = pgpu;
+            if (outCacheHits) *outCacheHits += boundCount;
+            else m_stats.cacheHits += boundCount;
+            return pgpu;
+        }
+    }
+
+    static const bool s_noSrvRingExpand = MclaEnvFlagOn("MCLA_NO_SRV_RING_EXPAND");
     uint32_t tableIdx = 0;
     bool clamped = false;
     uint32_t ringSliceCap = 0;
@@ -5805,30 +6262,10 @@ D3D12_GPU_DESCRIPTOR_HANDLE D3D12Backend::CommitSrvTableFromStaging(
     const uint32_t tableBaseSlot =
         kSrvHeapBaseCount +
         (frameSlot * globalRingCap + tableIdx) * kShaderTextureSlotCount;
-    D3D12_CPU_DESCRIPTOR_HANDLE dstStart(m_srvHeap->GetCPUDescriptorHandleForHeapStart());
-    dstStart.ptr += static_cast<size_t>(tableBaseSlot) * m_srvDescriptorSize;
-    if (m_srvStagingHeap) {
-        D3D12_CPU_DESCRIPTOR_HANDLE srcHandles[kShaderTextureSlotCount];
-        for (uint32_t s = 0; s < kShaderTextureSlotCount; ++s) {
-            srcHandles[s] = StagingSrvCpu(stagedSlots[s]);
-        }
-        const UINT dstRangeSize = kShaderTextureSlotCount;
-        m_device->CopyDescriptors(1, &dstStart, &dstRangeSize,
-                                  kShaderTextureSlotCount, srcHandles, nullptr,
-                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-    } else {
-        D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv = {};
-        nullSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        nullSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        nullSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        nullSrv.Texture2D.MipLevels = 1;
-        for (uint32_t s = 0; s < kShaderTextureSlotCount; ++s) {
-            D3D12_CPU_DESCRIPTOR_HANDLE h = dstStart;
-            h.ptr += static_cast<size_t>(s) * m_srvDescriptorSize;
-            m_device->CreateShaderResourceView(nullptr, &nullSrv, h);
-        }
-    }
+    FillSrvTable(tableBaseSlot, stagedSlots);
     if (fallbackSrvs) {
+        D3D12_CPU_DESCRIPTOR_HANDLE dstStart(m_srvHeap->GetCPUDescriptorHandleForHeapStart());
+        dstStart.ptr += static_cast<size_t>(tableBaseSlot) * m_srvDescriptorSize;
         for (const FallbackSrv& fb : *fallbackSrvs) {
             D3D12_CPU_DESCRIPTOR_HANDLE hRing = dstStart;
             hRing.ptr += static_cast<size_t>(fb.idx) * m_srvDescriptorSize;
@@ -5844,6 +6281,7 @@ D3D12_GPU_DESCRIPTOR_HANDLE D3D12Backend::CommitSrvTableFromStaging(
         ce.frameSlot = frameSlot;
         ce.keyHash = tableHash;
         std::memcpy(ce.slotVers, stagedSlots, sizeof(stagedSlots));
+        GatherStagedGens(stagedSlots, ce.slotGens);
         ce.gpu = tableGpu;
         ce.valid = true;
     }
@@ -5854,7 +6292,17 @@ D3D12_GPU_DESCRIPTOR_HANDLE D3D12Backend::CommitSrvTableFromStaging(
     return tableGpu;
 }
 
-extern std::atomic<bool> g_moviePhase;  // set in patches.cpp on 'activemovie'
+extern std::atomic<bool> g_moviePhase;
+
+uint32_t D3D12Backend::TexBindSetSlots() {
+    static const uint32_t v = [] {
+        const char* e = std::getenv("MCLA_TEXBIND_SETS");
+        const unsigned long n = e ? std::strtoul(e, nullptr, 10) : 0ul;
+        if (n < 64ul || (n & (n - 1ul)) != 0ul) return D3D12Backend::kTexBindSetWays;
+        return static_cast<uint32_t>(n > D3D12Backend::kTexBindSetMaxWays ? D3D12Backend::kTexBindSetMaxWays : n);
+    }();
+    return v;
+}
 
 uint32_t D3D12Backend::BindGuestTextures(const GuestTextureEntry* entries, uint32_t count, DrawRecorder* rec) {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
@@ -5862,18 +6310,23 @@ uint32_t D3D12Backend::BindGuestTextures(const GuestTextureEntry* entries, uint3
 }
 
 uint32_t D3D12Backend::BindGuestTexturesUnlocked(const GuestTextureEntry* entries, uint32_t count, DrawRecorder* rec,
-                                                  uint64_t commandOrder) {
+                                                  uint64_t commandOrder, uint64_t psProgramHash, F9T13Bind* f9T13) {
+    if (f9T13) *f9T13 = F9T13Bind{};
+    if (ReflShadowEnabled()) t_f9ShadowProducer = F9ShadowProducer{};
     if (!m_srvHeap || !m_device) return 0;
     if (count > kMaxGuestTextureDescriptors) count = kMaxGuestTextureDescriptors;
     if (count == 0 || entries == nullptr) return 0;
+    if (f9T13) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (entries[i].descriptorIndex != 13u) continue;
+            f9T13->present = true;
+            f9T13->entryIndex = i;
+            ++f9T13->entries;
+        }
+        f9T13->overwritten = f9T13->entries > 1u;
+    }
 
-    // MCLA_FACE_TEX=1 (2026-11-20, log-only): unique bound-texture census with
-    // the decoded descriptor fields, so the cutscene face texture can be named
-    // without guessing. Capped and de-duplicated; no guest byte is touched.
-    static const bool s_faceTex = [] {
-        const char* e = std::getenv("MCLA_FACE_TEX");
-        return e && e[0] == '1';
-    }();
+    static const bool s_faceTex = MclaEnvFlagOn("MCLA_FACE_TEX");
     if (s_faceTex && g_moviePhase.load(std::memory_order_relaxed)) {
         static std::unordered_set<uint64_t> s_seenTex;
         for (uint32_t i = 0; i < count; ++i) {
@@ -5898,34 +6351,115 @@ uint32_t D3D12Backend::BindGuestTexturesUnlocked(const GuestTextureEntry* entrie
     }
 
     const bool mtRec = (rec != nullptr);
+    if (!mtRec && !m_mainListOpen) return 0;
     if (!mtRec) ++m_srvRingPassesFrame;
 
-    static const bool s_noTexBindSkip = [] {
-        const char* e = std::getenv("MCLA_NO_TEXBIND_SKIP");
-        return e && e[0] == '1';
-    }();
-    // TEXSET: main-thread memo widened from "previous draw" to a 32-way set keyed by the
-    // texture set, so A-B-A-B alternation hits too. Same validity witnesses per entry.
-    // MCLA_NO_TEXSET=1 restores the single memo. PixProbe keeps the single memo (its
-    // hit path restores the last-bind snapshot only).
-    static const bool s_noTexSet = [] { const char* e = std::getenv("MCLA_NO_TEXSET"); return e && e[0] == '1'; }();
+    static const bool s_noTexBindSkip = MclaEnvFlagOn("MCLA_NO_TEXBIND_SKIP");
+
+    static const bool s_noTexSet = MclaEnvFlagOn("MCLA_NO_TEXSET");
+    static const bool s_legacySetSize = MclaEnvFlagOn("MCLA_NO_EXPANDED_TEXSET");
     TexBindMemo* memoP = mtRec ? &rec->texBindMemo : &m_mainTexBindMemo;
     if (!mtRec && !s_noTexSet && !PixProbeEnabled()) {
         uint64_t h = 0xcbf29ce484222325ull ^ count;
         for (uint32_t i = 0; i < count; ++i)
             h = ((h ^ entries[i].contentId) * 0x100000001b3ull ^ entries[i].descriptorIndex) * 0x9E3779B97F4A7C15ull;
-        // 256 ways measured no better (seed 0x9 memoMiss 46-51k/2 s either way): misses are per-frame/per-pass compulsory (missWhy).
-        memoP = &m_texBindSet[(h >> 32) & (kTexBindSetWays - 1u)];
+        const uint32_t setSlots = TexBindSetSlots();
+        if (m_texBindSet.size() != setSlots) m_texBindSet.assign(setSlots, TexBindMemo{});
+        const uint32_t setMask = s_legacySetSize ? 31u : (setSlots - 1u);
+        memoP = &m_texBindSet[(h >> 32) & setMask];
     }
     TexBindMemo& memo = *memoP;
+    uint32_t shadowEntry = UINT32_MAX;
+    if (ReflShadowEnabled() && psProgramHash == kReflShadowPs &&
+        g_f9State.load(std::memory_order_relaxed) == 2) {
+        for (uint32_t i = 0; i < count; ++i) {
+            if (entries[i].descriptorIndex != kReflShadowSlot) continue;
+            if (shadowEntry != UINT32_MAX) {
+                shadowEntry = UINT32_MAX;
+                break;
+            }
+            shadowEntry = i;
+        }
+    }
+    const auto f9ShadowProducerNote = [](uint32_t state, uint32_t key, uint64_t order,
+                                        uint32_t chainKey, uint64_t chainOrder) {
+        if (key == 0 && chainKey == UINT32_MAX) return;
+        t_f9ShadowProducer.state = state;
+        t_f9ShadowProducer.resolveKey = key;
+        t_f9ShadowProducer.chainKey = chainKey;
+        t_f9ShadowProducer.writeOrder = chainKey != UINT32_MAX ? chainOrder : order;
+        t_f9ShadowProducer.chainOrder = chainOrder;
+    };
+    const auto f9ShadowMemoNote = [&]() {
+        if (shadowEntry == UINT32_MAX) return;
+        const TexBindMemoSlot& s = memo.slots[shadowEntry];
+        f9ShadowProducerNote(kF9ShadowProdMemo, s.resolvedKey, s.resolvedWriteOrder,
+                             s.resolvedChainKey, s.resolvedChainOrder);
+    };
+    const auto f9MemoNote = [&]() {
+        if (!f9T13 || !f9T13->present || !memo.usesResolvedRt ||
+            f9T13->entryIndex >= kMaxPreparedTextureSlots) return;
+        const uint32_t rk = memo.slots[f9T13->entryIndex].resolvedKey;
+        if (rk == 0) return;
+        f9T13->memoHit = true;
+        f9T13->resolveKey = rk;
+        f9T13->writeOrder = memo.slots[f9T13->entryIndex].resolvedChainKey != UINT32_MAX
+                                ? memo.slots[f9T13->entryIndex].resolvedChainOrder
+                                : memo.slots[f9T13->entryIndex].resolvedWriteOrder;
+    };
     const uint64_t rtEpoch = m_rtPassEpoch.load(std::memory_order_acquire);
+    const bool resolveStateChanged = memo.rtPassEpoch != rtEpoch ||
+        (memo.usesResolvedRt && memo.resolveGen != m_resolveGeneration);
+    bool resolvedOk = memo.rtPassEpoch == rtEpoch || memo.resolvedMapSize == m_resolved.size();
+    if (resolvedOk && memo.resolvedFallback &&
+        (resolveStateChanged || memo.resolvedMapSize != m_resolved.size())) {
+        resolvedOk = false;
+    }
+    if (resolvedOk && memo.valid && memo.count == count && memo.usesResolvedRt &&
+        memo.srvTableEpoch == m_srvTableEpoch) {
+        for (uint32_t i = 0; i < count; ++i) {
+            const TexBindMemoSlot& slot = memo.slots[i];
+            const uint64_t entryOrder = entries[i].drawOrder != 0 ? entries[i].drawOrder : commandOrder;
+            if ((slot.resolvedPendingOrder != 0 && ResolveOrderAccepts(slot.resolvedPendingOrder, entryOrder)) ||
+                (slot.resolvedKey != 0 && !ResolveOrderAccepts(slot.resolvedWriteOrder, entryOrder))) {
+                resolvedOk = false;
+                break;
+            }
+            if (slot.resolvedChainKey != UINT32_MAX) {
+                const auto mc = m_resMips.find(slot.resolvedChainKey);
+                if (mc == m_resMips.end() || !mc->second.created || !mc->second.tex.res ||
+                    mc->second.filledMask != mc->second.fullMask ||
+                    mc->second.tex.lastWriteOrder != slot.resolvedChainOrder ||
+                    !ResolveOrderAccepts(slot.resolvedChainOrder, entryOrder)) {
+                    resolvedOk = false;
+                    break;
+                }
+            }
+            if (!resolveStateChanged || slot.resolvedKey == 0) continue;
+            const uint32_t rk = slot.resolvedKey;
+            auto rit = m_resolved.find(rk);
+            if (rit == m_resolved.end() || !rit->second.valid || !rit->second.res ||
+                rit->second.lastWriteOrder != slot.resolvedWriteOrder ||
+                rit->second.contentGen != slot.resolvedContentGen) {
+                resolvedOk = false;
+                break;
+            }
+        }
+    }
+    static const bool s_noCrossFrameTexBind = MclaEnvFlagOn("MCLA_NO_CROSSFRAME_TEXBIND");
+    const bool sameFrame = (memo.frameBegins == m_beginFrameBegins && memo.frameIndex == m_frameIndex && memo.srvTableGpu.ptr != 0);
+    static const bool s_texBindXFrameForce = [] {
+        const char* e = std::getenv("MCLA_TEXBIND_XFRAME_FORCE");
+        return e != nullptr && e[0] == '1';
+    }();
+    const bool crossFrameEligible = s_texBindXFrameForce
+        ? (!sameFrame && memo.valid)
+        : (!sameFrame && !s_noCrossFrameTexBind && !PixProbeEnabled() && memo.hasStaged);
     if (!s_noTexBindSkip && memo.valid &&
-        memo.frameBegins == m_beginFrameBegins &&
-        memo.frameIndex == m_frameIndex &&
+        (sameFrame || crossFrameEligible) &&
         memo.srvTableEpoch == m_srvTableEpoch &&
-        memo.rtPassEpoch == rtEpoch &&
-        memo.count == count &&
-        memo.srvTableGpu.ptr != 0) {
+        resolvedOk &&
+        memo.count == count) {
         bool match = true;
         for (uint32_t i = 0; i < count; ++i) {
             const GuestTextureEntry& e = entries[i];
@@ -5933,40 +6467,93 @@ uint32_t D3D12Backend::BindGuestTexturesUnlocked(const GuestTextureEntry* entrie
             if (e.descriptorIndex != m.descriptorIndex ||
                 e.mipCount != m.mipCount ||
                 e.contentId != m.contentId ||
-                (e.contentId == 0 && e.mipPayloads[0] != nullptr) ||
-                std::memcmp(e.descriptorBytes, m.descriptorBytes, 24) != 0) {
+                (e.contentId == 0 && e.mipPayloads[0] != nullptr)) {
+                match = false;
+                break;
+            }
+            uint64_t e0, e1, e2, m0w, m1w, m2w;
+            std::memcpy(&e0, e.descriptorBytes, 8);
+            std::memcpy(&e1, e.descriptorBytes + 8, 8);
+            std::memcpy(&e2, e.descriptorBytes + 16, 8);
+            std::memcpy(&m0w, m.descriptorBytes, 8);
+            std::memcpy(&m1w, m.descriptorBytes + 8, 8);
+            std::memcpy(&m2w, m.descriptorBytes + 16, 8);
+            if (((e0 ^ m0w) | (e1 ^ m1w) | (e2 ^ m2w)) != 0) {
                 match = false;
                 break;
             }
         }
         if (match) {
-            if (mtRec) {
-                rec->srvTableGpu = memo.srvTableGpu;
-                rec->cacheHits += memo.boundCount;
-            } else {
-                m_currentSrvTableGpu = memo.srvTableGpu;
-                m_stats.cacheHits += memo.boundCount;
-                if (PixProbeEnabled() && s_pixprobeMemoFrameBegins == m_beginFrameBegins) {
-                    std::memcpy(s_pixprobeStagedSlots, s_pixprobeMemoStagedSlots, sizeof(s_pixprobeStagedSlots));
-                    s_pixprobeTexCount = s_pixprobeMemoTexCount;
-                    for (uint32_t i = 0; i < s_pixprobeMemoTexCount; ++i) {
-                        s_pixprobeTex[i] = s_pixprobeMemoTex[i];
-                    }
-                    s_pixprobeCurSamplesSceneColor = s_pixprobeMemoSamplesSceneColor;
+            if (sameFrame) {
+                if (resolveStateChanged) {
+                    memo.rtPassEpoch = rtEpoch;
+                    memo.resolvedMapSize = m_resolved.size();
+                    memo.resolveGen = m_resolveGeneration;
                 }
+                if (mtRec) {
+                    rec->srvTableGpu = memo.srvTableGpu;
+                    rec->cacheHits += memo.boundCount;
+                } else {
+                    m_currentSrvTableGpu = memo.srvTableGpu;
+                    m_stats.cacheHits += memo.boundCount;
+                    if (PixProbeEnabled() && s_pixprobeMemoFrameBegins == m_beginFrameBegins) {
+                        std::memcpy(s_pixprobeStagedSlots, s_pixprobeMemoStagedSlots, sizeof(s_pixprobeStagedSlots));
+                        s_pixprobeTexCount = s_pixprobeMemoTexCount;
+                        for (uint32_t i = 0; i < s_pixprobeMemoTexCount; ++i) {
+                            s_pixprobeTex[i] = s_pixprobeMemoTex[i];
+                        }
+                        s_pixprobeCurSamplesSceneColor = s_pixprobeMemoSamplesSceneColor;
+                    }
+                }
+                if (!mtRec) {
+                    ++g_tbAcc[5];
+                    s_texSetHits.fetch_add(1, std::memory_order_relaxed);
+                }
+                f9MemoNote();
+                f9ShadowMemoNote();
+                return memo.boundCount;
             }
-            if (!mtRec) ++g_tbAcc[5];
-            return memo.boundCount;
+            const bool timeCommit = !mtRec && TempPerfStagesEnabled();
+            const int64_t cfT0 = timeCommit ? DcNowNs() : 0;
+            bool cfClamped = false;
+            const D3D12_GPU_DESCRIPTOR_HANDLE cfGpu = CommitSrvTableFromStaging(
+                memo.stagedSlots, memo.tableHash, rec, nullptr, memo.boundCount,
+                mtRec ? &rec->cacheHits : nullptr, &cfClamped);
+            if (timeCommit) {
+                const int64_t elapsed = DcNowNs() - cfT0;
+                g_tbAcc[2] += elapsed;
+                BindFrameCharge(BindPhase::Commit, elapsed);
+            }
+            if (!cfClamped && cfGpu.ptr != 0) {
+                if (f9T13 && f9T13->present) {
+                    f9T13->tableClamped = false;
+                    f9T13->tableCommitted = true;
+                }
+                memo.frameBegins = m_beginFrameBegins;
+                memo.frameIndex = m_frameIndex;
+                memo.rtPassEpoch = rtEpoch;
+                memo.resolvedMapSize = m_resolved.size();
+                memo.resolveGen = m_resolveGeneration;
+                memo.srvTableGpu = cfGpu;
+                if (!mtRec) {
+                    ++g_tbAcc[5];
+                    s_texSetHits.fetch_add(1, std::memory_order_relaxed);
+                }
+                f9MemoNote();
+                f9ShadowMemoNote();
+                return memo.boundCount;
+            }
         }
     }
     if (!mtRec) {
         ++g_tbAcc[6];
-        // PERF-STAGES missWhy: invalid/frame/srvEpoch/rtEpoch/content (first failing witness).
+        s_texSetMisses.fetch_add(1, std::memory_order_relaxed);
         const int why = !memo.valid ? 0 : (memo.frameBegins != m_beginFrameBegins || memo.frameIndex != m_frameIndex) ? 1
-                      : memo.srvTableEpoch != m_srvTableEpoch ? 2 : memo.rtPassEpoch != rtEpoch ? 3 : 4;
+                      : memo.srvTableEpoch != m_srvTableEpoch ? 2 : !resolvedOk ? 3 : 4;
         ++g_tbMissWhy[why];
     }
-    const int64_t tbT0 = mtRec ? 0 : DcNowNs();
+    const bool timeBind = !mtRec && TempPerfStagesEnabled();
+    const int64_t tbT0 = timeBind ? DcNowNs() : 0;
 
     uint32_t stagedSlots[kShaderTextureSlotCount] = {};
     uint64_t tableHash = 0;
@@ -5974,10 +6561,27 @@ uint32_t D3D12Backend::BindGuestTexturesUnlocked(const GuestTextureEntry* entrie
     std::vector<FallbackSrv>& fallbackSrvs = mtRec ? localFallbackSrvs : m_mainFallbackSrvs;
     fallbackSrvs.clear();
     ID3D12GraphicsCommandList* uploadCl = rec ? rec->list : m_commandList.Get();
+    bool usedResolvedRt = false;
+    uint32_t resolvedKeys[kMaxPreparedTextureSlots] = {};
+    uint64_t resolvedWriteOrders[kMaxPreparedTextureSlots] = {};
+    uint64_t resolvedContentGens[kMaxPreparedTextureSlots] = {};
+    uint64_t resolvedPendingOrders[kMaxPreparedTextureSlots] = {};
+    uint8_t resolvedFallbackFlags[kMaxPreparedTextureSlots] = {};
+    uint32_t resolvedChainKeys[kMaxPreparedTextureSlots] = {};
+    uint64_t resolvedChainOrders[kMaxPreparedTextureSlots] = {};
     const uint32_t bound = ResolveGuestTexturesToStaging(
-        entries, count, uploadCl, !mtRec, stagedSlots, tableHash, &fallbackSrvs, commandOrder);
-    // PIXPROBE: capture the staged SRV index and decoded descriptors on the real
-    // bind path (and snapshot into s_pixprobeMemo* so subsequent memo hits stay accurate).
+        entries, count, uploadCl, !mtRec, stagedSlots, tableHash, &fallbackSrvs, commandOrder, &usedResolvedRt,
+        resolvedKeys, resolvedWriteOrders, resolvedContentGens, resolvedPendingOrders, resolvedFallbackFlags,
+        psProgramHash, f9T13, resolvedChainKeys, resolvedChainOrders);
+    if (!mtRec && !m_mainListOpen) {
+        fallbackSrvs.clear();
+        memo.Invalidate();
+        if (f9T13) *f9T13 = F9T13Bind{};
+        return 0;
+    }
+    bool resolvedFallback = false;
+    for (uint32_t i = 0; i < count; ++i) resolvedFallback |= resolvedFallbackFlags[i] != 0;
+
     if (PixProbeEnabled() && !mtRec) {
         for (uint32_t s = 0; s < 32; ++s) s_pixprobeStagedSlots[s] = stagedSlots[s];
         s_pixprobeTexCount = 0;
@@ -6003,24 +6607,55 @@ uint32_t D3D12Backend::BindGuestTexturesUnlocked(const GuestTextureEntry* entrie
         s_pixprobeMemoFrameBegins = m_beginFrameBegins;
     }
     bool clamped = false;
-    const int64_t tbT1 = mtRec ? 0 : DcNowNs();
+    const int64_t tbT1 = timeBind ? DcNowNs() : 0;
     const D3D12_GPU_DESCRIPTOR_HANDLE tableGpu = CommitSrvTableFromStaging(
         stagedSlots, tableHash, rec, &fallbackSrvs, bound,
         mtRec ? &rec->cacheHits : nullptr, &clamped);
-    if (!mtRec) { g_tbAcc[1] += tbT1 - tbT0; g_tbAcc[2] += DcNowNs() - tbT1; }
+    if (timeBind) {
+        const int64_t resolve = tbT1 - tbT0;
+        const int64_t commit = DcNowNs() - tbT1;
+        g_tbAcc[1] += resolve;
+        g_tbAcc[2] += commit;
+        BindFrameCharge(BindPhase::Resolve, resolve);
+        BindFrameCharge(BindPhase::Commit, commit);
+    }
+    if (f9T13 && f9T13->present) {
+        f9T13->tableClamped = clamped;
+        f9T13->tableCommitted = tableGpu.ptr != 0 && !clamped;
+    }
+    if (shadowEntry != UINT32_MAX && !clamped && tableGpu.ptr != 0) {
+        f9ShadowProducerNote(kF9ShadowProdResolved, resolvedKeys[shadowEntry], resolvedWriteOrders[shadowEntry],
+                             resolvedChainKeys[shadowEntry], resolvedChainOrders[shadowEntry]);
+    }
     if (!s_noTexBindSkip && !clamped && tableGpu.ptr != 0) {
         memo.valid = true;
+        memo.hasStaged = fallbackSrvs.empty();
+        memo.usesResolvedRt = usedResolvedRt;
+        memo.resolvedFallback = resolvedFallback;
+        memo.resolvedMapSize = m_resolved.size();
+        memo.resolveGen = m_resolveGeneration;
         memo.frameBegins = m_beginFrameBegins;
         memo.frameIndex = m_frameIndex;
         memo.srvTableEpoch = m_srvTableEpoch;
         memo.rtPassEpoch = rtEpoch;
+        memo.texUploadEpoch = m_texUploadEpoch;
         memo.count = count;
         memo.boundCount = bound;
+        memo.tableHash = tableHash;
         memo.srvTableGpu = tableGpu;
+        if (memo.hasStaged) {
+            std::memcpy(memo.stagedSlots, stagedSlots, sizeof(stagedSlots));
+        }
         for (uint32_t i = 0; i < count; ++i) {
             memo.slots[i].descriptorIndex = entries[i].descriptorIndex;
             memo.slots[i].mipCount = entries[i].mipCount;
             memo.slots[i].contentId = entries[i].contentId;
+            memo.slots[i].resolvedKey = resolvedKeys[i];
+            memo.slots[i].resolvedChainKey = resolvedChainKeys[i];
+            memo.slots[i].resolvedWriteOrder = resolvedWriteOrders[i];
+            memo.slots[i].resolvedContentGen = resolvedContentGens[i];
+            memo.slots[i].resolvedPendingOrder = resolvedPendingOrders[i];
+            memo.slots[i].resolvedChainOrder = resolvedChainOrders[i];
             std::memcpy(memo.slots[i].descriptorBytes, entries[i].descriptorBytes, 24);
         }
     } else {
@@ -6043,10 +6678,7 @@ void D3D12Backend::BindDecodedTexture(ID3D12GraphicsCommandList* cl, D3D12_GPU_D
 }
 
 static bool SamplerHeapFixEnabled() {
-    static const bool s_on = [] {
-        const char* e = std::getenv("MCLA_NO_SAMPLER_HEAP_FIX");
-        return !(e && e[0] == '1');
-    }();
+    static const bool s_on = !MclaEnvFlagOn("MCLA_NO_SAMPLER_HEAP_FIX");
     return s_on;
 }
 
@@ -6056,19 +6688,19 @@ void D3D12Backend::BindDecodedTextureInternal(ID3D12GraphicsCommandList* cl,
                                               D3D12_GPU_DESCRIPTOR_HANDLE samplerTableGpu,
                                               D3D12_GPU_DESCRIPTOR_HANDLE& boundSrvTableGpu,
                                               D3D12_GPU_DESCRIPTOR_HANDLE& boundSamplerTableGpu,
-                                              ID3D12RootSignature* boundRootSig) {
+                                              ID3D12RootSignature* boundRootSig,
+                                              const p0_audit::P0SamplerOwner* expectedOwner) {
     if (!m_srvHeap || !cl) return;
-    static const bool s_noTexBindSkip = [] {
-        const char* e = std::getenv("MCLA_NO_TEXBIND_SKIP");
-        return e && e[0] == '1';
-    }();
-    // Bind BOTH heaps simultaneously: D3D12 requires all descriptor heaps that
-    // are referenced by descriptor tables to be bound at draw time.
+    static const bool s_noTexBindSkip = MclaEnvFlagOn("MCLA_NO_TEXBIND_SKIP");
+
     ID3D12DescriptorHeap* activeSmp = (SamplerHeapFixEnabled() && m_samplerHeaps[m_activeSamplerHeapIdx].heap)
         ? m_samplerHeaps[m_activeSamplerHeapIdx].heap.Get()
         : m_samplerHeap.Get();
+    const bool ownerFix = SamplerOwnerFixEnabled() && expectedOwner && expectedOwner->internOk;
+    if (ownerFix) activeSmp = static_cast<ID3D12DescriptorHeap*>(expectedOwner->heap);
+    const bool ownerMismatch = ownerFix && BoundSamplerHeapForList(cl) != activeSmp;
     if (m_srvHeap && activeSmp) {
-        if (!heapsBound) {
+        if (!heapsBound || ownerMismatch) {
             ID3D12DescriptorHeap* heaps[] = { m_srvHeap.Get(), activeSmp };
             SetDescriptorHeapsObserved(cl, 2, heaps);
             heapsBound = true;
@@ -6091,7 +6723,8 @@ void D3D12Backend::BindDecodedTextureInternal(ID3D12GraphicsCommandList* cl,
     if (m_samplerHeap) {
         const D3D12_GPU_DESCRIPTOR_HANDLE smpGpu =
             (samplerTableGpu.ptr != 0) ? samplerTableGpu
-                                       : m_samplerHeap->GetGPUDescriptorHandleForHeapStart();
+                                       : (activeSmp ? activeSmp->GetGPUDescriptorHandleForHeapStart()
+                                                    : D3D12_GPU_DESCRIPTOR_HANDLE{});
         if (s_noTexBindSkip || !heapsBound || boundRootSig != m_rootSignature.Get() ||
             boundSamplerTableGpu.ptr != smpGpu.ptr) {
             cl->SetGraphicsRootDescriptorTable(1, smpGpu);
@@ -6100,7 +6733,6 @@ void D3D12Backend::BindDecodedTextureInternal(ID3D12GraphicsCommandList* cl,
     }
 }
 
-// The HostSamplerDesc -> D3D12_SAMPLER_DESC copy (field-for-field; see the notes in BindGuestSampler).
 static D3D12_SAMPLER_DESC ToD3D12SamplerDesc(const native::HostSamplerDesc& h) {
     D3D12_SAMPLER_DESC sd = {};
     sd.Filter = static_cast<D3D12_FILTER>(h.filter);
@@ -6116,18 +6748,12 @@ static D3D12_SAMPLER_DESC ToD3D12SamplerDesc(const native::HostSamplerDesc& h) {
     return sd;
 }
 
-// G0: the two legality checks BindGuestSampler makes, as a predicate (no logging).
 static bool GuestSamplerLegal(const native::HostSamplerDesc& s) {
     return IsLegalD3D12Filter(s.filter) &&
            (s.comparisonFunc == 0 ||
             static_cast<uint32_t>(s.comparisonFunc) == static_cast<uint32_t>(D3D12_COMPARISON_FUNC_NONE));
 }
 
-// G0: bind one sampler per fetch constant at root parameter 1 (s0..s15). Slots that are
-// not decoded or not legal stay neutral. Blocks are deduped by content. A new block needs
-// kSamplerBlockSize free heap entries. Shortcut: the sampler heap is never reset, so a boot gets about
-// (kSamplerHeapSize - 16) / 16 distinct tables; past that the draw binds the neutral block
-// and logs it. Upgrade: a per-frame ring with a fence before reuse.
 bool D3D12Backend::BindGuestSamplerTable(const native::HostSamplerDesc* table, uint32_t mask) {
     return BindGuestSamplerTableInternal(table, mask, m_commandList.Get(), s_heapsBound,
                                          m_samplerTableGpu, s_boundSamplerTableGpu, s_boundRootSig);
@@ -6182,19 +6808,46 @@ bool D3D12Backend::InternGuestSamplerTable(const native::HostSamplerDesc* table,
         key *= 1099511628211ull;
         key ^= (static_cast<uint64_t>(i) << 56) ^ table[i].hash;
     }
-    if (key == 0) key = 1;  // key 0 is reserved exclusively for all-neutral base 0
+    if (key == 0) key = 1;
 
-    auto tryAllocOrRecycle = [&](SamplerHeapInstance& sh) -> uint32_t {
+    struct FastSamplerCacheEntry {
+        uint64_t key = 0;
+        uint32_t heapIdx = UINT32_MAX;
+        uint64_t frameBegins = 0;
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu = {};
+        p0_audit::P0SamplerOwner owner{};
+    };
+    static constexpr uint32_t kFastSamplerSlots = 256;
+    static thread_local FastSamplerCacheEntry s_fastSamplerCache[kFastSamplerSlots];
+    const uint32_t fIdx = static_cast<uint32_t>((key ^ (key >> 32)) & (kFastSamplerSlots - 1u));
+    FastSamplerCacheEntry& fce = s_fastSamplerCache[fIdx];
+    if (fce.key == key && fce.heapIdx == m_activeSamplerHeapIdx &&
+        fce.frameBegins == m_beginFrameBegins && fce.gpu.ptr != 0) {
+        samplerTableGpuOut = fce.gpu;
+        ownerOut = fce.owner;
+        return true;
+    }
+
+    uint32_t waitHeap = UINT32_MAX;
+    uint32_t waitVictim = UINT32_MAX;
+    uint64_t waitSmallestFence = UINT64_MAX;
+    uint64_t completed = 0;
+    bool queried = false;
+    auto tryAllocOrRecycle = [&](uint32_t heapIdx) -> uint32_t {
+        auto& sh = m_samplerHeaps[heapIdx];
         if (sh.heapOffset + kSamplerBlockSize <= kSamplerHeapSize) {
             uint32_t b = sh.heapOffset / kSamplerBlockSize;
             sh.heapOffset += kSamplerBlockSize;
             return b;
         }
-        const uint64_t completed = m_fence ? m_fence->GetCompletedValue() : UINT64_MAX;
+        if (!m_fence) return UINT32_MAX;
+        if (!queried) {
+            completed = m_fence->GetCompletedValue();
+            queried = true;
+        }
         uint32_t doneVictim = UINT32_MAX;
         uint64_t doneOldestFrame = UINT64_MAX;
-        uint32_t waitVictim = UINT32_MAX;
-        uint64_t waitSmallestFence = UINT64_MAX;
+        if (completed == UINT64_MAX) return UINT32_MAX;
         for (uint32_t b = 1u; b < kMaxSamplerBlocks; ++b) {
             const SamplerBlockSlot& sb = sh.blocks[b];
             if (sb.lastBeginFrame == m_beginFrameBegins) continue;
@@ -6206,6 +6859,7 @@ bool D3D12Backend::InternGuestSamplerTable(const native::HostSamplerDesc* table,
             } else if (sb.fenceValue != UINT64_MAX) {
                 if (sb.fenceValue < waitSmallestFence) {
                     waitSmallestFence = sb.fenceValue;
+                    waitHeap = heapIdx;
                     waitVictim = b;
                 }
             }
@@ -6213,15 +6867,6 @@ bool D3D12Backend::InternGuestSamplerTable(const native::HostSamplerDesc* table,
         if (doneVictim != UINT32_MAX) {
             sh.blockIndex.erase(sh.blocks[doneVictim].key);
             return doneVictim;
-        }
-        if (waitVictim != UINT32_MAX && m_fence && m_fenceEvent) {
-            if (m_fence->GetCompletedValue() < waitSmallestFence) {
-                m_fence->SetEventOnCompletion(waitSmallestFence, m_fenceEvent);
-                WaitForSingleObject(m_fenceEvent, INFINITE);
-            }
-            if (waitSmallestFence > m_fenceCompletedLB) m_fenceCompletedLB = waitSmallestFence;
-            sh.blockIndex.erase(sh.blocks[waitVictim].key);
-            return waitVictim;
         }
         return UINT32_MAX;
     };
@@ -6243,42 +6888,55 @@ bool D3D12Backend::InternGuestSamplerTable(const native::HostSamplerDesc* table,
             curHeap->blocks[blk].fenceValue = UINT64_MAX;
         }
     } else {
-        uint32_t targetBlk = tryAllocOrRecycle(*curHeap);
-        if (targetBlk == UINT32_MAX && SamplerHeapFixEnabled()) {
-            for (uint32_t step = 1; step < kSamplerHeapCount; ++step) {
-                const uint32_t nextIdx = (m_activeSamplerHeapIdx + step) % kSamplerHeapCount;
-                if (!m_samplerHeaps[nextIdx].heap) continue;
-                SamplerHeapInstance* nh = &m_samplerHeaps[nextIdx];
-                auto nhIt = nh->blockIndex.find(key);
-                if (nhIt != nh->blockIndex.end()) {
-                    m_activeSamplerHeapIdx = nextIdx;
-                    curHeap = nh;
-                    m_samplerHeap = curHeap->heap;
-                    m_samplerHeapSwitched = true;
-                    base = nhIt->second;
-                    const uint32_t blk = base / kSamplerBlockSize;
-                    if (blk < kMaxSamplerBlocks) {
-                        curHeap->blocks[blk].lastBeginFrame = m_beginFrameBegins;
-                        curHeap->blocks[blk].fenceValue = UINT64_MAX;
-                    }
-                    targetBlk = UINT32_MAX - 1;
-                    break;
-                }
-                uint32_t b = tryAllocOrRecycle(*nh);
-                if (b != UINT32_MAX) {
-                    m_activeSamplerHeapIdx = nextIdx;
-                    curHeap = nh;
-                    m_samplerHeap = curHeap->heap;
-                    m_samplerHeapSwitched = true;
-                    targetBlk = b;
+        uint32_t targetBlk = UINT32_MAX;
+        uint32_t chosen = m_activeSamplerHeapIdx;
+        bool reused = false;
+        const uint32_t count = SamplerHeapFixEnabled() ? kSamplerHeapCount : 1u;
+        for (uint32_t step = 0; step < count; ++step) {
+            const uint32_t idx = (m_activeSamplerHeapIdx + step) % kSamplerHeapCount;
+            auto& heap = m_samplerHeaps[idx];
+            if (!heap.heap) continue;
+            if (step != 0) {
+                auto existing = heap.blockIndex.find(key);
+                if (existing != heap.blockIndex.end()) {
+                    chosen = idx;
+                    base = existing->second;
+                    auto& slot = heap.blocks[base / kSamplerBlockSize];
+                    slot.lastBeginFrame = m_beginFrameBegins;
+                    slot.fenceValue = UINT64_MAX;
+                    reused = true;
                     break;
                 }
             }
+            targetBlk = tryAllocOrRecycle(idx);
+            if (targetBlk != UINT32_MAX) {
+                chosen = idx;
+                break;
+            }
+        }
+        if (!reused && targetBlk == UINT32_MAX && waitHeap != UINT32_MAX && m_fence && m_fenceEvent) {
+            uint64_t done = m_fence->GetCompletedValue();
+            if (done < waitSmallestFence &&
+                SUCCEEDED(m_fence->SetEventOnCompletion(waitSmallestFence, m_fenceEvent)) &&
+                WaitForSingleObject(m_fenceEvent, INFINITE) == WAIT_OBJECT_0) {
+                done = m_fence->GetCompletedValue();
+            }
+            if (done != UINT64_MAX && done >= waitSmallestFence) {
+                if (done > m_fenceCompletedLB) m_fenceCompletedLB = done;
+                chosen = waitHeap;
+                targetBlk = waitVictim;
+                auto& heap = m_samplerHeaps[chosen];
+                heap.blockIndex.erase(heap.blocks[targetBlk].key);
+            }
+        }
+        if (chosen != m_activeSamplerHeapIdx) {
+            m_activeSamplerHeapIdx = chosen;
+            curHeap = &m_samplerHeaps[chosen];
+            m_samplerHeap = curHeap->heap;
+            m_samplerHeapSwitched = true;
         }
 
-        if (targetBlk == UINT32_MAX - 1) {
-            // Already cached in target heap; base is valid.
-        } else if (targetBlk != UINT32_MAX && targetBlk < kMaxSamplerBlocks) {
+        if (!reused && targetBlk < kMaxSamplerBlocks) {
             base = targetBlk * kSamplerBlockSize;
             const D3D12_SAMPLER_DESC neutral = NeutralSamplerDesc();
             const D3D12_CPU_DESCRIPTOR_HANDLE heapCpu = curHeap->heap->GetCPUDescriptorHandleForHeapStart();
@@ -6288,9 +6946,33 @@ bool D3D12Backend::InternGuestSamplerTable(const native::HostSamplerDesc* table,
                 if (legal & (1u << i)) {
                     const D3D12_SAMPLER_DESC sd = ToD3D12SamplerDesc(table[i]);
                     m_device->CreateSampler(&sd, dst);
+                    if (i == kF9S13Slot && F9GarageT13Enabled())
+                        m_f9S13Desc[m_activeSamplerHeapIdx * kMaxSamplerBlocks + targetBlk].store(
+                            F9S13Pack(kF9S13LayerGuest, m_activeSamplerHeapIdx, targetBlk,
+                                      static_cast<uint32_t>(sd.Filter), static_cast<uint32_t>(sd.AddressU),
+                                      static_cast<uint32_t>(sd.AddressV)),
+                            std::memory_order_relaxed);
+                    if (i == kF9S15Slot && ReflShadowEnabled())
+                        m_f9S15Desc[m_activeSamplerHeapIdx * kMaxSamplerBlocks + targetBlk].store(
+                            F9S15Pack(kF9S13LayerGuest, m_activeSamplerHeapIdx, targetBlk,
+                                      static_cast<uint32_t>(sd.Filter), static_cast<uint32_t>(sd.AddressU),
+                                      static_cast<uint32_t>(sd.AddressV)),
+                            std::memory_order_relaxed);
                 } else {
-                    // D3D12 forbids CopyDescriptorsSimple from a SHADER_VISIBLE heap; create directly.
+
                     m_device->CreateSampler(&neutral, dst);
+                    if (i == kF9S13Slot && F9GarageT13Enabled())
+                        m_f9S13Desc[m_activeSamplerHeapIdx * kMaxSamplerBlocks + targetBlk].store(
+                            F9S13Pack(kF9S13LayerNeutralFill, m_activeSamplerHeapIdx, targetBlk,
+                                      static_cast<uint32_t>(neutral.Filter), static_cast<uint32_t>(neutral.AddressU),
+                                      static_cast<uint32_t>(neutral.AddressV)),
+                            std::memory_order_relaxed);
+                    if (i == kF9S15Slot && ReflShadowEnabled())
+                        m_f9S15Desc[m_activeSamplerHeapIdx * kMaxSamplerBlocks + targetBlk].store(
+                            F9S15Pack(kF9S13LayerNeutralFill, m_activeSamplerHeapIdx, targetBlk,
+                                      static_cast<uint32_t>(neutral.Filter), static_cast<uint32_t>(neutral.AddressU),
+                                      static_cast<uint32_t>(neutral.AddressV)),
+                            std::memory_order_relaxed);
                 }
             }
             curHeap->blocks[targetBlk] = { key, m_beginFrameBegins, UINT64_MAX };
@@ -6298,19 +6980,17 @@ bool D3D12Backend::InternGuestSamplerTable(const native::HostSamplerDesc* table,
             D3D12_GPU_DESCRIPTOR_HANDLE reusedGpu = curHeap->heap->GetGPUDescriptorHandleForHeapStart();
             reusedGpu.ptr += static_cast<SIZE_T>(base) * m_samplerDescriptorSize;
             if (s_boundSamplerTableGpu.ptr == reusedGpu.ptr) s_boundSamplerTableGpu = {};
-        } else {
+        } else if (!reused) {
             const uint64_t n = ++g_samplerRefusals;
             if (ShouldLogRefusal(n))
-                MCLA_LOG_ERROR("D3D12Backend: sampler heap full ({} entries, all blocks in current frame); "
+                MCLA_LOG_ERROR("D3D12Backend: no safe sampler block ({} entries per heap); "
                                "fetch-constant sampler table refused, neutral block bound", kSamplerHeapSize);
             ok = false;
         }
     }
 
     if (m_activeSamplerHeapIdx == 0) {
-        m_samplerBlocks = curHeap->blocks;
         m_samplerHeapOffset = curHeap->heapOffset;
-        m_guestSamplerBlockIndex = curHeap->blockIndex;
     }
 
     samplerTableGpuOut = curHeap->heap->GetGPUDescriptorHandleForHeapStart();
@@ -6324,7 +7004,14 @@ bool D3D12Backend::InternGuestSamplerTable(const native::HostSamplerDesc* table,
     ownerOut.descriptorCount = kSamplerBlockSize;
     ownerOut.heapDescriptorCount = curHeap->heap->GetDesc().NumDescriptors;
     ownerOut.internOk = ok;
-    ownerOut.neutralFallback = false;
+    ownerOut.neutralFallback = !ok;
+    if (ok) {
+        fce.key = key;
+        fce.heapIdx = m_activeSamplerHeapIdx;
+        fce.frameBegins = m_beginFrameBegins;
+        fce.gpu = samplerTableGpuOut;
+        fce.owner = ownerOut;
+    }
     return ok;
 }
 
@@ -6345,19 +7032,22 @@ bool D3D12Backend::BindGuestSamplerTableInternal(const native::HostSamplerDesc* 
                                                  ID3D12RootSignature* boundRootSig,
                                                  uint32_t activeMask,
                                                  D3D12_GPU_DESCRIPTOR_HANDLE* boundSrvTableGpu,
-                                                 uint64_t commandOrder) {
+                                                 uint64_t commandOrder,
+                                                 p0_audit::P0SamplerOwner* ownerOut) {
     if (!m_samplerHeap || !cl) return false;
     p0_audit::P0SamplerOwner owner;
     const bool ok = InternGuestSamplerTable(table, mask, samplerTableGpuOut, owner, activeMask);
-    static const bool s_noTexBindSkip = [] {
-        const char* e = std::getenv("MCLA_NO_TEXBIND_SKIP");
-        return e && e[0] == '1';
-    }();
+    if (ownerOut) *ownerOut = owner;
+    static const bool s_noTexBindSkip = MclaEnvFlagOn("MCLA_NO_TEXBIND_SKIP");
     const bool wasHeapsBound = heapsBound;
-    bool needHeapRebind = !heapsBound || m_samplerHeapSwitched;
-    ID3D12DescriptorHeap* activeSamplerHeap = m_samplerHeaps[m_activeSamplerHeapIdx].heap
-        ? m_samplerHeaps[m_activeSamplerHeapIdx].heap.Get()
-        : m_samplerHeap.Get();
+    const bool ownerFix = SamplerOwnerFixEnabled() && owner.internOk;
+    bool needHeapRebind = !heapsBound || m_samplerHeapSwitched ||
+        (ownerFix && BoundSamplerHeapForList(cl) != owner.heap);
+    ID3D12DescriptorHeap* activeSamplerHeap = (ownerFix)
+        ? static_cast<ID3D12DescriptorHeap*>(owner.heap)
+        : (m_samplerHeaps[m_activeSamplerHeapIdx].heap
+            ? m_samplerHeaps[m_activeSamplerHeapIdx].heap.Get()
+            : m_samplerHeap.Get());
     if (m_srvHeap) {
         if (needHeapRebind) {
             ID3D12DescriptorHeap* heaps[] = { m_srvHeap.Get(), activeSamplerHeap };
@@ -6401,7 +7091,6 @@ bool D3D12Backend::BindGuestSamplerTableInternal(const native::HostSamplerDesc* 
     return ok;
 }
 
-// F-644: bind the guest's decoded sampler state at root parameter 1.
 bool D3D12Backend::BindGuestSampler(const native::HostSamplerDesc& hostSampler) {
     return BindGuestSamplerInternal(hostSampler, m_commandList.Get(), s_heapsBound,
                                     m_samplerTableGpu, s_boundSamplerTableGpu, s_boundRootSig);
@@ -6411,21 +7100,13 @@ bool D3D12Backend::InternGuestSampler(const native::HostSamplerDesc& hostSampler
                                       D3D12_GPU_DESCRIPTOR_HANDLE& samplerTableGpuOut,
                                       p0_audit::P0SamplerOwner& ownerOut) {
     ownerOut = {};
-    if (GuestSamplerTableEnabled()) {
+    if (GuestSamplerTableEnabled() || SamplerOwnerFixEnabled()) {
         native::HostSamplerDesc singleTab[renderer::kShaderSamplerCount] = {};
         singleTab[0] = hostSampler;
         return InternGuestSamplerTable(singleTab, 1u, samplerTableGpuOut, ownerOut);
     }
     if (!m_samplerHeap || !m_device) return false;
 
-    // F-642: validate the decoded filter against the REAL D3D12_FILTER value set
-    // before it reaches a D3D12_SAMPLER_DESC. HostSamplerDesc::filter comes from
-    // texture_decode.h's restated enum, and 6 of its 11 filter values (plus the
-    // whole comparison run) do NOT match d3d12.h -- see the table at the top of
-    // this file. Casting 0x034 straight into D3D12_FILTER would land on
-    // D3D12_FILTER_MINIMUM_MIN_POINT_MAG_MIP_LINEAR, a MINIMUM reduction mode,
-    // which is a legal filter and therefore a SILENTLY wrong image. Refusing is
-    // the only honest option until texture_decode.h:503-517 is corrected.
     if (!IsLegalD3D12Filter(hostSampler.filter)) {
         const uint64_t n = ++g_samplerRefusals;
         if (ShouldLogRefusal(n)) {
@@ -6436,12 +7117,7 @@ bool D3D12Backend::InternGuestSampler(const native::HostSamplerDesc& hostSampler
         }
         return false;
     }
-    // F-642: same for the comparison func. D3D12 requires NONE or ALWAYS for a
-    // legal descriptor; texture_decode.h's run is off by one (its 0 = NEVER, but
-    // d3d12.h:1587 has NEVER = 1 and 0 = NONE), so only a decoded 0 is safe to
-    // forward verbatim today. Anything else is refused, not remapped, because
-    // remapping would need the (absent) knowledge of which Xenos value it came
-    // from.
+
     if (hostSampler.comparisonFunc != 0 &&
         static_cast<uint32_t>(hostSampler.comparisonFunc) !=
             static_cast<uint32_t>(D3D12_COMPARISON_FUNC_NONE)) {
@@ -6475,12 +7151,6 @@ bool D3D12Backend::InternGuestSampler(const native::HostSamplerDesc& hostSampler
         index = m_samplerHeapOffset++;
         m_guestSamplerIndex.emplace(hostSampler.hash, index);
 
-        // HostSamplerDesc's numeric fields are the D3D12 enums restated by
-        // texture_decode.h (checked by the static_asserts at the top of this
-        // file), so this is a straight field-for-field copy. `comparison` is
-        // NOT a D3D12 field: it selects the filter enum, which DecodeGuestSampler-
-        // State already chose (kD3D12FilterComparison* carry the 0x80 bit), so
-        // there is nothing to translate here and nothing to drop.
         D3D12_SAMPLER_DESC sd = {};
         sd.Filter = static_cast<D3D12_FILTER>(hostSampler.filter);
         sd.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(hostSampler.addressU);
@@ -6489,11 +7159,7 @@ bool D3D12Backend::InternGuestSampler(const native::HostSamplerDesc& hostSampler
         sd.MipLODBias = hostSampler.mipLodBias;
         sd.MaxAnisotropy = hostSampler.maxAnisotropy;
         sd.ComparisonFunc = static_cast<D3D12_COMPARISON_FUNC>(hostSampler.comparisonFunc);
-        // HostSamplerDesc::borderColor is ALREADY a FLOAT[4]
-        // (texture_decode.h:533), not the Xenos BorderColor enum: the decoder
-        // has already resolved kBorderBlack/kBorderWhite and refused the two
-        // YCbCr blacks it cannot express (texture_decode.h:548-549), so this is
-        // a straight field copy with nothing to translate and nothing to drop.
+
         for (UINT c = 0; c < 4; ++c) sd.BorderColor[c] = hostSampler.borderColor[c];
         sd.MinLOD = hostSampler.minLod;
         sd.MaxLOD = hostSampler.maxLod;
@@ -6536,27 +7202,28 @@ bool D3D12Backend::BindGuestSamplerInternal(const native::HostSamplerDesc& hostS
                                             D3D12_GPU_DESCRIPTOR_HANDLE& samplerTableGpuOut,
                                             D3D12_GPU_DESCRIPTOR_HANDLE& boundSamplerTableGpu,
                                             ID3D12RootSignature* boundRootSig,
-                                            uint64_t commandOrder) {
+                                            uint64_t commandOrder,
+                                            p0_audit::P0SamplerOwner* ownerOut) {
     if (!m_samplerHeap || !cl) return false;
     p0_audit::P0SamplerOwner owner;
     if (!InternGuestSampler(hostSampler, samplerTableGpuOut, owner)) return false;
+    if (ownerOut) *ownerOut = owner;
 
-    static const bool s_noTexBindSkip = [] {
-        const char* e = std::getenv("MCLA_NO_TEXBIND_SKIP");
-        return e && e[0] == '1';
-    }();
+    static const bool s_noTexBindSkip = MclaEnvFlagOn("MCLA_NO_TEXBIND_SKIP");
     const bool wasHeapsBound = heapsBound;
-    // Bind BOTH heaps: the SRV table (root param 0) must stay accessible while
-    // the sampler table is set, and D3D12 unbinds previously bound heaps when a
-    // new SetDescriptorHeaps call names a different set.
+    const bool ownerFix = SamplerOwnerFixEnabled() && owner.internOk;
+    ID3D12DescriptorHeap* activeSamplerHeap = ownerFix ? static_cast<ID3D12DescriptorHeap*>(owner.heap) : m_samplerHeap.Get();
+    const bool needHeapRebind = !heapsBound ||
+        (ownerFix && BoundSamplerHeapForList(cl) != activeSamplerHeap);
+
     if (m_srvHeap) {
-        if (!heapsBound) {
-            ID3D12DescriptorHeap* heaps[] = { m_srvHeap.Get(), m_samplerHeap.Get() };
+        if (needHeapRebind) {
+            ID3D12DescriptorHeap* heaps[] = { m_srvHeap.Get(), activeSamplerHeap };
             SetDescriptorHeapsObserved(cl, 2, heaps);
             heapsBound = true;
         }
     } else {
-        SetDescriptorHeapsObserved(cl, 1, m_samplerHeap.GetAddressOf());
+        if (needHeapRebind) SetDescriptorHeapsObserved(cl, 1, &activeSamplerHeap);
         heapsBound = false;
     }
     if (heapsBound && boundRootSig == m_rootSignature.Get()) {
@@ -6573,31 +7240,10 @@ bool D3D12Backend::BindGuestSamplerInternal(const native::HostSamplerDesc& hostS
 }
 
 bool D3D12Backend::CreateTestRootSignature() {
-    // Shared root signature for every pipeline (test fallback AND pipeline-cache
-    // worker PSOs). It mirrors the binding contract of shader_translator's
-    // generated HLSL:
-    //   - root param 0: SRV descriptor table t0..t3 (t1D/t2D/t3D/tCube),
-    //     visibility ALL (Xenos vertex shaders can tfetch too).
-    //   - root param 1: SAMPLER descriptor table, s0, 1 descriptor,
-    //     visibility ALL.
-    //   - root param 2: root CBV at b0 (cbuffer ShaderConstants, 256 float4
-    //     constants), visibility ALL (VS and PS share register b0).
-    //
-    // F-644: the sampler used to be a D3D12_STATIC_SAMPLER_DESC at s0 with
-    // NumStaticSamplers = 1, which is why the draw path could not honour a
-    // guest fetch constant: a static sampler is baked into the root signature at
-    // create time, so clamp mode, filter, anisotropy, LOD bias and the border
-    // colour of every Xenos sampler were discarded and the frame was sampled
-    // clamp + linear + aniso 1. A DESCRIPTOR_TABLE is the only form D3D12 offers
-    // for a per-draw sampler.
-    //
-    // The CBV therefore MOVES from root parameter 1 to root parameter 2. Both
-    // this file and renderer/pipeline_cache.cpp's ResolveConstantBankBinding
-    // name that index; they must change together or every real PSO binds a
-    // descriptor table the command list never set. See the report.
+
     D3D12_DESCRIPTOR_RANGE srvRange = {};
     srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-    srvRange.NumDescriptors = kShaderTextureSlotCount;  // t0..t15
+    srvRange.NumDescriptors = kShaderTextureSlotCount;
     srvRange.BaseShaderRegister = 0;
     srvRange.RegisterSpace = 0;
     srvRange.OffsetInDescriptorsFromTableStart = 0;
@@ -6621,18 +7267,15 @@ bool D3D12Backend::CreateTestRootSignature() {
     rootParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     rootParams[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    rootParams[2].Descriptor.ShaderRegister = 0;  // b0
+    rootParams[2].Descriptor.ShaderRegister = 0;
     rootParams[2].Descriptor.RegisterSpace = 0;
-    // F-932: both translated stages declare `cbuffer ShaderConstants :
-    // register(b0)` (shader_translator.cpp), so b0 is split by VISIBILITY:
-    // param 2 = the vertex bank, param 3 = the pixel bank.
+
     rootParams[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
     rootParams[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    rootParams[3].Descriptor.ShaderRegister = 0;  // b0, pixel stage
+    rootParams[3].Descriptor.ShaderRegister = 0;
     rootParams[3].Descriptor.RegisterSpace = 0;
     rootParams[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
-    // param 4 = root SRV t0,space1 (VS only), the raw guest VB as a ByteAddressBuffer.
     rootParams[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
     rootParams[4].Descriptor.ShaderRegister = 0;
     rootParams[4].Descriptor.RegisterSpace = 1;
@@ -6641,10 +7284,7 @@ bool D3D12Backend::CreateTestRootSignature() {
     D3D12_ROOT_SIGNATURE_DESC rootDesc = {};
     rootDesc.NumParameters = _countof(rootParams);
     rootDesc.pParameters = rootParams;
-    // F-644: zero static samplers. A static sampler at s0 AND a descriptor-table
-    // range at s0 in the same root signature is a D3D12 root-signature
-    // validation error (duplicate shader register), so the static one has to go,
-    // not merely be shadowed.
+
     rootDesc.NumStaticSamplers = 0;
     rootDesc.pStaticSamplers = nullptr;
     rootDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
@@ -6671,51 +7311,32 @@ bool D3D12Backend::CreateTestRootSignature() {
 }
 
 bool D3D12Backend::CreatePrecompiledRootSignature() {
-    // Root signature matching tools/xenosrecomp/XenosRecomp/shader_common.h's
-    // resource model, which every pre-compiled DXIL blob is built against:
-    //
-    //   Texture2D<float4>   g_Texture2DDescriptorHeap[] : register(t0, space0);  // unbounded
-    //   Texture3D<float4>   g_Texture3DDescriptorHeap[] : register(t0, space1);  // unbounded
-    //   TextureCube<float4> g_TextureCubeDescriptorHeap[] : register(t0, space2); // unbounded
-    //   SamplerState        g_SamplerDescriptorHeap[]   : register(s0, space3);  // unbounded
-    //   cbuffer VertexShaderConstants : register(b0, space4)
-    //   cbuffer PixelShaderConstants  : register(b1, space4)
-    //   cbuffer SharedConstants      : register(b2, space4)
-    //
-    // This is Step 6's first concrete piece. It does not replace the live
-    // CreateTestRootSignature (which the runtime-translated path still uses);
-    // it sits alongside it so pre-compiled PSOs can be built without touching
-    // the boot path. Unbounded ranges use D3D12_DESCRIPTOR_RANGE_FLAG_
-    // DESCRIPTORS_VOLATILE, which is what makes a UINT_MAX-sized range legal.
-    //
-    // IMPORTANT: the unbounded SRV/Sampler tables all bind at shader register 0
-    // of their space, so each range's BaseShaderRegister is 0 and the space
-    // distinguishes them. This mirrors the generated HLSL exactly.
+
     constexpr uint32_t kUnbounded = 0xFFFFFFFFu;
 
     D3D12_DESCRIPTOR_RANGE1 ranges[4] = {};
-    // t0, space0 (Texture2D)
+
     ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     ranges[0].NumDescriptors = kUnbounded;
     ranges[0].BaseShaderRegister = 0;
     ranges[0].RegisterSpace = 0;
     ranges[0].OffsetInDescriptorsFromTableStart = 0;
     ranges[0].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
-    // t0, space1 (Texture3D)
+
     ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     ranges[1].NumDescriptors = kUnbounded;
     ranges[1].BaseShaderRegister = 0;
     ranges[1].RegisterSpace = 1;
     ranges[1].OffsetInDescriptorsFromTableStart = 0;
     ranges[1].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
-    // t0, space2 (TextureCube)
+
     ranges[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     ranges[2].NumDescriptors = kUnbounded;
     ranges[2].BaseShaderRegister = 0;
     ranges[2].RegisterSpace = 2;
     ranges[2].OffsetInDescriptorsFromTableStart = 0;
     ranges[2].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
-    // s0, space3 (Sampler)
+
     ranges[3].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
     ranges[3].NumDescriptors = kUnbounded;
     ranges[3].BaseShaderRegister = 0;
@@ -6723,8 +7344,6 @@ bool D3D12Backend::CreatePrecompiledRootSignature() {
     ranges[3].OffsetInDescriptorsFromTableStart = 0;
     ranges[3].Flags = D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE;
 
-    // Four descriptor tables: t0/space0, t0/space1, t0/space2, s0/space3.
-    // All visible to all stages (Xenos vertex shaders can tfetch).
     D3D12_ROOT_PARAMETER1 rootParams[7] = {};
     for (int i = 0; i < 4; i++) {
         rootParams[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -6732,17 +7351,17 @@ bool D3D12Backend::CreatePrecompiledRootSignature() {
         rootParams[i].DescriptorTable.pDescriptorRanges = &ranges[i];
         rootParams[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     }
-    // b0, space4 (vertex constants) - root CBV
+
     rootParams[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     rootParams[4].Descriptor.ShaderRegister = 0;
     rootParams[4].Descriptor.RegisterSpace = 4;
     rootParams[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    // b1, space4 (pixel constants) - root CBV
+
     rootParams[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     rootParams[5].Descriptor.ShaderRegister = 1;
     rootParams[5].Descriptor.RegisterSpace = 4;
     rootParams[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    // b2, space4 (shared constants) - root CBV
+
     rootParams[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     rootParams[6].Descriptor.ShaderRegister = 2;
     rootParams[6].Descriptor.RegisterSpace = 4;
@@ -6785,25 +7404,7 @@ bool D3D12Backend::CreatePrecompiledRootSignature() {
 }
 
 bool D3D12Backend::CreatePrecompiledDescriptorHeaps() {
-    // Shader-visible descriptor heaps backing the pre-compiled root signature's
-    // unbounded ranges:
-    //   t0/space0, t0/space1, t0/space2  -> one CBV_SRV_UAV heap (SRVs of any
-    //                                      dimension live in the same heap type)
-    //   s0/space3                        -> one SAMPLER heap
-    //
-    // The b0/b1/b2 space4 CBVs are ROOT CBVs (SetGraphicsRootConstantBufferView),
-    // so they are not heap entries -- only the texture SRVs and samplers live
-    // here. This is Step 6 piece 2: it gives pre-compiled PSOs a concrete,
-    // bindable shader-visible heap. It is sized for the guest's texture count and
-    // prefilled so every bound descriptor table entry is initialized, per the
-    // D3D12 rule that all bound descriptors must be valid.
-    //
-    // Sized generously (not "unbounded" in the D3D12 sense -- the shader can
-    // index any slot below NumDescriptors; a real unbounded range needs a heap
-    // large enough for the working set). Prefill matches CreateSrvHeap's
-    // pattern (null SRVs) so an unbound slot reads as a defined sample.
 
-    // --- CBV/SRV/UAV heap (textures) ---
     {
         D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
         heapDesc.NumDescriptors = kPrecompiledSrvHeapSize;
@@ -6832,7 +7433,6 @@ bool D3D12Backend::CreatePrecompiledDescriptorHeaps() {
         }
     }
 
-    // --- Sampler heap ---
     {
         D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
         heapDesc.NumDescriptors = kPrecompiledSamplerHeapSize;
@@ -6848,8 +7448,6 @@ bool D3D12Backend::CreatePrecompiledDescriptorHeaps() {
         m_precompiledSamplerDescriptorSize =
             m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
 
-        // Slot 0 = neutral sampler (mirrors CreateSamplerHeap so an unbound
-        // sampler slot reads deterministically).
         D3D12_SAMPLER_DESC neutral = {};
         neutral.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
         neutral.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -6875,20 +7473,7 @@ bool D3D12Backend::CreatePrecompiledDescriptorHeaps() {
 }
 
 bool D3D12Backend::CreatePrecompiledSharedConstantsBuffer() {
-    // Upload-heap buffer backing the pre-compiled root signature's b2/space4
-    // (SharedConstants) root CBV. Persistently mapped so per-draw index writes
-    // are a memcpy, not a re-map. Sized to the SharedConstants layout from
-    // shader_common.h (DXIL arm):
-    //   16 samplers * 4 uint (Tex2D/Tex3D/TexCube/Sampler) = 64 uint = 256 bytes
-    //   g_Booleans, g_SwappedTexcoords, g_HalfPixelOffset, g_AlphaThreshold
-    //   = 4 uint = 16 bytes (at +256)
-    //   total 272 bytes, rounded up to the 256-byte CBV alignment = 512.
-    //
-    // Initialized to all zeros: every descriptor index = 0 (null SRV slot) and
-    // every SharedConstant default = 0. A per-draw writer (piece 3's consumer)
-    // overwrites the indices from the bound texture set; until that is wired
-    // into the draw path the buffer stays neutral, which is safe (null SRV
-    // samples a defined value).
+
     constexpr size_t kSharedConstantsSize = 512;
 
     D3D12_HEAP_PROPERTIES heapProps = {};
@@ -6920,7 +7505,7 @@ bool D3D12Backend::CreatePrecompiledSharedConstantsBuffer() {
         return false;
     }
 
-    D3D12_RANGE readRange = { 0, 0 };  // CPU will not read back
+    D3D12_RANGE readRange = { 0, 0 };
     hr = m_precompiledSharedConstantsBuffer->Map(0, &readRange,
                                                 reinterpret_cast<void**>(&m_precompiledSharedConstantsMap));
     if (FAILED(hr) || m_precompiledSharedConstantsMap == nullptr) {
@@ -6928,7 +7513,7 @@ bool D3D12Backend::CreatePrecompiledSharedConstantsBuffer() {
                        "hr=0x{:08X}", static_cast<uint32_t>(hr));
         return false;
     }
-    // Neutral initial contents.
+
     memset(m_precompiledSharedConstantsMap, 0, kSharedConstantsSize);
     m_precompiledSharedConstantsGpu = m_precompiledSharedConstantsBuffer->GetGPUVirtualAddress();
 
@@ -6939,17 +7524,12 @@ bool D3D12Backend::CreatePrecompiledSharedConstantsBuffer() {
 }
 
 bool D3D12Backend::CreatePrecompiledTestPipeline() {
-    // Proof-of-concept substitution: load two cached DXIL blobs (one VS, one PS)
-    // from the pre-compiled cache and build a PSO against the pre-compiled root
-    // signature. This is the first end-to-end exercise of
-    //   cache hash -> DXIL bytes -> CreateGraphicsPipelineState
-    // with the shader_common.h-shaped root signature. It does not yet route
-    // draws through the PSO; it proves the substitution path is viable.
+
     using namespace mcla::renderer;
 
     PrecompiledShaderView vsView{}, psView{};
-    const uint64_t vsHash = 0x54D610C6CFDFA7D1ull;  // guest VS (derived inputs)
-    const uint64_t psHash = 0x7F80F81B7D9D6C81ull;  // guest PS (tfetch2D * r1)
+    const uint64_t vsHash = 0x54D610C6CFDFA7D1ull;
+    const uint64_t psHash = 0x7F80F81B7D9D6C81ull;
 
     if (!FindPrecompiledShader(vsHash, vsView) || !vsView.dxil || vsView.dxilSize == 0) {
         MCLA_LOG_WARN("D3D12Backend: precompiled test PSO: VS hash 0x{:016X} not in cache",
@@ -6962,10 +7542,6 @@ bool D3D12Backend::CreatePrecompiledTestPipeline() {
         return false;
     }
 
-    // Input layout matching the derived VS inputs (Position0 + TexCoord0).
-    // Derived inputs use DeclUsage::Position -> "POSITION" and
-    // DeclUsage::TexCoord -> "TEXCOORD" (see ExportRegisterToSemantic in
-    // xenos_shader_ir.cpp). Formats are the Xenos vertex-element defaults.
     D3D12_INPUT_ELEMENT_DESC inputElements[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "TEXCOORD", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -6978,7 +7554,7 @@ bool D3D12Backend::CreatePrecompiledTestPipeline() {
     psoDesc.InputLayout = { inputElements, _countof(inputElements) };
     psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 
-    psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    psoDesc.RTVFormats[0] = m_swapChainFormat;
     psoDesc.NumRenderTargets = 1;
     psoDesc.SampleDesc.Count = 1;
     psoDesc.SampleMask = UINT_MAX;
@@ -7005,11 +7581,6 @@ bool D3D12Backend::CreatePrecompiledTestPipeline() {
     MCLA_LOG_INFO("D3D12Backend: precompiled test PSO created (VS 0x{:016X}, PS 0x{:016X})",
                   vsHash, psHash);
 
-    // Create the active draw PSO: 0x015E705A375C3C99 (36-byte stride VS) + 0x7F80F81B7D9D6C81 (PS)
-    // with input layout matching DRAW-CP-LAYOUT #2:
-    //   elem 0: POSITION0 off=0  dxgi=6 (R32G32B32_FLOAT)
-    //   elem 1: TEXCOORD1 off=24 dxgi=28 (R8G8B8A8_UNORM)
-    //   elem 2: TEXCOORD0 off=28 dxgi=16 (R32G32_FLOAT)
     const uint64_t drawVsHash = 0x015E705A375C3C99ull;
     PrecompiledShaderView drawVsView{};
     if (FindPrecompiledShader(drawVsHash, drawVsView) && drawVsView.dxil && drawVsView.dxilSize > 0) {
@@ -7021,7 +7592,7 @@ bool D3D12Backend::CreatePrecompiledTestPipeline() {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC drawPsoDesc = psoDesc;
         drawPsoDesc.VS = { drawVsView.dxil, drawVsView.dxilSize };
         drawPsoDesc.InputLayout = { drawInputElements, _countof(drawInputElements) };
-        // Enable alpha blending for UI draws (SrcAlpha / InvSrcAlpha)
+
         drawPsoDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
         drawPsoDesc.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_SRC_ALPHA;
         drawPsoDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
@@ -7044,9 +7615,7 @@ bool D3D12Backend::CreatePrecompiledTestPipeline() {
 
 void D3D12Backend::UpdatePrecompiledSharedConstants(const uint32_t* indices, size_t count) {
     if (!m_precompiledSharedConstantsMap || !indices || count == 0) return;
-    // Layout: up to 16 samplers * 4 uints = 64 uints = 256 bytes.
-    // Each sampler slot has 4 indices: Texture2D, Texture3D, TextureCube, Sampler.
-    // The indices array provides Texture2D descriptor indices per sampler slot.
+
     size_t copyCount = (count > 64) ? 64 : count;
     memcpy(m_precompiledSharedConstantsMap, indices, copyCount * sizeof(uint32_t));
 }
@@ -7057,25 +7626,15 @@ bool D3D12Backend::BindPrecompiledDrawResources(ID3D12GraphicsCommandList* cmdLi
         return false;
     }
 
-    // Bind heaps
     ID3D12DescriptorHeap* heaps[] = {
         m_precompiledSrvHeap.Get(),
         m_precompiledSamplerHeap.Get()
     };
     SetDescriptorHeapsObserved(cmdList, _countof(heaps), heaps);
 
-    // Set precompiled root signature
     cmdList->SetGraphicsRootSignature(m_precompiledRootSignature.Get());
     InvalidateBoundState();
 
-    // Root parameters:
-    // param 0: t0, space0 (Texture2D descriptor table)
-    // param 1: t0, space1 (Texture3D descriptor table)
-    // param 2: t0, space2 (TextureCube descriptor table)
-    // param 3: s0, space3 (Sampler descriptor table)
-    // param 4: b0, space4 (VertexShaderConstants CBV)
-    // param 5: b1, space4 (PixelShaderConstants CBV)
-    // param 6: b2, space4 (SharedConstants CBV)
     D3D12_GPU_DESCRIPTOR_HANDLE srvStart = m_precompiledSrvHeap->GetGPUDescriptorHandleForHeapStart();
     cmdList->SetGraphicsRootDescriptorTable(0, srvStart);
     cmdList->SetGraphicsRootDescriptorTable(1, srvStart);
@@ -7084,7 +7643,6 @@ bool D3D12Backend::BindPrecompiledDrawResources(ID3D12GraphicsCommandList* cmdLi
     D3D12_GPU_DESCRIPTOR_HANDLE samplerStart = m_precompiledSamplerHeap->GetGPUDescriptorHandleForHeapStart();
     cmdList->SetGraphicsRootDescriptorTable(3, samplerStart);
 
-    // Bind SharedConstants CBV at param 6
     cmdList->SetGraphicsRootConstantBufferView(6, m_precompiledSharedConstantsGpu);
 
     static bool s_loggedBindOnce = false;
@@ -7096,7 +7654,7 @@ bool D3D12Backend::BindPrecompiledDrawResources(ID3D12GraphicsCommandList* cmdLi
 }
 
 bool D3D12Backend::CreateTestPipeline() {
-    // Input layout matching the Phase 3 test shader (POSITION float3, COLOR float4).
+
     D3D12_INPUT_ELEMENT_DESC inputElements[] = {
         { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,  D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
         { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
@@ -7109,7 +7667,7 @@ bool D3D12Backend::CreateTestPipeline() {
     psoDesc.InputLayout = { inputElements, _countof(inputElements) };
     psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 
-    psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    psoDesc.RTVFormats[0] = m_swapChainFormat;
     psoDesc.NumRenderTargets = 1;
     psoDesc.SampleDesc.Count = 1;
     psoDesc.SampleMask = UINT_MAX;
@@ -7137,20 +7695,19 @@ bool D3D12Backend::CreateTestPipeline() {
     return true;
 }
 
-// Create mipmap generation compute pipeline (root signature + PSO)
 bool D3D12Backend::CreateMipGenPipeline() {
-    // Root signature: SRV (t0) + UAV (u0) + CBV (b0) for params
+
     D3D12_DESCRIPTOR_RANGE srvRange = {};
     srvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
     srvRange.NumDescriptors = 1;
-    srvRange.BaseShaderRegister = 0;  // t0
+    srvRange.BaseShaderRegister = 0;
     srvRange.RegisterSpace = 0;
     srvRange.OffsetInDescriptorsFromTableStart = 0;
 
     D3D12_DESCRIPTOR_RANGE uavRange = {};
     uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
     uavRange.NumDescriptors = 1;
-    uavRange.BaseShaderRegister = 0;  // u0
+    uavRange.BaseShaderRegister = 0;
     uavRange.RegisterSpace = 0;
     uavRange.OffsetInDescriptorsFromTableStart = 0;
 
@@ -7161,7 +7718,7 @@ bool D3D12Backend::CreateMipGenPipeline() {
     rootParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     rootParams[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-    rootParams[1].Descriptor.ShaderRegister = 0;  // b0
+    rootParams[1].Descriptor.ShaderRegister = 0;
     rootParams[1].Descriptor.RegisterSpace = 0;
     rootParams[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
@@ -7196,11 +7753,6 @@ bool D3D12Backend::CreateMipGenPipeline() {
     return true;
 }
 
-// F-641: the DXC compile of the mipgen CS, split out of GenerateMipmaps so the
-// LoadLibrary + fxc pass happens once at Initialize (D3D12Backend::Initialize
-// calls this) instead of between MapUpload and DrawIndexedInstanced on
-// whichever draw first needed a chain. Idempotent: the second call is a single
-// pointer test.
 bool D3D12Backend::EnsureMipGenPipeline() {
     if (m_mipGenPipeline) return true;
     if (!m_device) return false;
@@ -7241,7 +7793,6 @@ bool D3D12Backend::EnsureMipGenPipeline() {
     return true;
 }
 
-// Generate mipmaps using compute shader downsampling
 bool D3D12Backend::GenerateMipmaps(ID3D12Resource* texture, uint32_t mipLevels) {
     if (!texture || mipLevels <= 1) {
         MCLA_LOG_WARN("D3D12Backend: GenerateMipmaps invalid args (texture={}, mipLevels={})",
@@ -7260,21 +7811,13 @@ bool D3D12Backend::GenerateMipmaps(ID3D12Resource* texture, uint32_t mipLevels) 
         return false;
     }
 
-    // F-641: the mipgen PSO is built by EnsureMipGenPipeline, which
-    // Initialize calls. Reaching here without one means the warm-up failed, and
-    // that is a refusal with a reason rather than a 300 ms compile in the middle
-    // of a frame.
     if (!m_mipGenPipeline && !EnsureMipGenPipeline()) {
         MCLA_LOG_ERROR("D3D12Backend: GenerateMipmaps refused: no mipgen PSO (init warm-up failed)");
         return false;
     }
 
-    // Create SRV heap for source mips (read) and UAV heap for destination mips (write)
-    // We'll use the existing SRV heap for source and create UAVs for each mip level
-    // For simplicity, we'll use the same descriptor heap with different offsets
-
     D3D12_DESCRIPTOR_HEAP_DESC srvUavHeapDesc = {};
-    srvUavHeapDesc.NumDescriptors = mipLevels * 2;  // SRV + UAV per mip
+    srvUavHeapDesc.NumDescriptors = mipLevels * 2;
     srvUavHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     srvUavHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
 
@@ -7288,7 +7831,6 @@ bool D3D12Backend::GenerateMipmaps(ID3D12Resource* texture, uint32_t mipLevels) 
 
     uint32_t descriptorSize = m_device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-    // Create SRVs and UAVs for each mip level
     std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> srvHandles(mipLevels);
     std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> uavHandles(mipLevels);
 
@@ -7323,74 +7865,45 @@ bool D3D12Backend::GenerateMipmaps(ID3D12Resource* texture, uint32_t mipLevels) 
         uavHandles[i] = uavHandle;
     }
 
-    // (MipGenParams is declared inside the dispatch loop below; the copy here
-    // was dead and shadowed it.)
-
-    // Wait for GPU to be ready for this frame's upload region
     if (!WaitForCurrentFrameGpu()) return false;
 
-    // Begin frame if not already in frame
     if (!m_inFrame) {
         if (!BeginFrame()) return false;
     }
 
-    // Transition all mips to appropriate states and generate each level.
-    //
-    // F-641: every transition below goes through TransitionResource with an
-    // explicit subresource, and TransitionResource now reads the TRACKED state
-    // of THAT subresource. The old code asserted D3D12_RESOURCE_STATE_COMMON as
-    // the prior state of mip i-1 and mip i on every iteration, which is only
-    // true the first time; on the second pass D3D12 saw
-    // COMMON->NON_PIXEL_SHADER_RESOURCE for a mip that was already
-    // PIXEL_SHADER_RESOURCE, and the tracker's single-state-per-resource model
-    // could not even name which mip it was talking about.
     for (uint32_t i = 1; i < mipLevels; ++i) {
         uint32_t srcMip = i - 1;
         uint32_t dstMip = i;
 
-        // Calculate dimensions. A mip's texel extent halves; for a block-
-        // compressed format the CS samples texels so this stays in texels.
         uint32_t srcWidth = std::max<uint32_t>(1, desc.Width >> srcMip);
         uint32_t srcHeight = std::max<uint32_t>(1, desc.Height >> srcMip);
         uint32_t dstWidth = std::max<uint32_t>(1, desc.Width >> dstMip);
         uint32_t dstHeight = std::max<uint32_t>(1, desc.Height >> dstMip);
 
-        // Begin frame if needed
         if (!m_inFrame) {
             if (!BeginFrame()) return false;
         }
 
-        // src mip -> SRV-readable, dst mip -> UAV, each against tracked state.
         TransitionResource(texture, D3D12_RESOURCE_STATE_COMMON,
                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, srcMip);
         TransitionResource(texture, D3D12_RESOURCE_STATE_COMMON,
                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, dstMip);
 
-        // Bind pipeline and descriptors
         m_commandList->SetPipelineState(m_mipGenPipeline.Get());
         m_commandList->SetComputeRootSignature(m_mipGenRootSignature.Get());
 
-        // The compute descriptor tables below reference srvUavHeap, so that heap
-        // must be the active descriptor heap when they are set (and at dispatch
-        // time). Without this bind the tables reference an unbound heap -- a
-        // D3D12 validation error and an undefined read.
         ID3D12DescriptorHeap* mipGenHeaps[] = { srvUavHeap.Get() };
         SetDescriptorHeapsObserved(m_commandList.Get(), 1, mipGenHeaps);
         InvalidateBoundState();
 
-        // Bind SRV table (src mip)
         D3D12_GPU_DESCRIPTOR_HANDLE srvGpuHandle = srvUavHeap->GetGPUDescriptorHandleForHeapStart();
         srvGpuHandle.ptr += static_cast<SIZE_T>(srcMip) * descriptorSize;
         m_commandList->SetComputeRootDescriptorTable(0, srvGpuHandle);
 
-        // Bind UAV table (dst mip)
         D3D12_GPU_DESCRIPTOR_HANDLE uavGpuHandle = srvUavHeap->GetGPUDescriptorHandleForHeapStart();
         uavGpuHandle.ptr += static_cast<SIZE_T>(mipLevels + dstMip) * descriptorSize;
         m_commandList->SetComputeRootDescriptorTable(1, uavGpuHandle);
 
-        // Bind constants via CBV (root param 1 of the MIPGEN root signature,
-        // which is its own signature and is unrelated to the graphics root
-        // parameter renumbering in CreateTestRootSignature).
         struct MipGenParams {
             uint32_t srcWidth;
             uint32_t srcHeight;
@@ -7402,27 +7915,19 @@ bool D3D12Backend::GenerateMipmaps(ID3D12Resource* texture, uint32_t mipLevels) 
 
         m_commandList->SetComputeRoot32BitConstants(1, sizeof(MipGenParams) / 4, &params, 0);
 
-        // Dispatch
         uint32_t dispatchX = (dstWidth + 7) / 8;
         uint32_t dispatchY = (dstHeight + 7) / 8;
         m_commandList->Dispatch(dispatchX, dispatchY, 1);
 
-        // UAV barrier for this mip
         D3D12_RESOURCE_BARRIER uavBarrier = {};
         uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         uavBarrier.UAV.pResource = texture;
         (++g_dcBarriers, m_commandList)->ResourceBarrier(1, &uavBarrier);
 
-        // dst mip -> SRV-readable so the NEXT iteration can read it as srcMip.
         TransitionResource(texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, dstMip);
     }
 
-    // Final transition: every mip to the combined PS|non-PS shader-resource
-    // state a graphics pass can read. Levels that GenerateMipmaps did not touch
-    // (mip 0) are transitioned from their tracked state, which after
-    // CreateDecodedTexture is PIXEL_SHADER_RESOURCE -- so this emits no barrier
-    // for it rather than a bogus COMMON->... one.
     for (uint32_t i = 0; i < mipLevels; ++i) {
         TransitionResource(texture, D3D12_RESOURCE_STATE_COMMON,
                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
@@ -7439,7 +7944,7 @@ bool D3D12Backend::GenerateMipmaps(ID3D12Resource* texture, uint32_t mipLevels) 
     }
 
     InvalidateBoundState();
-    RetireTarget(std::move(srvUavHeap));  // the recorded dispatches reference it until execution
+    RetireTarget(std::move(srvUavHeap));
     MCLA_LOG_INFO("D3D12Backend: Generated {} mip levels for texture", mipLevels);
     return true;
 }
@@ -7461,29 +7966,25 @@ bool D3D12Backend::CreatePipelineFromDxil(const std::vector<uint8_t>& vsDxil,
     psoDesc.InputLayout = { inputLayout.data(), static_cast<UINT>(inputLayout.size()) };
     psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 
-    // RTV formats from PipelineState
     for (uint32_t i = 0; i < renderer::kMaxRenderTargets; ++i) {
         if (state.targetFormats[i] != 0) {
             psoDesc.RTVFormats[i] = static_cast<DXGI_FORMAT>(state.targetFormats[i]);
         }
     }
-    psoDesc.NumRenderTargets = 1;  // default; could be extended
+    psoDesc.NumRenderTargets = 1;
     psoDesc.SampleDesc.Count = state.sampleCount;
     psoDesc.SampleMask = UINT_MAX;
 
-    // Rasterizer state
     psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     psoDesc.RasterizerState.DepthClipEnable = TRUE;
 
-    // Blend state
     psoDesc.BlendState.AlphaToCoverageEnable = FALSE;
     psoDesc.BlendState.IndependentBlendEnable = FALSE;
     for (UINT i = 0; i < 8; ++i) {
         psoDesc.BlendState.RenderTarget[i].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     }
 
-    // Depth/stencil state
     psoDesc.DepthStencilState.DepthEnable = FALSE;
     psoDesc.DepthStencilState.StencilEnable = FALSE;
 
@@ -7496,19 +7997,13 @@ bool D3D12Backend::CreatePipelineFromDxil(const std::vector<uint8_t>& vsDxil,
     return true;
 }
 
-// Phase 3 test draw: an indexed triangle whose colors pulse per frame.
-// Exercises the upload arena, index/vertex buffer binding, viewport, and
-// primitive topology on the native path. The draw body is shared with the
-// captured-geometry path via DrawDynamicMesh so both go through identical
-// command-list handling.
 bool D3D12Backend::DrawTestMeshedTriangle(uint32_t frame) {
-    // Deterministic rotating color so the frame visibly changes.
+
     const float t = static_cast<float>(frame) * 0.1f;
     const float cr = (std::sin(t) + 1.0f) * 0.5f;
     const float cg = (std::sin(t + 2.0f) + 1.0f) * 0.5f;
     const float cb = (std::sin(t + 4.0f) + 1.0f) * 0.5f;
 
-    // A meshed quad: 4 vertices, 6 indices (two triangles).
     struct TestVertex { float pos[3]; float color[4]; };
     const TestVertex vertices[4] = {
         { { -0.8f, -0.8f, 0.0f }, { cr, cg, cb, 1.0f } },
@@ -7521,14 +8016,13 @@ bool D3D12Backend::DrawTestMeshedTriangle(uint32_t frame) {
     DynamicMeshDesc desc = {};
     desc.vertexBytes = vertices;
     desc.vertexBytesSize = sizeof(vertices);
-    desc.vertexStride = sizeof(TestVertex);  // 28 bytes
+    desc.vertexStride = sizeof(TestVertex);
     desc.vertexCount = 4;
     desc.indexed = true;
     desc.indexFormat = DXGI_FORMAT_R16_UINT;
     desc.indexCount = 6;
 
-    // Reuse the static cached index buffer (uploaded once at Initialize).
-    const ResourceKey ibKey = { ResourceKind::Buffer, 0 /*synthetic test addr*/,
+    const ResourceKey ibKey = { ResourceKind::Buffer, 0 ,
                                 sizeof(indices), DXGI_FORMAT_R16_UINT, 1 };
     ResourceEntry ibEntry;
     if (m_resourceCache.Find(ibKey, ibEntry)) {
@@ -7536,18 +8030,12 @@ bool D3D12Backend::DrawTestMeshedTriangle(uint32_t frame) {
         desc.cachedIndexBytesSize = sizeof(indices);
         m_stats.cacheHits++;
     } else {
-        // Should not happen (initialized before draw), but recover safely by
-        // falling back to a per-frame upload of the same bytes.
+
         desc.indexBytes = indices;
         desc.indexBytesSize = sizeof(indices);
         m_stats.cacheMisses++;
     }
 
-    // F-653: the test PSO is passed EXPLICITLY here rather than resolved by
-    // DrawDynamicMesh. This is the sanctioned use of it -- the caller wants the
-    // test pipeline, says so, and the draw is bounded (one quad, the first few
-    // frames only). It is not a substitution, and keeping it explicit is what
-    // lets the no-pipeline entry point refuse.
     const bool ok = DrawDynamicMeshWithPipeline(desc, m_testPipeline.Get());
     if (frame <= 3) {
         MCLA_LOG_INFO("D3D12Backend: DrawTestMeshedTriangle frame={} present_hr=0x{:08X}",
@@ -7556,46 +8044,6 @@ bool D3D12Backend::DrawTestMeshedTriangle(uint32_t frame) {
     return ok;
 }
 
-// Generic dynamic-geometry draw. Uploads the caller's vertex bytes (and index
-// bytes when the caller has no cached IB) into the per-frame upload arena and
-// issues one indexed/non-indexed draw. The caller is responsible for producing
-// host data from validated captures; the backend never interprets guest
-// layouts. The vertex stride must match the test PSO's input layout
-// (Position:float3 + Color:float4 = 28 bytes) Ã¢â‚¬ï¿½? anything else is refused so we
-// never draw with a mismatched layout.
-// F-653: THIS IS NO LONGER A PASS-THROUGH TO THE TEST PSO.
-//
-// It used to be:
-//     bool D3D12Backend::DrawDynamicMesh(const DynamicMeshDesc& desc) {
-//         return DrawDynamicMeshWithPipeline(desc, m_testPipeline.Get());
-//     }
-// which meant that any caller with no pipeline of its own got the fixed test
-// PSO -- and since DrawDynamicMeshWithPipeline now REFUSES a null pipeline
-// rather than substituting one (see its body), the two together were the whole
-// bypass. One of the two had to go, and it is this one, because the honest
-// behaviour for a draw with no pipeline is to refuse it.
-//
-// WHAT THIS COSTS, MEASURED RATHER THAN GUESSED. Three call sites reach this
-// function, and they are not equivalent:
-//   - d3d12_backend.cpp, DrawTestMeshedTriangle: a TEST draw, and it now passes
-//     the test PSO explicitly at its own call site, which is a caller choosing a
-//     PSO rather than this function substituting one. Unaffected.
-//   - render_thread.cpp:937 and :2042: real guest draws, taken on the paths
-//     where no pipeline was derived (render_thread.cpp:2033-2041 says so
-//     outright: "there is no longer any path that reaches this line with a
-//     program it could not translate"). Those draws now REFUSE, counted as
-//     `no-pipeline-bypass-removed`. They were previously being drawn through a
-//     28-byte POSITION float3 + COLOR float4 layout the guest never declared, so
-//     this trades untraceable wrong pixels for a countable absence -- but it IS
-//     a behaviour change, and it is a visible one, and render_thread.cpp is not
-//     this file. Wiring those two sites to a real PSO is the follow-up and it
-//     belongs to whoever owns render_thread.cpp.
-//   - render_thread.cpp:2099: the host marker-quad overlay, which will also
-//     begin refusing for the same reason.
-//
-// The alternative -- keeping the substitution and only deleting the duplicate --
-// would have left the bypass in place through the other door, which is the
-// outcome the charter forbids.
 bool D3D12Backend::DrawDynamicMesh(const DynamicMeshDesc& desc) {
     (void)desc;
     const uint64_t n = ++m_noPipelineBypassRefusals;
@@ -7610,47 +8058,6 @@ bool D3D12Backend::DrawDynamicMesh(const DynamicMeshDesc& desc) {
     return false;
 }
 
-// 2026-10-02: the BODY for the declaration at d3d12_backend.h:184-185. The
-// previous session wrote the declaration and the three call sites
-// (:2734 / :2744 / :2805) and never this function, so the tree compiled all 14
-// TUs and then failed at the link on one undefined symbol. MEASURED, not
-// inferred: the qualified form `D3D12Backend::RecordSilentDrawReturn` had ZERO
-// occurrences anywhere under src/ before this edit.
-//
-// WHAT IT REPORTS, and only that. `gate` is the stable token the call site
-// already had in hand. `a`/`b`/`c` are that gate's OWN inputs, copied verbatim
-// at the call site and NOT interpreted here (F-609: if this row had to guess
-// what a/b/c mean it would invent the fault it exists to name). The per-gate
-// meaning, measured at each call site:
-//   device-not-initialised : none passed; a=b=c=0, the header's "0 where
-//                            meaningless"
-//   no-vertex-data        : a = (desc.vertexBytes ? 1u : 0u),
-//                            b = desc.vertexBytesSize, c = desc.vertexCount
-//   no-index-data         : a = (desc.indexed ? 1u : 0u),
-//                            b = desc.indexBytesSize, c = desc.indexCount
-// `returned=false` is not a claim about intent: all three call sites carry a
-// literal `return false` on the line immediately after the call (:2735, :2747,
-// :2807), so false is what every caller actually returned. It is stated as a
-// literal because a 3-of-3 measurement is not a prediction.
-//
-// BOUNDING. `n` is incremented UNCONDITIONALLY, before the gate. That is the
-// F-649 rule at :211-214 -- "the throttle gates the TEXT, never the count,
-// because a suppressed row that is not counted is how a soak reads 'nothing
-// happened' out of something that happened 616,824 times". The TEXT is
-// throttled by ShouldLogRefusal(), the helper this file already uses at 31
-// other refusal sites (:223-227): first kRefuseLogFirst=8, then every
-// kRefuseLogEvery=200th. A draw path that refused on every frame would
-// otherwise be a per-frame log line, which is the LOG-QUALITY poisoning F-054
-// records. Chosen over the gpu_device.cpp kR3Head/kR3RowStride census shape
-// because this file has exactly one bounding idiom and this is it; and chosen
-// over the sibling PC-PSO-BOUND row's inlined `n <= 8 || (n % 200) == 0`
-// (:3091) because the two are numerically identical today and the named
-// helper survives a change to the constants.
-//
-// NEW ROW NAME, NO EXISTING FORMAT TOUCHED. `D3D12-DRAW-RETURN` appeared in
-// zero of this file's 135 MCLA_LOG_ format literals before this edit, so
-// nothing is appended to and none of the 244 markers tools/soak_census.py
-// tracks changes shape.
 void D3D12Backend::RecordSilentDrawReturn(const char* gate, uint32_t a,
                                           uint32_t b, uint32_t c) {
     const uint64_t n = ++m_silentDrawReturns;
@@ -7667,63 +8074,18 @@ void D3D12Backend::RecordSilentDrawReturn(const char* gate, uint32_t a,
                   n, gate, a, b, c);
 }
 
-// 2026-10-02: the bound-render-target format, and the draw's own output.
-//
-// WHY THIS FILE HAD NO PIXEL MEASUREMENT AT ALL. build/w696.log (sha256
-// 3D21DE0E..7F1893, 55,669 lines) carries `DRAW-CP-DRAWN #1` at 03:30:04.948
-// and `#2` at 03:30:04.961, and its two `PRESENT-FB sample` rows are
-// timestamped 03:30:04.926 and 03:30:04.927 -- 21 ms and 34 ms BEFORE the
-// draws. `FRAME-OWNER owner=draw` appears 0 times and `D3D12Backend: draw #N
-// issued through a cache-produced PSO` 0 times, so the only two rows that
-// look like a closed draw chain are not evidence that a draw call was ever
-// issued, and no line in the tree could report what a draw PRODUCED. The
-// two functions below are the minimum that makes the next soak able to
-// answer the question instead of re-deriving it.
-
-// F-727: the draw-path ordering flag that RecordDrawReadback samples to report
-// copyAfterDraw= as an OBSERVATION rather than a restatement of where this
-// variable happens to sit. Disarmed at the top of the draw path, armed again
-// immediately after the draw call.
-//
-// Declared HERE, above its first use, because a file-scope static used above its
-// own definition does not compile. Its full rationale, and its two companion
-// statics s_readbackCopyAfterDraw / s_readbackDrawSeq, are declared in the block
-// immediately above RecordDrawReadback further down this file.
-//
-// The ordering this flag exists to attest is the F-727 defect: the readback copy
-// used to be recorded ABOVE the draw call, under a comment claiming it was
-// "between the draw and the PRESENT transition". It captured the placeholder
-// clear, not the draw -- and that is exactly the failure mode a re-derivation by
-// statement order walks straight back into, which is why the flag is an
-// observation in the log and not only a comment.
 static bool s_drawIssuedOnList = false;
 
-// ===========================================================================
-// CBV-VIEWPORT HOIST CACHES (see DrawDynamicMeshWithPipeline CBV block).
-//
-// Storage is file-scope statics (not D3D12Backend members) because d3d12_backend.h
-// is owned separately; all draw/Resize/BeginFrame/Present access is serialized
-// under D3D12Backend::m_mutex (recursive), exactly like m_boundTargetsValid,
-// so plain statics are safe here.
-// Invalidation rule: InvalidateDrawCaches() is called at every
-// `m_boundTargetsValid = false` site (BeginFrame Reset, AbandonFrame,
-// Present close-fail/success close, guest RT/depth recreation, blit resolve,
-// BeginRenderPass) plus Resize() -- i.e. whenever the command list is closed/
-// reset or the target size changed. A hit is legal only within one open list
-// (one batch) with matching hashes/viewport values.
-// ===========================================================================
 uint64_t D3D12Backend::HashConstantBank(const void* guestBytes, uint32_t guestSize) {
-    // FNV-1a 64 over the FULL 4096 effective bank bytes; null/short hashes as
-    // zeros to 4096 without OOB read. No sampling/prefix-only reuse.
+
     constexpr uint64_t kOffset = 14695981039346656037ull;
     constexpr uint64_t kPrime = 1099511628211ull;
     constexpr size_t kBank = 4096;
     uint64_t h = kOffset;
     const uint8_t* p = static_cast<const uint8_t*>(guestBytes);
     const size_t avail = (p && guestSize > 0) ? (std::min<size_t>(guestSize, kBank)) : 0;
-    // FASTBANKHASH: 4 independent lanes break the 512-step dependent multiply chain (~0.7 us)
-    // into 4x128 steps that pipeline; in-run cache key only. MCLA_NO_FASTBANKHASH=1 = serial chain.
-    static const bool s_fast = [] { const char* e = std::getenv("MCLA_NO_FASTBANKHASH"); return !(e && e[0] == '1'); }();
+
+    static const bool s_fast = !MclaEnvFlagOn("MCLA_NO_FASTBANKHASH");
     if (s_fast) {
         alignas(8) uint8_t pad[kBank];
         const uint8_t* src = p;
@@ -7744,8 +8106,8 @@ uint64_t D3D12Backend::HashConstantBank(const void* guestBytes, uint32_t guestSi
         for (size_t k = 0; k < 4; ++k) { h = (h ^ l[k]) * kPrime; h ^= h >> 29; }
         return h;
     }
-    // 8-byte steps (same mixing as HashTextureContent); cache key only.
-    if (avail == kBank) {  // common case: hash in place, no 4 KB bounce copy (same mixing, same result)
+
+    if (avail == kBank) {
         for (size_t i = 0; i < kBank; i += 8) {
             uint64_t w;
             std::memcpy(&w, p + i, 8);
@@ -7767,12 +8129,9 @@ uint64_t D3D12Backend::HashConstantBank(const void* guestBytes, uint32_t guestSi
 }
 
 static uint64_t FnvaBankHash4096(const void* guestBytes, uint32_t guestSize) {
-    // PERF: consecutive draws mostly re-present a bank with identical bytes (the PS bank especially). A memcmp
-    // against the last bytes seen at this buffer (early-out, ~0.1 us for 4 KB) replaces the 512-step dependent
-    // multiply chain (~0.7 us) on a hit; a miss costs the hash plus a 4 KB copy. Content-compared, so the cached
-    // hash can never be stale. thread_local: safe with the MT recorders.
+
     constexpr size_t kBank = 4096;
-    static const bool s_noBankMemo = [] { const char* e = std::getenv("MCLA_TEMP_NO_CBCACHE"); return e && e[0] == '1'; }();
+    static const bool s_noBankMemo = MclaEnvFlagOn("MCLA_TEMP_NO_CBCACHE");
     if (s_noBankMemo || !guestBytes || guestSize < kBank) return D3D12Backend::HashConstantBank(guestBytes, guestSize);
     struct Entry { const void* key = nullptr; uint64_t hash = 0; alignas(64) uint8_t bytes[kBank]; };
     static thread_local Entry tab[4];
@@ -7795,13 +8154,36 @@ uint64_t D3D12Backend::HashConstantBankMemo(const void* guestBytes, uint32_t gue
 
 struct ConstBankCacheEntry {
     bool valid = false;
-    uint32_t frameIndex = UINT32_MAX;
+    uint64_t frameIndex = UINT64_MAX;
     uint64_t hash = 0;
     D3D12_GPU_VIRTUAL_ADDRESS gpu = 0;
     renderer::ConstantBankPack pack{};
-    bool zeroPath = false;  // PS only: miss took memset + F932-PS-BANK-ZERO
-    std::array<uint8_t, 4096> cpuBytes{};  // gated PSBANK snapshot: lets psHit path dump without GPU readback
+    bool zeroPath = false;
+    std::array<uint8_t, 4096> cpuBytes{};
 };
+
+struct ConstBankEntry {
+    bool valid = false;
+    uint64_t frameIndex = UINT64_MAX;
+    uint64_t hash = 0;
+    D3D12_GPU_VIRTUAL_ADDRESS gpu = 0;
+    renderer::ConstantBankPack pack{};
+    bool zeroPath = false;
+};
+static constexpr uint32_t kConstBankTableSize = 256;
+static constexpr uint32_t kConstBankTableMaxSize = 2048;
+static ConstBankEntry s_cbBankTable[kConstBankTableMaxSize]{};
+static ConstBankEntry s_psBankTable[kConstBankTableMaxSize]{};
+
+static uint32_t ConstBankTableMask() {
+    static const uint32_t m = [] {
+        const char* e = std::getenv("MCLA_CB_TABLE_SLOTS");
+        const unsigned long n = e ? std::strtoul(e, nullptr, 10) : 0ul;
+        if (n < 16ul || (n & (n - 1ul)) != 0ul) return kConstBankTableSize - 1u;
+        return static_cast<uint32_t>((n > kConstBankTableMaxSize ? kConstBankTableMaxSize : n) - 1ul);
+    }();
+    return m;
+}
 
 static ConstBankCacheEntry s_cbBankCache{};
 static ConstBankCacheEntry s_psBankCache{};
@@ -7814,13 +8196,13 @@ static void InvalidateDrawCaches() {
     InvalidateBoundState();
     s_cbBankCache = ConstBankCacheEntry{};
     s_psBankCache = ConstBankCacheEntry{};
+    std::memset(s_cbBankTable, 0, sizeof(ConstBankEntry) * (ConstBankTableMask() + 1u));
+    std::memset(s_psBankTable, 0, sizeof(ConstBankEntry) * (ConstBankTableMask() + 1u));
     s_viewportValid = false;
     s_lastViewport = D3D12_VIEWPORT{};
     s_lastScissor = D3D12_RECT{};
 }
 
-// RB_DEPTH_CLEAR's depth (bits 8-31) is float20e4 when RB_DEPTH_INFO.depth_format (bit 16) is D24FS8, else unorm24.
-// Port of xenia xenos.cc:155-171 Float20e4To32 (1.0 = 0xF00000, which the old unorm decode read as 0.9375).
 static float GuestDepthClearToFloat(uint32_t depthClear, uint32_t depthInfo) {
     const uint32_t d = depthClear >> 8;
     if (((depthInfo >> 16) & 1u) == 0u) return static_cast<float>(d) / 16777215.0f;
@@ -7837,16 +8219,11 @@ static float GuestDepthClearToFloat(uint32_t depthClear, uint32_t depthInfo) {
     return std::clamp(f, 0.0f, 1.0f);
 }
 
-// MCLA_BMP_EVERY=N: present spacing of draw readbacks / BMP dumps (default 25; 1 = consecutive frames).
 static uint64_t BmpEvery() {
     static const uint64_t s = [] { const char* e = std::getenv("MCLA_BMP_EVERY"); const uint64_t v = e ? std::strtoull(e, nullptr, 10) : 0; return v ? v : 25ull; }();
     return s;
 }
 
-// MCLA_BMP_EVERY_MS=N: wall-clock dump spacing (0 = use the present-count rule
-// above). At low FPS a present-count interval produces 2-4 s gaps, so a sheet
-// labelled "one frame per second" was not actually sampled at 1 Hz. When set,
-// this gate dumps on a 1000 ms wall clock regardless of present rate.
 static uint64_t BmpEveryMs() {
     static const uint64_t s = [] {
         const char* e = std::getenv("MCLA_BMP_EVERY_MS");
@@ -7855,7 +8232,6 @@ static uint64_t BmpEveryMs() {
     return s;
 }
 
-// MCLA_BMP_SKIP=N: start dumping only after N presents (to catch the world pass).
 static uint64_t BmpSkip() {
     static const uint64_t s = [] {
         const char* e = std::getenv("MCLA_BMP_SKIP");
@@ -7864,7 +8240,6 @@ static uint64_t BmpSkip() {
     return s;
 }
 
-// Mirrored depth compare (DepthCompareMirrored): a guest depth value v is stored as 1 - v.
 static float DrawPathClearValue() { return mcla::gnh::LastGuestZClear(); }
 static float MirrorDepth(float v) { return DepthCompareMirrored() ? 1.0f - v : v; }
 
@@ -7876,15 +8251,12 @@ static bool StdZShadowFixEnabled() {
     return s_enabled;
 }
 
-// Draw-path depth clear: the guest's RB_DEPTH_CLEAR when the CP path presented it (default ON), else DrawPathClearValue().
-// A non-finite or out-of-range decode falls back.
 static float DrawClearForDesc(bool valid, uint32_t depthClear, uint32_t depthInfo) {
     if (!valid) return DrawPathClearValue();
     const float v = GuestDepthClearToFloat(depthClear, depthInfo);
     return (std::isfinite(v) && v >= 0.0f && v <= 1.0f) ? v : DrawPathClearValue();
 }
 
-// MCLA_BMP_MAX=N: how many frames MCLA_BMP_DUMP writes (default 24; a recording uses hundreds).
 static uint32_t BmpMax() {
     static const uint32_t s = [] { const char* e = std::getenv("MCLA_BMP_MAX"); const unsigned long v = e ? std::strtoul(e, nullptr, 10) : 0; return v ? static_cast<uint32_t>(v) : 24u; }();
     return s;
@@ -7927,7 +8299,7 @@ static void ComputeDrawViewportAndScissor(bool intoGuestRt, uint32_t targetW, ui
             w.bottom = std::min(w.bottom, static_cast<LONG>(desc.winScissorB));
             if (w.right > w.left && w.bottom > w.top) scissor = w;
         }
-        // Everything above is in guest pixels; the host target is RenderScale() times larger.
+
         if (const LONG S = static_cast<LONG>(RenderScale()); S > 1) {
             viewport.TopLeftX *= S; viewport.TopLeftY *= S; viewport.Width *= S; viewport.Height *= S;
             scissor.left *= S; scissor.top *= S; scissor.right *= S; scissor.bottom *= S;
@@ -7948,32 +8320,61 @@ static bool BindOrUploadConstantBanks(D3D12Backend& be, const D3D12Backend::Dyna
                                       uint64_t cbHash, uint64_t psHash,
                                       ID3D12GraphicsCommandList* cl,
                                       D3D12Backend::DrawRecorder* rec,
-                                      uint32_t frameIndex, bool hasUploadMap,
+                                      uint64_t frameIndex, bool hasUploadMap,
                                       bool intoGuestRt, bool hasActiveRt,
                                       bool emitMainLogsAndProbes,
                                       uint32_t* constBankDrawsMainOut,
                                       uint64_t psProgHash = 0) {
     static const bool s_noCbHoist = [] { const char* e = std::getenv("MCLA_NO_CB_HOIST"); const char* e2 = std::getenv("MCLA_TEMP_NO_CBCACHE"); return (e && e[0] == '1') || (e2 && e2[0] == '1'); }();
+    static const bool s_noCbTable = MclaEnvFlagOn("MCLA_NO_CB_TABLE");
     bool& cbValidRef = rec ? rec->cbValid : s_cbBankCache.valid;
-    uint32_t& cbFrameRef = rec ? rec->cbFrameIndex : s_cbBankCache.frameIndex;
+    uint64_t& cbFrameRef = rec ? rec->cbFrameIndex : s_cbBankCache.frameIndex;
     uint64_t& cbHashRef = rec ? rec->cbHash : s_cbBankCache.hash;
     D3D12_GPU_VIRTUAL_ADDRESS& cbGpuRef = rec ? rec->cbGpu : s_cbBankCache.gpu;
     renderer::ConstantBankPack& cbPackRef = rec ? rec->cbPack : s_cbBankCache.pack;
 
     bool& psValidRef = rec ? rec->psValid : s_psBankCache.valid;
-    uint32_t& psFrameRef = rec ? rec->psFrameIndex : s_psBankCache.frameIndex;
+    uint64_t& psFrameRef = rec ? rec->psFrameIndex : s_psBankCache.frameIndex;
     uint64_t& psHashRef = rec ? rec->psHash : s_psBankCache.hash;
     D3D12_GPU_VIRTUAL_ADDRESS& psGpuRef = rec ? rec->psGpu : s_psBankCache.gpu;
     bool& psZeroRef = rec ? rec->psZeroPath : s_psBankCache.zeroPath;
 
-    const bool cbHit = !s_noCbHoist && (cbValidRef &&
+    const uint32_t cbSlot = static_cast<uint32_t>((cbHash ^ (cbHash >> 16)) & ConstBankTableMask());
+    const uint32_t psSlot = static_cast<uint32_t>((psHash ^ (psHash >> 16)) & ConstBankTableMask());
+
+    bool cbHit = !s_noCbHoist && (cbValidRef &&
                         cbFrameRef == frameIndex &&
                         cbHashRef == cbHash && cbGpuRef != 0 &&
                         hasUploadMap);
-    const bool psHit = !s_noCbHoist && (psValidRef &&
+    if (!cbHit && !s_noCbHoist && !s_noCbTable && !rec && hasUploadMap) {
+        const ConstBankEntry& ent = s_cbBankTable[cbSlot];
+        if (ent.valid && ent.frameIndex == frameIndex && ent.hash == cbHash && ent.gpu != 0) {
+            cbGpuRef = ent.gpu;
+            cbPackRef = ent.pack;
+            cbHashRef = cbHash;
+            cbFrameRef = frameIndex;
+            cbValidRef = true;
+            cbHit = true;
+            s_cbTableHits.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    bool psHit = !s_noCbHoist && (psValidRef &&
                         psFrameRef == frameIndex &&
                         psHashRef == psHash && psGpuRef != 0 &&
                         hasUploadMap);
+    if (!psHit && !s_noCbHoist && !s_noCbTable && !rec && hasUploadMap) {
+        const ConstBankEntry& ent = s_psBankTable[psSlot];
+        if (ent.valid && ent.frameIndex == frameIndex && ent.hash == psHash && ent.gpu != 0) {
+            psGpuRef = ent.gpu;
+            psHashRef = psHash;
+            psFrameRef = frameIndex;
+            psZeroRef = ent.zeroPath;
+            psValidRef = true;
+            psHit = true;
+            s_cbTableHits.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
     D3D12_GPU_VIRTUAL_ADDRESS cbGpu = 0;
     uint8_t* cbDst = nullptr;
     renderer::ConstantBankPack pack{};
@@ -8003,13 +8404,23 @@ static bool BindOrUploadConstantBanks(D3D12Backend& be, const D3D12Backend::Dyna
         cbHashRef = cbHash;
         cbGpuRef = cbGpu;
         cbPackRef = pack;
+        if (!rec && !s_noCbTable) {
+            ConstBankEntry& ent = s_cbBankTable[cbSlot];
+            ent.valid = true;
+            ent.frameIndex = frameIndex;
+            ent.hash = cbHash;
+            ent.gpu = cbGpu;
+            ent.pack = pack;
+            ent.zeroPath = false;
+        }
+        s_cbTableUploads.fetch_add(1, std::memory_order_relaxed);
     }
     if (rec) {
         ++rec->constBankDraws;
     } else if (constBankDrawsMainOut) {
         const uint32_t n = ++(*constBankDrawsMainOut);
         if (emitMainLogsAndProbes && (n <= 8 || (n % 200) == 0)) {
-            MCLA_LOG_WARN(
+            MCLA_LOG_DEBUG(
                 "CONST-BANK #{} src={} regs={} guestBytes={} zeroFilled={} "
                 "truncated={} ok={}",
                 n, desc.guestConstBytes != nullptr ? "guest" : "ZEROS",
@@ -8018,7 +8429,7 @@ static bool BindOrUploadConstantBanks(D3D12Backend& be, const D3D12Backend::Dyna
             if (n == 1 && pack.ok && pack.registersPacked > 12 && cbDst) {
                 float c[16];
                 std::memcpy(c, cbDst + 8u * 16u, sizeof(c));
-                MCLA_LOG_WARN(
+                MCLA_LOG_DEBUG(
                     "CONST-BANK-VALUES #1 "
                     "c8 =({:.4f},{:.4f},{:.4f},{:.4f}) "
                     "c9 =({:.4f},{:.4f},{:.4f},{:.4f}) "
@@ -8051,8 +8462,7 @@ static bool BindOrUploadConstantBanks(D3D12Backend& be, const D3D12Backend::Dyna
                 (void)renderer::PackXenosConstantBank(
                     static_cast<const uint8_t*>(desc.guestPsConstBytes),
                     desc.guestPsConstBytesSize, psDst, renderer::kShaderConstantBankBytes);
-                // Gated raw guest PS bank dump, keyed to the target program, to diff
-                // against the packed host bank byte-for-byte.
+
                 static const uint64_t s_rawPsProg = [] {
                     const char* e = std::getenv("MCLA_DUMP_PS_BANK_PROG");
                     return e && *e ? std::strtoull(e, nullptr, 16) : 0ULL;
@@ -8070,13 +8480,9 @@ static bool BindOrUploadConstantBanks(D3D12Backend& be, const D3D12Backend::Dyna
                     }
                 }
             }
-            // DUMP-PSBANK (gated): dump the packed PS constant bank (host cRel[]) when
-            // the target shader draws, to compare c64..c67 against the guest's raw bank.
+
             {
-                static const bool s_dumpPsBank = [] {
-                    const char* e = std::getenv("MCLA_DUMP_PS_BANK");
-                    return e && e[0] == '1';
-                }();
+                static const bool s_dumpPsBank = MclaEnvFlagOn("MCLA_DUMP_PS_BANK");
                 static std::atomic<uint32_t> s_psDumpN{0};
                 const uint32_t psDumpN = s_psDumpN.load(std::memory_order_relaxed);
                 static const uint64_t s_dumpPsProg = [] {
@@ -8125,27 +8531,31 @@ static bool BindOrUploadConstantBanks(D3D12Backend& be, const D3D12Backend::Dyna
             psHashRef = psHash;
             psGpuRef = psGpu;
             psZeroRef = zeroPath;
-            // gated PSBANK snapshot: only read back from write-combined upload heap when dump is enabled.
-            static const bool s_dumpPsBankSnap = [] {
-                const char* e = std::getenv("MCLA_DUMP_PS_BANK");
-                return e && e[0] == '1';
-            }();
+            if (!rec && !s_noCbTable) {
+                ConstBankEntry& ent = s_psBankTable[psSlot];
+                ent.valid = true;
+                ent.frameIndex = frameIndex;
+                ent.hash = psHash;
+                ent.gpu = psGpu;
+                ent.pack = {};
+                ent.zeroPath = zeroPath;
+            }
+            s_cbTableUploads.fetch_add(1, std::memory_order_relaxed);
+
+            static const bool s_dumpPsBankSnap = MclaEnvFlagOn("MCLA_DUMP_PS_BANK");
             if (s_dumpPsBankSnap && psDst != nullptr) {
                 uint8_t* snap = rec ? rec->psCpuBytes.data() : s_psBankCache.cpuBytes.data();
                 std::memcpy(snap, psDst, renderer::kShaderConstantBankBytes);
             }
         }
     }
-    // Dump the bank on BOTH paths (miss and psHit) when the target program draws.
+
     {
         static const uint64_t s_dumpPsProg2 = [] {
             const char* e = std::getenv("MCLA_DUMP_PS_BANK_PROG");
             return e && *e ? std::strtoull(e, nullptr, 16) : 0ULL;
         }();
-        static const bool s_dumpPsBank2 = [] {
-            const char* e = std::getenv("MCLA_DUMP_PS_BANK");
-            return e && e[0] == '1';
-        }();
+        static const bool s_dumpPsBank2 = MclaEnvFlagOn("MCLA_DUMP_PS_BANK");
         static std::atomic<uint32_t> s_psDumpN2{0};
         static std::atomic<uint32_t> s_psProgLog{0};
         if (s_dumpPsBank2 && g_moviePhase.load(std::memory_order_relaxed) &&
@@ -8154,11 +8564,9 @@ static bool BindOrUploadConstantBanks(D3D12Backend& be, const D3D12Backend::Dyna
         }
         if (s_dumpPsBank2 && s_dumpPsProg2 != 0 && psProgHash == s_dumpPsProg2 &&
             psHaveGpu && s_psDumpN2.load(std::memory_order_relaxed) < 8) {
-            // Snapshot the CPU copy from the miss path into a stable static before any
-            // other bank overwrites the cache (psHit may follow a different bank).
+
             static std::array<uint8_t, 4096> s_targetBank{};
             s_targetBank = (rec ? rec->psCpuBytes : s_psBankCache.cpuBytes);
-            const uint8_t* snap = rec ? rec->psCpuBytes.data() : s_psBankCache.cpuBytes.data();
             char fn[160];
             std::snprintf(fn, sizeof fn, "psbank/PROG_%02u_%016llX.bin",
                           s_psDumpN2.load(std::memory_order_relaxed),
@@ -8173,22 +8581,68 @@ static bool BindOrUploadConstantBanks(D3D12Backend& be, const D3D12Backend::Dyna
         }
     }
 
+    static const bool s_noRootCbvCache = MclaEnvFlagOn("MCLA_NO_ROOT_CBV_CACHE");
+    D3D12_GPU_VIRTUAL_ADDRESS& boundCbGpuRef = rec ? rec->boundCbGpu : s_boundCbGpu;
+    D3D12_GPU_VIRTUAL_ADDRESS& boundPsGpuRef = rec ? rec->boundPsGpu : s_boundPsGpu;
+
     if (!desc.usePrecompiledPipeline) {
-        cl->SetGraphicsRootConstantBufferView(2, cbGpu);
-        if (psHaveGpu) cl->SetGraphicsRootConstantBufferView(3, psGpu);
+        if (s_noRootCbvCache || boundCbGpuRef != cbGpu) {
+            cl->SetGraphicsRootConstantBufferView(2, cbGpu);
+            boundCbGpuRef = cbGpu;
+        }
+        if (psHaveGpu && (s_noRootCbvCache || boundPsGpuRef != psGpu)) {
+            cl->SetGraphicsRootConstantBufferView(3, psGpu);
+            boundPsGpuRef = psGpu;
+        }
     } else {
         be.BindPrecompiledDrawResources(cl);
         cl->SetGraphicsRootConstantBufferView(4, cbGpu);
         cl->SetGraphicsRootConstantBufferView(5, psHaveGpu ? psGpu : cbGpu);
+        boundCbGpuRef = 0;
+        boundPsGpuRef = 0;
     }
     return true;
 }
 
-// Overload that accepts a specific PSO to use instead of the default test pipeline.
-// TEMP-DC-TIMERS (render thread only): time between marks charged to the named stage; row printed with TEMP-PERF-STAGES.
 std::atomic<uint64_t> g_dcCapBytes{0};
 static const char* const kDcNames[10] = {"lock","fencewait","upload","beginframe","rt","viewport+ia","const","pso+state","texbind","draw+tail"};
-static void DcMark(int i) { if (!TempPerfStagesEnabled()) return; const int64_t n = DcNowNs(); g_dcAcc[i] += n - g_dcLast; g_dcLast = n; }
+static std::atomic<int64_t> g_dcFrameNs[10]{};
+static void DcMark(int i) {
+    if (!TempPerfStagesEnabled()) return;
+    const int64_t now = DcNowNs();
+    const int64_t elapsed = now - g_dcLast;
+    g_dcLast = now;
+    g_dcAcc[i] += elapsed;
+    if (g_dcFrameEnabled) g_dcFrameNs[i].fetch_add(elapsed, std::memory_order_relaxed);
+}
+
+std::string TempDcFrameRow(bool slow) {
+    if (!g_dcFrameEnabled) return {};
+    std::string row;
+    if (slow) row = " drawCpu[";
+    for (size_t i = 0; i < std::size(kDcNames); ++i) {
+        const int64_t elapsed = g_dcFrameNs[i].exchange(0, std::memory_order_relaxed);
+        if (slow) {
+            if (i != 0) row += ' ';
+            row += std::string(kDcNames[i]) + '=' + std::to_string(elapsed / 1000) + "us";
+        }
+    }
+    if (slow) row += ']';
+    constexpr const char* bindNames[] = {"resolve", "commit", "importInsideResolve", "sampler", "root",
+                                         "textureResource", "uploadSetup", "uploadFill", "copyCommands",
+                                         "allocationInfo", "heapRange", "heapCreateInsideRange", "placedTexture", "committedTexture"};
+    static_assert(std::size(bindNames) == std::size(g_bindFrameNs));
+    if (slow) row += " bindCpu[";
+    for (size_t i = 0; i < std::size(bindNames); ++i) {
+        const int64_t elapsed = g_bindFrameNs[i].exchange(0, std::memory_order_relaxed);
+        if (slow) {
+            if (i != 0) row += ' ';
+            row += std::string(bindNames[i]) + '=' + std::to_string(elapsed / 1000) + "us";
+        }
+    }
+    if (slow) row += ']';
+    return row;
+}
 std::string TempDcTimersRow() {
     std::string r = "tb[bind=" + std::to_string(g_tbAcc[0] / 1000) + "us resolve=" + std::to_string(g_tbAcc[1] / 1000) +
         "us commit=" + std::to_string(g_tbAcc[2] / 1000) + "us sampler=" + std::to_string(g_tbAcc[3] / 1000) +
@@ -8199,6 +8653,8 @@ std::string TempDcTimersRow() {
     for (auto& v : g_tbAcc) v = 0;
     for (int i = 0; i < 10; ++i) { r += std::string(kDcNames[i]) + "=" + std::to_string(g_dcAcc[i] / 1000) + "us "; g_dcAcc[i] = 0; }
     r += "texMiss=" + std::to_string(g_dcMiss) + "/" + std::to_string(g_dcMissBytes) + "B/" + std::to_string(g_dcMissNs / 1000000) + "ms hash=" + std::to_string(g_dcHashBytes) + "B/" + std::to_string(g_dcHashNs / 1000000) + "ms afterId=" + std::to_string(g_dcExpandNs / 1000000) + "ms ";
+    r += "uploadLayout=" + std::to_string(g_uploadLayoutHits.exchange(0, std::memory_order_relaxed)) +
+         "/" + std::to_string(g_uploadLayoutMisses.exchange(0, std::memory_order_relaxed)) + " ";
     if (g_dcCache) { const auto st = g_dcCache->Stats(); r += "cache[entries=" + std::to_string(st.entries) + " resMB=" + std::to_string(st.residentBytes >> 20) + " evict=" + std::to_string(st.evictions) + " pinSkip=" + std::to_string(st.pinnedSkips) + " budgetRej=" + std::to_string(st.budgetRejects) + " hits=" + std::to_string(st.hits) + " lookups=" + std::to_string(st.lookups) + "] "; }
     r += "missNew/Same/Changed=" + std::to_string(g_dcMissNew) + "/" + std::to_string(g_dcMissSame) + "/" + std::to_string(g_dcMissChanged) + " ";
     g_dcMissNew = g_dcMissSame = g_dcMissChanged = 0;
@@ -8208,6 +8664,15 @@ std::string TempDcTimersRow() {
          " draws=" + std::to_string(g_dcDraws.exchange(0)) + " dropped=" + std::to_string(g_dcDropped.exchange(0)) + "]";
     return r;
 }
+static uint32_t GuestPassHeight(const D3D12Backend::DynamicMeshDesc& desc) {
+    const uint32_t rawBottom = (desc.rtScissorBr >> 16) & 0x7FFFu;
+    if (rawBottom > 0 && rawBottom <= 4096u) return rawBottom;
+    if ((desc.rtSurfaceInfo & 0x3FFFu) == 1040u && (desc.rtColorInfo & 0x7FFu) == 0u &&
+        desc.winScissorValid && desc.winScissorL == 0 && desc.winScissorT == 0 &&
+        desc.winScissorR == 1024 && desc.winScissorB == 1024) return 1024u;
+    return 720u;
+}
+
 void D3D12Backend::ComputeGuestPassKeys(const DynamicMeshDesc& desc,
                                         uint64_t& outRtKey, uint64_t& outDsKey,
                                         uint32_t& outGuestH) const {
@@ -8221,8 +8686,7 @@ void D3D12Backend::ComputeGuestPassKeys(const DynamicMeshDesc& desc,
     if (s_directScanout == 1 || !desc.hasRt) return;
     const uint32_t guestW = desc.rtSurfaceInfo & 0x3FFFu;
     const uint32_t msaa = (desc.rtSurfaceInfo >> 16) & 3u;
-    const uint32_t scissorBrY = (desc.rtScissorBr >> 16) & 0x7FFFu;
-    const uint32_t guestH = (scissorBrY > 0 && scissorBrY <= 4096u) ? scissorBrY : 720u;
+    const uint32_t guestH = GuestPassHeight(desc);
     outGuestH = guestH;
     outDsKey = (1ull << 62) | (uint64_t(desc.rtDepthInfo & 0x7FFu) << 32) |
                (uint64_t(guestW) << 16) | ((desc.rtDepthInfo >> 16) & 1u);
@@ -8258,19 +8722,21 @@ void D3D12Backend::ResolveGuestPassTargets(const DynamicMeshDesc& desc, ID3D12Gr
     m_drawsIntoGuestRt = false;
     m_hadBackBufferDraw = false;
 
-    static const bool s_noPassMemo = [] {
-        const char* e = std::getenv("MCLA_NO_PASS_MEMO");
-        return e && e[0] == '1';
-    }();
-    static int s_directScanout = -1;
-    if (s_directScanout < 0) {
+    static const bool s_noPassMemo = MclaEnvFlagOn("MCLA_NO_PASS_MEMO");
+    static const int s_directScanout = [] {
         const char* e = std::getenv("MCLA_DIRECT_BACKBUFFER");
-        s_directScanout = (e && e[0] == '1') ? 1 : 0;
-    }
+        return (e && e[0] == '1') ? 1 : 0;
+    }();
 
     const uint8_t effectiveRtCount = (desc.hasRt && desc.rtCount <= 4u) ? desc.rtCount : 1u;
     const uint8_t effectiveMask = desc.hasRt ? desc.rtActiveMask : 1u;
     const uint64_t passEpoch = m_rtPassEpoch.load(std::memory_order_acquire);
+    uint64_t mrtA0 = 0, mrtA1 = 0, mrtB0 = 0, mrtB1 = 0;
+    std::memcpy(&mrtA0, m_passMemo.rtColorInfoMrt, 8);
+    std::memcpy(&mrtA1, m_passMemo.rtColorInfoMrt + 2, 8);
+    std::memcpy(&mrtB0, desc.rtColorInfoMrt, 8);
+    std::memcpy(&mrtB1, desc.rtColorInfoMrt + 2, 8);
+    const bool mrtAgree = ((mrtA0 == mrtB0) && (mrtA1 == mrtB1));
     if (!s_noPassMemo && s_directScanout != 1 && desc.hasRt && overrideMinH == 0 &&
         m_passMemo.valid &&
         m_passMemo.rtPassEpoch == passEpoch &&
@@ -8280,7 +8746,7 @@ void D3D12Backend::ResolveGuestPassTargets(const DynamicMeshDesc& desc, ID3D12Gr
         m_passMemo.rtSurfaceInfo == desc.rtSurfaceInfo &&
         m_passMemo.rtCount == effectiveRtCount &&
         m_passMemo.rtActiveMask == effectiveMask &&
-        std::memcmp(m_passMemo.rtColorInfoMrt, desc.rtColorInfoMrt, sizeof(desc.rtColorInfoMrt)) == 0 &&
+        mrtAgree &&
         m_passMemo.targets.intoGuestRt &&
         (!m_passMemo.targets.hasDsv || (m_activeDs && m_activeDs->lastClearList == m_beginFrameBegins)) &&
         (!StdZShadowFixEnabled() || !m_activeDs || (!m_activeDs->hasPendingClear && m_activeDs->isMirrored == desc.depthMirrored))) {
@@ -8298,8 +8764,7 @@ void D3D12Backend::ResolveGuestPassTargets(const DynamicMeshDesc& desc, ID3D12Gr
                 }
             }
         }
-        const uint32_t scY = (desc.rtScissorBr >> 16) & 0x7FFFu;
-        const uint32_t reqH = (scY > 0 && scY <= 4096u) ? scY : 720u;
+        const uint32_t reqH = GuestPassHeight(desc);
         if (mrtAllReady && reqH <= m_passMemo.targets.targetH) {
             out = m_passMemo.targets;
             m_drawsIntoGuestRt = true;
@@ -8309,10 +8774,18 @@ void D3D12Backend::ResolveGuestPassTargets(const DynamicMeshDesc& desc, ID3D12Gr
                 if ((effectiveMask & (1u << i)) && out.rtEntries[i]) {
                     ++out.rtEntries[i]->draws;
                     ++out.rtEntries[i]->drawsSinceClear;
+                    out.rtEntries[i]->lastDrawPresent = m_presentedFrames + 1;
                 }
             }
             if (m_activeDs) ++m_activeDs->draws;
             if ((++m_rtTabDraws % 100000) == 0) LogRtCacheTable();
+            if (cl == m_commandList.Get()) {
+                const bool isShadow = !out.intoGuestRt || out.rtvCount == 0;
+                const bool isMain3d = !isShadow && out.rtEntries[0] &&
+                    out.rtEntries[0]->w >= 1280u && out.rtEntries[0]->h >= 720u &&
+                    out.rtEntries[0]->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
+                TransitionGpuPass(isShadow ? TsPassBucket::Shadow : (isMain3d ? TsPassBucket::Main3D : TsPassBucket::PostFx));
+            }
             return;
         }
     }
@@ -8328,9 +8801,9 @@ void D3D12Backend::ResolveGuestPassTargets(const DynamicMeshDesc& desc, ID3D12Gr
         gt.scissorBrY = (desc.rtScissorBr >> 16) & 0x7FFFu;
     }
     const uint32_t guestW = gt.surfacePitch;
-    uint32_t guestH = 0;
-    if (gt.scissorBrY > 0 && gt.scissorBrY <= 4096u) guestH = gt.scissorBrY;
-    if (guestH == 0) guestH = (!desc.hasRt && m_guestRtValid && m_guestRtH) ? m_guestRtH : 720u;
+    const uint32_t guestH = desc.hasRt ? GuestPassHeight(desc)
+        : ((gt.scissorBrY > 0 && gt.scissorBrY <= 4096u) ? gt.scissorBrY
+           : ((m_guestRtValid && m_guestRtH) ? m_guestRtH : 720u));
     const uint32_t effectiveH = (overrideMinH > guestH) ? overrideMinH : guestH;
 
     uint32_t colorVal = 0;
@@ -8421,6 +8894,7 @@ void D3D12Backend::ResolveGuestPassTargets(const DynamicMeshDesc& desc, ID3D12Gr
                     m_activeRt->state = D3D12_RESOURCE_STATE_RENDER_TARGET;
                 }
                 if (m_activeRt->lastClearList != m_beginFrameBegins) {
+                    if (g_p0BlackProbe && m_activeRt->lastDrawPresent == m_presentedFrames + 1) ++m_bfWipeAfterDraw;
                     m_activeRt->lastClearList = m_beginFrameBegins;
                     m_activeRt->drawsSinceClear = 0;
                     cl->ClearRenderTargetView(m_activeRt->rtv, kPlaceholderBackBufferClear, 0, nullptr);
@@ -8499,6 +8973,8 @@ void D3D12Backend::ResolveGuestPassTargets(const DynamicMeshDesc& desc, ID3D12Gr
     EnsureGuestDepthStencil(
         targetW, std::max(targetH, overrideMinH), GuestDepthDxgiFormat(desc.hasRt, desc.rtDepthInfo), dsKey);
 
+    const bool bfDrewThisFrame =
+        g_p0BlackProbe && m_activeRt && m_activeRt->lastDrawPresent == m_presentedFrames + 1;
     if (m_drawsIntoGuestRt && (depthOnlyGuestPass || m_activeRt)) {
         if (!depthOnlyGuestPass && m_activeRt) {
             if (overrideMinH == 0) {
@@ -8506,10 +8982,12 @@ void D3D12Backend::ResolveGuestPassTargets(const DynamicMeshDesc& desc, ID3D12Gr
                     if (out.rtEntries[s]) {
                         ++out.rtEntries[s]->draws;
                         ++out.rtEntries[s]->drawsSinceClear;
+                        out.rtEntries[s]->lastDrawPresent = m_presentedFrames + 1;
                     }
                 }
             }
             if (m_activeRt->lastClearList != m_beginFrameBegins) {
+                if (bfDrewThisFrame) ++m_bfWipeAfterDraw;
                 m_activeRt->lastClearList = m_beginFrameBegins;
                 {
                     static std::atomic<uint32_t> s_ac{0};
@@ -8651,8 +9129,28 @@ void D3D12Backend::ResolveGuestPassTargets(const DynamicMeshDesc& desc, ID3D12Gr
         m_passMemo.rtActiveMask = out.rtActiveMask;
         std::memcpy(m_passMemo.rtColorInfoMrt, desc.rtColorInfoMrt, sizeof(desc.rtColorInfoMrt));
         m_passMemo.targets = out;
+        if (out.rtvCount == 1u) {
+            m_passMemo.rtvKey = static_cast<uint64_t>(out.rtvHandles[0].ptr ? out.rtvHandles[0].ptr : out.rtvHandle.ptr);
+        } else {
+            uint64_t k = 14695981039346656037ull ^ out.rtvCount;
+            for (uint32_t i = 0; i < out.rtvCount && i < 4u; ++i) {
+                k *= 1099511628211ull;
+                k ^= static_cast<uint64_t>(out.rtvHandles[i].ptr);
+            }
+            m_passMemo.rtvKey = k;
+        }
+        m_passMemo.dsvKey = out.hasDsv ? static_cast<uint64_t>(out.dsvHandle.ptr) : 0u;
     } else {
         m_passMemo.valid = false;
+        m_passMemo.rtvKey = 0;
+        m_passMemo.dsvKey = 0;
+    }
+    if (cl == m_commandList.Get()) {
+        const bool isShadow = depthOnlyGuestPass || !out.intoGuestRt || out.rtvCount == 0;
+        const bool isMain3d = !isShadow && out.rtEntries[0] &&
+            out.rtEntries[0]->w >= 1280u && out.rtEntries[0]->h >= 720u &&
+            out.rtEntries[0]->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        TransitionGpuPass(isShadow ? TsPassBucket::Shadow : (isMain3d ? TsPassBucket::Main3D : TsPassBucket::PostFx));
     }
 }
 
@@ -8673,7 +9171,7 @@ bool D3D12Backend::BeginPreparedPass(const DynamicMeshDesc& desc, uint32_t overr
 
 bool D3D12Backend::PrepareDrawStage2(PreparedDraw& prep) {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
-    if (!m_initialized || !m_inFrame || !m_activePassTargets.intoGuestRt) {
+    if (!m_initialized || !m_inFrame || !m_mainListOpen || !m_activePassTargets.intoGuestRt) {
         prep.forceMainThread = true;
         return false;
     }
@@ -8681,9 +9179,9 @@ bool D3D12Backend::PrepareDrawStage2(PreparedDraw& prep) {
         prep.forceMainThread = true;
         return false;
     }
-    {   // MD-12: BeginQuery/EndQuery are recorded on m_commandList (ExecuteQueryOp); a draw recorded on a worker
-        // list between them is not counted by the query (zpass=0 with the sentinel present). Keep those draws on main.
-        static const bool s_noOccMain = [] { const char* e = std::getenv("MCLA_NO_OCC_MAIN"); return e && e[0] == '1'; }();
+    {
+
+        static const bool s_noOccMain = MclaEnvFlagOn("MCLA_NO_OCC_MAIN");
         if (!s_noOccMain && !m_activeOccSlots.empty()) {
             static std::atomic<uint32_t> s_occMain{0};
             const uint32_t n = s_occMain.fetch_add(1) + 1;
@@ -8748,7 +9246,17 @@ bool D3D12Backend::PrepareDrawStage2(PreparedDraw& prep) {
         uint32_t rawSlots[kShaderTextureSlotCount] = {};
         prep.boundTexCount = ResolveGuestTexturesToStaging(
             prep.desc.guestTextures, prep.desc.guestTextureCount, m_commandList.Get(), true,
-            rawSlots, prep.srvTableHash, &m_stage2FallbackSrvs, prep.commandOrder);
+            rawSlots, prep.srvTableHash, &m_stage2FallbackSrvs, prep.commandOrder,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, prep.desc.psProgramHash);
+        if (!m_mainListOpen) {
+            prep.stagedSlots.fill(0);
+            prep.boundTexCount = 0;
+            prep.hasFallbackSrvs = false;
+            prep.stage2Ready = false;
+            prep.forceMainThread = true;
+            m_stage2FallbackSrvs.clear();
+            return false;
+        }
         for (uint32_t s = 0; s < kShaderTextureSlotCount; ++s) {
             prep.stagedSlots[s] = rawSlots[s];
         }
@@ -8803,7 +9311,7 @@ bool D3D12Backend::FlushActiveCommandLists() {
         return false;
     }
 
-    if (!m_activeOccSlots.empty()) {  // MD-12 census (log-only): an open occlusion query is split across command lists by this flush
+    if (!m_activeOccSlots.empty()) {
         static std::atomic<uint32_t> s_os{0};
         const uint32_t on = s_os.fetch_add(1) + 1;
         if (on <= 8 || (on % 500) == 0)
@@ -8811,13 +9319,26 @@ bool D3D12Backend::FlushActiveCommandLists() {
     }
     std::vector<ID3D12CommandList*> execLists;
     execLists.reserve(1 + kMaxMtRecorders);
+    bool mainSubmitted = false;
 
     if (m_mainListOpen) {
+        if (m_tsEnabled && m_frameIndex < kBufferCount && m_tsFrameStartRecorded[m_frameIndex] && m_tsQueryHeap) {
+            const uint32_t cursor = m_tsCursor[m_frameIndex];
+            if (cursor < kTsSlotsPerFrame - 1u) {
+                const uint32_t base = m_frameIndex * kTsSlotsPerFrame;
+                m_commandList->EndQuery(m_tsQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + cursor);
+                m_tsSpanBucket[m_frameIndex][cursor] = static_cast<uint8_t>(kTsBucketCount);
+                m_tsCursor[m_frameIndex] = cursor + 1u;
+            } else {
+                m_tsFrameStartRecorded[m_frameIndex] = false;
+            }
+        }
         CloseActiveOcclusionQueriesBeforeClose();
         const HRESULT hr = m_commandList->Close();
         m_mainListOpen = false;
         if (FAILED(hr)) {
             MCLA_LOG_ERROR("MT-FLUSH-MAIN-CLOSE-FAILED hr=0x{:08X}", static_cast<uint32_t>(hr));
+            if (ReflCensusEnabled() || F9GarageT13Enabled()) ReflCensusInvalidateActive(kReflCensusInvalidFlushClose);
             if (m_mtRecorderCount > 1) {
                 for (uint32_t r = 0; r < m_mtRecorderCount; ++r) {
                     if (m_mtCommandLists[r] && m_mtRecorderState[r].listOpen) {
@@ -8828,9 +9349,11 @@ bool D3D12Backend::FlushActiveCommandLists() {
                     m_mtRecorderState[r].ResetListBindState();
                 }
             }
+            InvalidateUnsubmittedResolvedTextures();
             return false;
         }
         execLists.push_back(m_commandList.Get());
+        mainSubmitted = true;
     }
 
     if (m_mtRecorderCount > 1) {
@@ -8848,8 +9371,29 @@ bool D3D12Backend::FlushActiveCommandLists() {
         FoldMtRecorderStats();
     }
 
-    if (!execLists.empty()) {
+    const bool submitted = !execLists.empty();
+    uint64_t flushTargetFence = 0;
+    uint64_t flushCompletedBefore = 0;
+    bool flushFenceKnown = false;
+    bool flushSubmissionFenced = false;
+    if (submitted) {
         m_commandQueue->ExecuteCommandLists(static_cast<UINT>(execLists.size()), execLists.data());
+        if (mainSubmitted) {
+            m_submittedResolveGeneration = m_resolveGeneration;
+            m_submittedMainSegmentEpoch = m_mainSegmentEpoch;
+        }
+        m_guestRtStateAtFrameStart = m_guestRtState;
+        SyncActiveRtState();
+        for (auto& kv : m_rtCache) kv.second.stateAtFrameStart = kv.second.state;
+        for (auto& kv : m_resolved) kv.second.stateAtFrameStart = kv.second.state;
+        for (auto& kv : m_resMips) {
+            kv.second.tex.stateAtFrameStart = kv.second.tex.state;
+            kv.second.writeOrderAtListStart = kv.second.tex.lastWriteOrder;
+        }
+        for (auto& kv : m_resolvedAlt) {
+            for (ResolvedTex& r : kv.second) r.stateAtFrameStart = r.state;
+        }
+
         bool hasUnfencedOcc = false;
         for (const auto& q : m_pendingOccQueries) {
             if (q.fenceValue == UINT64_MAX) { hasUnfencedOcc = true; break; }
@@ -8861,39 +9405,116 @@ bool D3D12Backend::FlushActiveCommandLists() {
             }
             if (hasUnfencedSampler) break;
         }
-        if ((hasUnfencedOcc || hasUnfencedSampler) && m_fence) {
+        static const bool s_noAllocPool = MclaEnvFlagOn("MCLA_NO_ALLOC_POOL");
+        const bool useAllocPool = !s_noAllocPool;
+        flushFenceKnown = m_fence != nullptr;
+        if (AllocatorLifetimeFixEnabled() && !useAllocPool) {
+            if (!m_fence) {
+                MCLA_LOG_ERROR("ALLOC-LIFETIME-FIX signal unavailable; allocator resets refused");
+                if (p0_audit::Global().Enabled(p0_audit::kMaskAllocator))
+                    p0_audit::Global().Emit(p0_audit::kMaskAllocator, "ALLOCATOR",
+                        p0_audit::Verdict::Attention("allocator-signal-unavailable", "signal-failed"),
+                        {{"kind", "flush-main"}, {"frameIndex", std::to_string(m_frameIndex)}});
+                return false;
+            }
             ++m_currentFenceValue;
-            if (SUCCEEDED(m_commandQueue->Signal(m_fence.Get(), m_currentFenceValue))) {
-                for (auto& q : m_pendingOccQueries) {
-                    if (q.fenceValue == UINT64_MAX) q.fenceValue = m_currentFenceValue;
+            flushTargetFence = m_currentFenceValue;
+            const HRESULT signalHr = m_commandQueue->Signal(m_fence.Get(), flushTargetFence);
+            if (FAILED(signalHr)) {
+                MCLA_LOG_ERROR("ALLOC-LIFETIME-FIX signal failed hr=0x{:08X}; allocator resets refused",
+                               static_cast<uint32_t>(signalHr));
+                if (p0_audit::Global().Enabled(p0_audit::kMaskAllocator))
+                    p0_audit::Global().Emit(p0_audit::kMaskAllocator, "ALLOCATOR",
+                        p0_audit::Verdict::Attention("allocator-signal-failed", "signal-failed"),
+                        {{"kind", "flush-main"}, {"frameIndex", std::to_string(m_frameIndex)},
+                         {"hresult", p0_audit::Hex(static_cast<uint32_t>(signalHr), 8)}});
+                return false;
+            }
+            flushCompletedBefore = m_fence->GetCompletedValue();
+            if (flushCompletedBefore < flushTargetFence) {
+                const HRESULT eventHr = m_fence->SetEventOnCompletion(flushTargetFence, m_fenceEvent);
+                if (FAILED(eventHr)) {
+                    MCLA_LOG_ERROR("ALLOC-LIFETIME-FIX SetEventOnCompletion failed hr=0x{:08X}; allocator resets refused",
+                                   static_cast<uint32_t>(eventHr));
+                    return false;
                 }
-                for (auto& [va, ac] : m_autoClosedOccSlots) {
-                    if (ac.fenceValue == UINT64_MAX) ac.fenceValue = m_currentFenceValue;
+                if (WaitForSingleObject(m_fenceEvent, INFINITE) != WAIT_OBJECT_0) {
+                    MCLA_LOG_ERROR("ALLOC-LIFETIME-FIX fence wait failed; allocator resets refused");
+                    return false;
                 }
-                for (uint32_t h = 0; h < kSamplerHeapCount; ++h) {
-                    for (auto& sb : m_samplerHeaps[h].blocks) {
-                        if (sb.fenceValue == UINT64_MAX) sb.fenceValue = m_currentFenceValue;
-                    }
+            }
+            flushCompletedBefore = m_fence->GetCompletedValue();
+            if (flushCompletedBefore < flushTargetFence) {
+                MCLA_LOG_ERROR("ALLOC-LIFETIME-FIX fence wait returned below submitted value; allocator resets refused");
+                return false;
+            }
+            if (flushCompletedBefore > m_fenceCompletedLB) m_fenceCompletedLB = flushCompletedBefore;
+            flushSubmissionFenced = true;
+        } else if ((hasUnfencedOcc || hasUnfencedSampler) && m_fence) {
+            ++m_currentFenceValue;
+            flushTargetFence = m_currentFenceValue;
+            if (SUCCEEDED(m_commandQueue->Signal(m_fence.Get(), flushTargetFence))) {
+                flushCompletedBefore = m_fence->GetCompletedValue();
+                flushSubmissionFenced = true;
+            }
+        } else {
+            flushTargetFence = m_currentFenceValue;
+            flushCompletedBefore = m_fence ? m_fence->GetCompletedValue() : 0;
+        }
+        if (flushSubmissionFenced) {
+            for (auto& q : m_pendingOccQueries) {
+                if (q.fenceValue == UINT64_MAX) q.fenceValue = flushTargetFence;
+            }
+            for (auto& [va, ac] : m_autoClosedOccSlots) {
+                if (ac.fenceValue == UINT64_MAX) ac.fenceValue = flushTargetFence;
+            }
+            for (uint32_t h = 0; h < kSamplerHeapCount; ++h) {
+                for (auto& sb : m_samplerHeaps[h].blocks) {
+                    if (sb.fenceValue == UINT64_MAX) sb.fenceValue = flushTargetFence;
                 }
-                m_samplerBlocks = m_samplerHeaps[0].blocks;
             }
         }
-        // Mid-frame flush committed GPU transitions/draws; advance frame-start snapshots
-        // so any later AbandonFrame() does not roll back already-executed GPU state.
-        m_guestRtStateAtFrameStart = m_guestRtState;
-        SyncActiveRtState();
-        for (auto& kv : m_rtCache) kv.second.stateAtFrameStart = kv.second.state;
-        for (auto& kv : m_resolved) kv.second.stateAtFrameStart = kv.second.state;
-        for (auto& kv : m_resMips) kv.second.tex.stateAtFrameStart = kv.second.tex.state;
-        for (auto& kv : m_resolvedAlt) {
-            for (ResolvedTex& r : kv.second) r.stateAtFrameStart = r.state;
-        }
+
     }
 
     const uint32_t frameSlot = (m_frameIndex < kBufferCount) ? m_frameIndex : 0u;
     m_mainDescriptorHeapsSet = false;
     m_mainBoundSamplerHeap = nullptr;
-    const HRESULT rhr = m_commandList->Reset(m_commandAllocators[frameSlot].Get(), nullptr);
+    static const bool s_noAllocPool = MclaEnvFlagOn("MCLA_NO_ALLOC_POOL");
+    const bool useAllocPool = submitted && !s_noAllocPool;
+    ID3D12CommandAllocator* nextMainAlloc = m_commandAllocators[frameSlot].Get();
+    if (useAllocPool && m_device) {
+        uint32_t& cur = m_flushMainAllocCursor[frameSlot];
+        auto& pool = m_flushMainAllocPool[frameSlot];
+        if (cur >= pool.size()) {
+            Microsoft::WRL::ComPtr<ID3D12CommandAllocator> ca;
+            if (SUCCEEDED(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca))) && ca) {
+                pool.push_back(std::move(ca));
+            }
+        }
+        if (cur < pool.size() && pool[cur]) {
+            nextMainAlloc = pool[cur].Get();
+            (void)nextMainAlloc->Reset();
+            ++cur;
+        }
+    }
+    const HRESULT rhr = m_commandList->Reset(nextMainAlloc, nullptr);
+    if (submitted && p0_audit::Global().Enabled(p0_audit::kMaskAllocator)) {
+        p0_audit::P0AllocatorSnapshot snapshot;
+        snapshot.kind = "flush-main";
+        snapshot.firstHresult = snapshot.finalHresult = static_cast<int32_t>(rhr);
+        snapshot.fenceKnown = flushFenceKnown;
+        snapshot.submissionFenced = flushSubmissionFenced;
+        snapshot.targetFence = flushTargetFence;
+        snapshot.completedBefore = flushCompletedBefore;
+        snapshot.frameIndex = frameSlot;
+        p0_audit::Global().Emit(p0_audit::kMaskAllocator, "ALLOCATOR", p0_audit::ClassifyAllocator(snapshot), {
+            {"kind", "flush-main"}, {"frameIndex", std::to_string(frameSlot)},
+            {"fix", AllocatorLifetimeFixEnabled() ? "1" : "0"}, {"submittedFence", std::to_string(flushTargetFence)},
+            {"completedBefore", std::to_string(flushCompletedBefore)}, {"waited", flushSubmissionFenced ? "1" : "0"},
+            {"hresult", p0_audit::Hex(static_cast<uint32_t>(rhr), 8)},
+        });
+    }
     if (FAILED(rhr)) {
         m_mainListOpen = false;
         m_boundTargetsValid = false;
@@ -8902,15 +9523,62 @@ bool D3D12Backend::FlushActiveCommandLists() {
         return false;
     }
     m_mainListOpen = true;
+    ++m_mainSegmentEpoch;
     m_boundTargetsValid = false;
     InvalidateDrawCaches();
     BumpRtPassEpoch();
+    if (m_tsEnabled && m_frameIndex < kBufferCount && m_tsFrameStartRecorded[m_frameIndex] && m_tsQueryHeap) {
+        const uint32_t cursor = m_tsCursor[m_frameIndex];
+        if (cursor < kTsSlotsPerFrame - 1u) {
+            const uint32_t base = m_frameIndex * kTsSlotsPerFrame;
+            m_commandList->EndQuery(m_tsQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + cursor);
+            m_tsSpanBucket[m_frameIndex][cursor] = static_cast<uint8_t>(m_tsActiveBucket[m_frameIndex]);
+            m_tsCursor[m_frameIndex] = cursor + 1u;
+        } else {
+            m_tsFrameStartRecorded[m_frameIndex] = false;
+        }
+    }
 
     if (m_mtRecorderCount > 1) {
         for (uint32_t r = 0; r < m_mtRecorderCount; ++r) {
             DrawRecorder& st = m_mtRecorderState[r];
-            if (m_mtCommandLists[r] && m_mtAllocators[frameSlot][r]) {
-                const HRESULT mhr = m_mtCommandLists[r]->Reset(m_mtAllocators[frameSlot][r].Get(), nullptr);
+            ID3D12CommandAllocator* nextMtAlloc = m_mtAllocators[frameSlot][r].Get();
+            if (useAllocPool && m_device) {
+                uint32_t& cur = m_flushMtAllocCursor[frameSlot][r];
+                auto& pool = m_flushMtAllocPool[frameSlot][r];
+                if (cur >= pool.size()) {
+                    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> ca;
+                    if (SUCCEEDED(m_device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&ca))) && ca) {
+                        pool.push_back(std::move(ca));
+                    }
+                }
+                if (cur < pool.size() && pool[cur]) {
+                    nextMtAlloc = pool[cur].Get();
+                    (void)nextMtAlloc->Reset();
+                    ++cur;
+                }
+            }
+            if (m_mtCommandLists[r] && nextMtAlloc) {
+                const HRESULT mhr = m_mtCommandLists[r]->Reset(nextMtAlloc, nullptr);
+                if (submitted && p0_audit::Global().Enabled(p0_audit::kMaskAllocator)) {
+                    p0_audit::P0AllocatorSnapshot snapshot;
+                    snapshot.kind = "flush-mt";
+                    snapshot.recorder = r;
+                    snapshot.firstHresult = snapshot.finalHresult = static_cast<int32_t>(mhr);
+                    snapshot.fenceKnown = flushFenceKnown;
+                    snapshot.submissionFenced = flushSubmissionFenced;
+                    snapshot.targetFence = flushTargetFence;
+                    snapshot.completedBefore = flushCompletedBefore;
+                    snapshot.frameIndex = frameSlot;
+                    p0_audit::Global().Emit(p0_audit::kMaskAllocator, "ALLOCATOR", p0_audit::ClassifyAllocator(snapshot), {
+                        {"kind", "flush-mt"}, {"recorder", std::to_string(r)}, {"frameIndex", std::to_string(frameSlot)},
+                        {"fix", std::to_string(AllocatorLifetimeFixEnabled() ? 1 : 0)},
+                        {"submittedFence", std::to_string(flushTargetFence)},
+                        {"completedBefore", std::to_string(flushCompletedBefore)},
+                        {"waited", std::to_string(flushSubmissionFenced ? 1 : 0)},
+                        {"hresult", p0_audit::Hex(static_cast<uint32_t>(mhr), 8)},
+                    });
+                }
                 st.listOpen = SUCCEEDED(mhr);
                 if (FAILED(mhr)) {
                     MCLA_LOG_ERROR("MT-FLUSH-REC-RESET-FAILED rec={} hr=0x{:08X}", r, static_cast<uint32_t>(mhr));
@@ -8923,8 +9591,7 @@ bool D3D12Backend::FlushActiveCommandLists() {
 }
 
 bool D3D12Backend::DrawPreparedStage3(const PreparedDraw& prep, DrawRecorder& rec) {
-    // Lock-free parallel Stage 3: operates strictly on disjoint DrawRecorder state +
-    // disjoint command list + disjoint upload/SRV sub-regions.
+
     ID3D12GraphicsCommandList* cl = rec.list;
     if (!m_initialized || !cl || !rec.listOpen || !prep.pso || !prep.stage2Ready ||
         prep.forceMainThread || prep.desc.usePrecompiledPipeline || !m_uploadMap) {
@@ -8933,6 +9600,12 @@ bool D3D12Backend::DrawPreparedStage3(const PreparedDraw& prep, DrawRecorder& re
     }
 
     const DynamicMeshDesc& desc = prep.desc;
+    if (cl == m_commandList.Get()) {
+        const bool isShadow = (prep.rtvCount == 0);
+        const bool isMain3d = !isShadow && prep.targetW >= 1280u && prep.targetH >= 720u &&
+            prep.boundRtvFormats[0] == DXGI_FORMAT_R16G16B16A16_FLOAT;
+        TransitionGpuPass(isShadow ? TsPassBucket::Shadow : (isMain3d ? TsPassBucket::Main3D : TsPassBucket::PostFx));
+    }
     bool p0OmSetOk = false;
     bool p0PsoSetOk = false;
     std::array<uint32_t, 8> p0EffectiveRtvFormats{};
@@ -9029,7 +9702,7 @@ bool D3D12Backend::DrawPreparedStage3(const PreparedDraw& prep, DrawRecorder& re
     D3D12_VIEWPORT viewport{};
     D3D12_RECT scissor{};
     const D3D12_VIEWPORT aspectVp = (!prep.intoGuestRt && m_graphicsSettings.aspectCorrection)
-        ? GetAspectCorrectViewport(GuestAspectRatio()) : D3D12_VIEWPORT{};
+        ? GetAspectCorrectViewport(ScanAspectOr(GuestAspectRatio())) : D3D12_VIEWPORT{};
     ComputeDrawViewportAndScissor(prep.intoGuestRt, prep.targetW, prep.targetH, desc,
                                   m_graphicsSettings, m_width, m_height, aspectVp, viewport, scissor);
     if (!rec.viewportValid || !ViewportEquals(rec.lastViewport, viewport) ||
@@ -9045,14 +9718,26 @@ bool D3D12Backend::DrawPreparedStage3(const PreparedDraw& prep, DrawRecorder& re
         cl->IASetPrimitiveTopology(desc.topology);
         rec.boundTopo = desc.topology;
     }
-    cl->IASetVertexBuffers(0, streamCount, vbViews);
+    if (rec.boundVbCount != streamCount ||
+        std::memcmp(vbViews, rec.boundVbViews.data(), streamCount * sizeof(D3D12_VERTEX_BUFFER_VIEW)) != 0) {
+        cl->IASetVertexBuffers(0, streamCount, vbViews);
+        rec.boundVbCount = streamCount;
+        std::memcpy(rec.boundVbViews.data(), vbViews, streamCount * sizeof(D3D12_VERTEX_BUFFER_VIEW));
+    }
 
     if (desc.indexed) {
         D3D12_INDEX_BUFFER_VIEW ibView = {};
         ibView.BufferLocation = ibGpu;
         ibView.SizeInBytes = ibBytesSize;
         ibView.Format = desc.indexFormat;
-        cl->IASetIndexBuffer(&ibView);
+        if (!rec.boundIbValid ||
+            rec.boundIbView.BufferLocation != ibView.BufferLocation ||
+            rec.boundIbView.SizeInBytes != ibView.SizeInBytes ||
+            rec.boundIbView.Format != ibView.Format) {
+            cl->IASetIndexBuffer(&ibView);
+            rec.boundIbView = ibView;
+            rec.boundIbValid = true;
+        }
     }
 
     if (rec.boundRootSig != m_rootSignature.Get()) {
@@ -9060,13 +9745,15 @@ bool D3D12Backend::DrawPreparedStage3(const PreparedDraw& prep, DrawRecorder& re
         rec.boundRootSig = m_rootSignature.Get();
         rec.boundSrvTableGpu = {};
         rec.boundSamplerTableGpu = {};
+        rec.boundCbGpu = 0;
+        rec.boundPsGpu = 0;
     }
     if (desc.rawVb && vbViews[0].BufferLocation) {
         cl->SetGraphicsRootShaderResourceView(4, vbViews[0].BufferLocation);
     }
 
     if (!BindOrUploadConstantBanks(*this, desc, prep.vsConstHash, prep.psConstHash, cl, &rec,
-                                   m_frameIndex, m_uploadMap != nullptr,
+                                   m_beginFrameBegins, m_uploadMap != nullptr,
                                    prep.intoGuestRt, prep.intoGuestRt,
                                    false, nullptr, desc.psProgramHash)) {
         rec.failedAbort = true;
@@ -9118,7 +9805,8 @@ bool D3D12Backend::DrawPreparedStage3(const PreparedDraw& prep, DrawRecorder& re
     const D3D12_GPU_DESCRIPTOR_HANDLE smpGpu = prep.hasSampler ? prep.resolvedSamplerGpu
                                                                : D3D12_GPU_DESCRIPTOR_HANDLE{};
     BindDecodedTextureInternal(cl, srvTableGpu, rec.heapsBound, smpGpu,
-                               rec.boundSrvTableGpu, rec.boundSamplerTableGpu, rec.boundRootSig);
+                               rec.boundSrvTableGpu, rec.boundSamplerTableGpu, rec.boundRootSig,
+                               &prep.samplerOwner);
     if (prep.hasSampler) AuditSampler(prep.samplerOwner, cl, rec.index, prep.commandOrder);
 
     if (desc.indexed) {
@@ -9129,6 +9817,7 @@ bool D3D12Backend::DrawPreparedStage3(const PreparedDraw& prep, DrawRecorder& re
                           static_cast<UINT>(desc.baseVertexLocation > 0 ? desc.baseVertexLocation : 0),
                           0);
     }
+    DiagCountDraw(desc.rtColorInfo & 0x7FFu, (desc.guestColorMask & 0x7u) != 0u);
 
     g_dcDraws.fetch_add(1, std::memory_order_relaxed);
     g_occDrawMono.fetch_add(1, std::memory_order_relaxed);
@@ -9167,7 +9856,7 @@ bool D3D12Backend::ExecuteFoldedClearRect(const PreparedDraw& prep) {
             scaledRects[validRects++] = r;
         }
     }
-    if (validRects == 0) return true;  // clipped clear rect
+    if (validRects == 0) return true;
 
     if ((prep.clearFlags & 1u) != 0u && passTargets.rtvCount > 0) {
         for (uint32_t s = 0; s < passTargets.rtvCount && s < 4u; ++s) {
@@ -9201,9 +9890,7 @@ bool D3D12Backend::ExecuteFoldedClearRect(const PreparedDraw& prep) {
 bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
                                                ID3D12PipelineState* pipeline,
                                                DrawRecorder* rec) {
-    // Guard the whole body (including MapUpload / m_frameIndex / m_stats /
-    // m_inFrame mutation) so it cannot race with Resize()/Shutdown() from the
-    // window/app thread. BeginFrame() re-locks the same recursive mutex.
+
     if (TempPerfStagesEnabled()) g_dcLast = DcNowNs();
     ++g_dcDraws;
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
@@ -9214,7 +9901,7 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
     bool p0PsoSetOk = false;
     std::array<uint32_t, 8> p0EffectiveRtvFormats{};
     std::array<bool, 8> p0EffectiveRtvKnown{};
-    // Per-recorder draw-state cache refs (file-scope globals for legacy path)
+
     ID3D12RootSignature*& boundRootSigRef = rec ? rec->boundRootSig : s_boundRootSig;
     ID3D12PipelineState*& boundPsoRef = rec ? rec->boundPso : s_boundPso;
     D3D12_PRIMITIVE_TOPOLOGY& boundTopoRef = rec ? rec->boundTopo : s_boundTopo;
@@ -9226,40 +9913,17 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         RecordSilentDrawReturn("device-not-initialised");
         { m_drawRefuseLine = __LINE__; return false; }
     }
-    // ---- VS-CLIPSPACE-PROBE ------------------------------------------------
-    // WHY. Two suppressors have been MEASURED for a correct draw that produces
-    // nothing visible, and they look identical from the outside:
-    //   (a) a non-finite value anywhere in the vertex stream -- the shipped GS
-    //       discards on it by design, so the whole primitive dies with NO log
-    //       line (pipeline_cache.cpp:2408-2409; harness rows GS_NAN_DISCARD and
-    //       GS_NAN_CONTROL in %TEMP%\opencode\d3d12_subagent\probe_clean.txt,
-    //       both 0 green pixels);
-    //   (b) a wrong clip-space/viewport convention -- 2,475 pixels in a corner
-    //       on this device, invisible to a whole-surface census.
-    // This marker separates them by reporting the stream itself.
-    //
-    // WHAT IT PRINTS, AND WHAT IT DELIBERATELY DOES NOT DO. It prints the raw
-    // float lanes of the vertex buffer and their exact bit patterns. It does NOT
-    // clamp, sanitise, replace or default any of them: a NaN in the guest's
-    // vertex stream is a fact about the guest's program, and hiding it would turn
-    // "the rasterizer went silent for a reason" into "the frame is the placeholder
-    // colour", which is the exact confusion this project exists to avoid.
-    //
-    // IT DOES NOT CLAIM THESE LANES ARE POSITION. It reports "float lanes at
-    // byte offset N of the vertex stream", which is what it actually read; which
-    // lane is POSITION is the input layout's business and is not re-derived here.
+
     {
         static std::atomic<uint64_t> s_probeRows{0};
         const uint64_t row = s_probeRows.fetch_add(1) + 1;
-        // Bounded by the house throttle rather than by "first draw only": a
-        // one-shot row cannot be compared against a later one in the same soak.
+
         if (ShouldLogRefusal(row)) {
             renderer::ClipDisableRescaleConstants rc;
             const bool haveRc = renderer::QueryClipDisableRescale(&rc);
             const uint32_t stride = desc.vertexStride;
             const uint32_t lanes = stride / 4u;
-            // Scan whole float lanes, not just the first three: the suppressor is
-            // a non-finite value ANYWHERE, and a POSITION-only read would miss it.
+
             const uint32_t scanVerts = desc.vertexCount < 64u ? desc.vertexCount : 64u;
             uint32_t nonFinite = 0;
             uint32_t firstBadVert = 0xFFFFFFFFu;
@@ -9310,68 +9974,9 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
                 firstBits[0], firstBits[1], firstBits[2], firstBits[3]);
         }
     }
-    // ---- VS-INPUT-STREAM ---------------------------------------------------
-    // WHAT THIS ROW IS, STATED SO NOBODY CAN MISREAD IT.
-    //
-    // The row above reads `desc.vertexBytes`. Those bytes are memcpy'd into the
-    // upload arena at :3196 (`std::memcpy(vbDst, desc.vertexBytes,
-    // desc.vertexBytesSize)`) and bound with IASetVertexBuffers at :3325, so
-    // they are byte-for-byte what the vertex stage's INPUT ASSEMBLER reads. They
-    // are the pipeline's INPUT. They are NOT what the vertex shader emitted.
-    //
-    // There is no API on this path that reports the latter, and that is a
-    // property of D3D12 rather than a gap in this file:
-    //   * D3D12 has NO TRANSFORM FEEDBACK. It was removed in D3D11, so there is
-    //     no stream-out from a vertex stage and nothing to capture a register
-    //     into.
-    //   * ID3D12PipelineState exposes no stage introspection at all -- the only
-    //     pipeline method on the interface is GetCachedBlob, and the only
-    //     reflection interface this tree holds (d3d12_backend.h:141-149) is a
-    //     BLOBs no reflection.
-    //   * This file's one readback, RecordDrawReadback, copies the back buffer
-    //     and reports PIXELS. A rasteriser that emits nothing reports nothing,
-    //     which is the silence this row exists beside.
-    // So "where does the guest's geometry land after the vertex shader" cannot
-    // be answered from the command list, and NO row here will answer it by
-    // computing a position on the host: a position this file derived would be
-    // this file's arithmetic wearing the pipeline's name, which is the
-    // fabrication F-609 exists to prevent.
-    //
-    // WHAT IS PRINTED INSTEAD, and why it is the closest honest thing:
-    // the COMPLETE byte image of the stream -- every vertex, every dword -- as
-    // host little-endian 32-bit words. Each dword is printed with %08x and
-    // nothing else, so a float lane is recoverable by bit_cast and no lane is
-    // reformatted, rounded, clamped, substituted or defaulted. The bytes are
-    // post-swap: the guest's own fetch constant carries a byte-order selector
-    // (render_thread.cpp:2235-2243 applies CpGpuSwap32 per dword), so this is
-    // the order the hardware would read, not the order the guest stored.
-    //
-    // WHY ALL VERTICES. A rectangle draw is three guest vertices expanded to
-    // four by the geometry stage, so the primitive is fully determined by all
-    // three; vertex 0 alone cannot separate "offscreen" from "degenerate" from
-    // "collinear", and the row above prints four lanes of it and nothing else.
-    //
-    // BOUNDS, and the refusal of silence. kVsInputPrintVerts/kVsInputPrintLanes
-    // cap the row; vertsOmitted / dwordsOmitted name the shortfall on the same
-    // line, which is the CP-SHADER-BODY truncation discipline
-    // (gpu_cp.cpp:2234-2242): no path on which a clamped dump can read as a
-    // complete one. A vertex whose bytes run past vertexBytesSize is printed
-    // only as far as the bytes exist and `shortDwords` counts the rest -- the
-    // row never reads a byte the draw would not have read.
+
     {
-        // WHY THESE TWO NUMBERS, and why they are named here rather than at the
-        // top of the file: they are the row's bounds, so they belong beside the
-        // sentence that says what happens when a vertex or a lane exceeds them.
-        // kVsInputPrintVerts covers every rectangle draw this project has
-        // measured (3 guest vertices, both draws in build/w709.log) with one to
-        // spare, and kVsInputPrintLanes covers the widest measured stride's lane
-        // count (9 lanes at stride 36; was 8, which silently dropped lane 8 of
-        // every stride-36 draw WITHOUT incrementing dwordsOmitted -- the
-        // row's own falsifier was blind past 32 bytes. F-914: lane 8 is the
-        // second half of TEXCOORD0 for the legals text draws). A draw that
-        // exceeds either is not silently truncated: vertsOmitted /
-        // dwordsOmitted say so on the same line, which is the falsifier for
-        // both constants.
+
         constexpr uint32_t kVsInputPrintVerts = 6u;
         constexpr uint32_t kVsInputPrintLanes = 9u;
         const uint64_t n = ++m_vsInputStreamRows;
@@ -9390,8 +9995,7 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
             uint32_t dwordsOmitted = 0;
             std::string vhex[kVsInputPrintVerts];
             for (uint32_t v = 0; v < scanVerts; ++v) {
-                // Bytes this vertex actually has, from the descriptor's own
-                // length rather than from `stride` alone.
+
                 const uint32_t vOff = v * stride;
                 uint32_t availLanes = 0;
                 if (haveBytes && vOff < desc.vertexBytesSize) {
@@ -9423,7 +10027,7 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
                                  : 0u;
             const uint32_t vertsOmitted =
                 (desc.vertexCount > scanVerts) ? (desc.vertexCount - scanVerts) : 0u;
-            MCLA_LOG_WARN(
+            MCLA_LOG_DEBUG(
                 "VS-INPUT-STREAM #{} prevCacheDraws={} haveBytes={} vertices={} stride={} "
                 "floatLanes={} bytes={} vertsPrinted={} vertsOmitted={} "
                 "dwordsPrinted={} dwordsOmitted={} v0=[{}] v1=[{}] v2=[{}] v3=[{}] v4=[{}] v5=[{}] "
@@ -9444,25 +10048,19 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
                             (desc.streamCount > 0 && desc.streams[0].bytes && desc.streams[0].bytesSize > 0) ||
                             (desc.vertexBytes && desc.vertexBytesSize > 0);
     if (!hasStream0 || desc.vertexCount == 0) {
-        // 2026-10-02: this gate returned false with NO log line. It is the
-        // single most likely reason a captured draw produced nothing while
-        // every surrounding marker still looked healthy, because
-        // `DRAW-CP-DRAWN` is printed by the render thread AFTER this call
-        // returns and its bool result is discarded (render_thread.cpp:3578).
-        // The three numbers are the gate's own inputs, reported verbatim.
+
         RecordSilentDrawReturn("no-vertex-data",
                                desc.vertexBytes ? 1u : (desc.residentVbGpu[0] ? 2u : 0u),
                                desc.vertexBytesSize ? desc.vertexBytesSize : desc.residentVbBytes[0],
                                desc.vertexCount);
+        if (g_p0BlackProbe && desc.hasRt) {
+            ++m_bfRefused;
+            if (desc.xenosPrimType == 8u && desc.indexCount == 6u) ++m_bfRefusedQuad;
+            m_bfRefuseWhy |= 1u;
+        }
         { m_drawRefuseLine = __LINE__; return false; }
     }
 
-    // F-653: refuse a null pipeline HERE, at the top, before any upload-arena
-    // mapping, m_inFrame mutation or m_frameIndex advance. The duplicate check
-    // further down (at the SetPipelineState call) exists as a second line of
-    // defence, but by that point this function has already taken the frame's
-    // upload arena and marked the frame in flight; refusing there would leave
-    // that state consumed by a draw that never happened.
     if (!pipeline) {
         const uint64_t n = ++m_nullPipelineRefusals;
         if (ShouldLogRefusal(n)) {
@@ -9474,32 +10072,18 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
                           "guest never declared), not a safe default.",
                           n);
         }
+        if (g_p0BlackProbe && desc.hasRt) {
+            ++m_bfRefused;
+            if (desc.xenosPrimType == 8u && desc.indexCount == 6u) ++m_bfRefusedQuad;
+            m_bfRefuseWhy |= 2u;
+        }
         { m_drawRefuseLine = __LINE__; return false; }
     }
 
-    // When using the test PSO, enforce the test layout stride (28 bytes).
-    // When a real PSO is provided, accept any stride Ã¢â‚¬ï¿½? the PSO's input layout
-    // defines the correct vertex format.
-    // F-653: the stride gate now applies ONLY when the caller passed the test
-    // PSO on purpose. The `|| !pipeline` arm is gone: a null pipeline is refused
-    // further down with its own named counter, and leaving it here would have
-    // reported a 28-byte-stride mismatch for a draw whose real problem is that
-    // it had no pipeline at all -- the F-650 log named the wrong cause.
     if (pipeline == m_testPipeline.Get()) {
         constexpr uint32_t kLayoutStride = 28;
         if (desc.vertexStride != kLayoutStride) {
-            // F-650: counted and bounded. This refusal used to log every single
-            // occurrence with no counter, which is why build/w662.log carries
-            // 4,940 lines of it and nothing else that says how many draws the
-            // test layout rejected. The MISMATCH is deliberately still refused --
-            // the draws that pass this check are read through a POSITION float3 +
-            // COLOR float4 layout the guest never declared, so accepting a
-            // mismatched stride would trade a counted refusal for pixels read at
-            // the wrong offsets. The real fix is a translated PSO carrying the
-            // guest's declared input layout, which is pipeline work, not a
-            // backend change: render_thread.cpp:1298 routes every DRAW_CAPTURED
-            // here with psoHash 0, so DrawDynamicMesh always resolves to the test
-            // PSO (d3d12_backend.cpp:2478) and no real layout is ever consulted.
+
             const uint64_t n = ++m_testLayoutStrideRefusals;
             if (ShouldLogRefusal(n)) {
                 MCLA_LOG_WARN("D3D12Backend: DrawDynamicMesh refused vertex stride "
@@ -9521,26 +10105,8 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         { m_drawRefuseLine = __LINE__; return false; }
     }
 
-    // F-637: the topology gate. desc.topology is already a D3D12 topology (the
-    // producer mapped it with MapXenosPrimType, which refuses the Xenos
-    // prim_types D3D12 cannot express), so this only has to reject a value that
-    // is not a D3D12_PRIMITIVE_TOPOLOGY at all. Before this the call was a
-    // literal D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, so a LINE_STRIP capture drew
-    // a triangle strip of garbage and nothing said so; the gate exists so the
-    // un-mappable case is a counted refusal instead of a substitution.
     switch (desc.topology) {
-        // F-650: UNDEFINED is NOT a patchlist. It is the zero-initialised
-        // default of a DynamicMeshDesc nobody filled in: the producer's
-        // `D3D12Backend::DynamicMeshDesc desc = {}` (render_thread.cpp:1253 for
-        // DRAW_CAPTURED, :1338 for DRAW_MARKER) never assigns desc.topology at
-        // all, so every draw reaches here as 0. Before F-650 that fell into the
-        // patchlist case below and was reported as a tessellation-domain
-        // problem, naming a fault in this file for a bug in another one.
-        // MEASURED consequence: the guest's actual prim_type (8, rectangle list,
-        // per DRAW-CP-DRAWN #20600) never reaches MapXenosPrimType at all, so
-        // the per-prim_type refusal counter cannot see it. This row is the
-        // evidence that the field is unset, which is the producer-side bug to
-        // report; the rect-list refusal itself is counted in MapXenosPrimType.
+
         case D3D_PRIMITIVE_TOPOLOGY_UNDEFINED: {
             const uint64_t n = ++m_topologyUnsetRefusals;
             if (ShouldLogRefusal(n)) {
@@ -9569,9 +10135,7 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         case D3D_PRIMITIVE_TOPOLOGY_13_CONTROL_POINT_PATCHLIST:
         case D3D_PRIMITIVE_TOPOLOGY_14_CONTROL_POINT_PATCHLIST:
         case D3D_PRIMITIVE_TOPOLOGY_15_CONTROL_POINT_PATCHLIST: {
-            // A control-point patchlist against a graphics PSO that has no
-            // tessellation domain set is a D3D12 validation error, not a
-            // degraded draw. Refused.
+
             const uint64_t n = ++g_primTypeRefusalOther;
             if (ShouldLogRefusal(n)) {
                 MCLA_LOG_ERROR("D3D12Backend: draw refused #{}: topology {} is a patchlist and "
@@ -9583,12 +10147,7 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         default:
             break;
     }
-    // TRIANGLESTRIP/TRIANGLEFAN/LINESTRIP need a restart index to be re-issued
-    // correctly; a captured draw that uses a strip/fan with a non-zero start
-    // index is legal D3D12 (it simply continues the strip from the adjacent
-    // primitive in the buffer), so there is nothing to refuse here. What IS
-    // worth counting is a non-zero start/base at all, because before F-637 both
-    // were hardcoded 0 and nobody could tell whether any capture needed them.
+
     if (desc.indexed && (desc.startIndexLocation != 0 || desc.baseVertexLocation != 0)) {
         const uint32_t n = ++m_offsetDraws;
         if (ShouldLogRefusal(n)) {
@@ -9601,17 +10160,22 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
 
     if (!rec) m_stats.bytesThisFrame = 0;
 
-    // Wait for the GPU to finish the previous frame that used this back
-    // buffer's upload region before we write into it again. This must happen
-    // before MapUpload, not at BeginFrame time (which is after staging), or
-    // the CPU can overwrite bytes the GPU is still reading.
+    if (rec && !rec->listOpen) {
+        rec->failedAbort = true;
+        RecordSilentDrawReturn("rec-list-closed");
+        m_drawRefuseLine = __LINE__;
+        return false;
+    }
     if (!WaitForCurrentFrameGpuUnlocked()) { m_drawRefuseLine = __LINE__; return false; }
     DcMark(1);
 
-    // BeginFrame resets m_uploadOffset to 0, so it MUST run before the first
-    // MapUpload of the frame (else the first draw's VB/IB get overwritten).
     if (!m_inFrame) {
         if (!BeginFrame()) { m_drawRefuseLine = __LINE__; return false; }
+    }
+    if (!rec && !m_mainListOpen) {
+        AbandonFrame("draw:main-list-closed");
+        RecordSilentDrawReturn("main-list-closed");
+        { m_drawRefuseLine = __LINE__; return false; }
     }
     const uint32_t streamCount = (desc.streamCount > 0 && desc.streamCount <= 4u) ? desc.streamCount : 1u;
     D3D12_VERTEX_BUFFER_VIEW vbViews[4] = {};
@@ -9620,8 +10184,8 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
     const uint32_t effectiveIbSize = desc.residentIbGpu
                                          ? desc.residentIbBytes
                                          : (desc.cachedIndexGpu ? desc.cachedIndexBytesSize : desc.indexBytesSize);
-    {   // VB-DEDUPE (serial path only, slot 0): the same guest VB drawn again in this upload epoch reuses its upload.
-        static const bool s_dedupe = [] { const char* e = std::getenv("MCLA_NO_VB_DEDUPE"); return !(e && e[0] == '1'); }();
+    {
+        static const bool s_dedupe = !MclaEnvFlagOn("MCLA_NO_VB_DEDUPE");
         for (uint32_t s = 0; s < streamCount; ++s) {
             if (desc.residentVbGpu[s] != 0 && desc.residentVbBytes[s] > 0) {
                 vbViews[s].BufferLocation = desc.residentVbGpu[s];
@@ -9690,16 +10254,22 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
                 m_guestDepthW, m_guestDepthH, static_cast<uint32_t>(m_guestDepthFormat), pDsv ? static_cast<uint64_t>(pDsv->ptr) : 0ull);
     }
     uint64_t rtvKey = 0;
-    if (passTargets.rtvCount == 1u) {
-        rtvKey = static_cast<uint64_t>(passTargets.rtvHandles[0].ptr ? passTargets.rtvHandles[0].ptr : rtvHandle.ptr);
+    uint64_t dsvKey = 0;
+    if (m_passMemo.valid && m_passMemo.rtvKey != 0 && passTargets.intoGuestRt) {
+        rtvKey = m_passMemo.rtvKey;
+        dsvKey = m_passMemo.dsvKey;
     } else {
-        rtvKey = 14695981039346656037ull ^ passTargets.rtvCount;
-        for (uint32_t i = 0; i < passTargets.rtvCount && i < 4u; ++i) {
-            rtvKey *= 1099511628211ull;
-            rtvKey ^= static_cast<uint64_t>(passTargets.rtvHandles[i].ptr);
+        if (passTargets.rtvCount == 1u) {
+            rtvKey = static_cast<uint64_t>(passTargets.rtvHandles[0].ptr ? passTargets.rtvHandles[0].ptr : rtvHandle.ptr);
+        } else {
+            rtvKey = 14695981039346656037ull ^ passTargets.rtvCount;
+            for (uint32_t i = 0; i < passTargets.rtvCount && i < 4u; ++i) {
+                rtvKey *= 1099511628211ull;
+                rtvKey ^= static_cast<uint64_t>(passTargets.rtvHandles[i].ptr);
+            }
         }
+        dsvKey = pDsv ? static_cast<uint64_t>(pDsv->ptr) : 0u;
     }
-    const uint64_t dsvKey = pDsv ? static_cast<uint64_t>(pDsv->ptr) : 0u;
     bool& boundTargetsValidRef = rec ? rec->boundTargetsValid : m_boundTargetsValid;
     uint64_t& boundRtvKeyRef = rec ? rec->boundRtvKey : m_boundRtvKey;
     uint64_t& boundDsvKeyRef = rec ? rec->boundDsvKey : m_boundDsvKey;
@@ -9714,6 +10284,11 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
                 "OMSET-FAULT-LATCHED after 32 faults -- every later draw is "
                 "refused WITHOUT calling OMSetRenderTargets; the first 32 "
                 "OMSET-FAULT rows carry the arguments and device state");
+        }
+        if (g_p0BlackProbe && desc.hasRt) {
+            ++m_bfRefused;
+            if (desc.xenosPrimType == 8u && desc.indexCount == 6u) ++m_bfRefusedQuad;
+            m_bfRefuseWhy |= 4u;
         }
         { m_drawRefuseLine = __LINE__; return false; }
     }
@@ -9805,7 +10380,7 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         boundRtvKeyRef = rtvKey;
         boundDsvKeyRef = dsvKey;
         p0OmSetOk = true;
-    }  // bind was needed
+    }
     {
         static std::atomic<uint32_t> s_targetLogCount{0};
         const uint32_t tlN = s_targetLogCount.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -9823,33 +10398,8 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         }
     }
 
-    // The clip_disable rescale's render-target extent is published by
-    // PublishClipDisableExtent at Initialize and at Resize -- the only two places
-    // in this file that assign m_width/m_height, so the list is exhaustive. It is
-    // NOT published here any more, and the reason is measured rather than
-    // stylistic:
-    //   (a) REDUNDANT. The translator samples the extent at TRANSLATION time
-    //       (renderer/shader_translator.cpp:1134), which happens earlier than this
-    //       point, on the render thread (src/render_thread.cpp:3471). Nudging the
-    //       global from inside the draw cannot reach a translation that already
-    //       happened, and cannot help a later one either -- that one reads whatever
-    //       is current, which Resize has already refreshed.
-    //   (b) THE WRONG THREAD. shader_translator.cpp:1800-1804 states the function
-    //       is not atomic with respect to an in-flight translation and that the
-    //       backend is expected to call it "during setup, before the pipeline
-    //       worker is started, which is the only ordering the current pipeline
-    //       guarantees". A per-draw call is by definition not during setup, and it
-    //       runs while that worker is live -- i.e. it wrote a plain (non-atomic)
-    //       4-float global on every single draw, in the one place the file
-    //       documents as unsafe. Initialize publishes ahead of StartWorker
-    //       (src/render_thread.cpp:121), so keeping this call would have preserved
-    //       the race while fixing nothing.
-    // The rescale still applies to every vertex shader; its GATE is a measured
-    // constant, which the one-shot note below says once per process.
-    {   // Once per process, so a reader of a soak knows the rescale's GATE is a
-        // measured constant rather than a per-draw register read. Not a tracked
-        // marker: it names no other marker (a tracked marker named inside another
-        // marker's prose becomes uncountable, because soak_census.py counts lines).
+    {
+
         static bool s_gateNoteLogged = false;
         if (!s_gateNoteLogged) {
             s_gateNoteLogged = true;
@@ -9860,17 +10410,14 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
     D3D12_VIEWPORT viewport{};
     D3D12_RECT scissor{};
     const D3D12_VIEWPORT aspectVp = (!m_drawsIntoGuestRt && m_graphicsSettings.aspectCorrection)
-        ? GetAspectCorrectViewport(GuestAspectRatio()) : D3D12_VIEWPORT{};
+        ? GetAspectCorrectViewport(ScanAspectOr(GuestAspectRatio())) : D3D12_VIEWPORT{};
     ComputeDrawViewportAndScissor(m_drawsIntoGuestRt, targetW, targetH, desc,
                                   m_graphicsSettings, m_width, m_height, aspectVp, viewport, scissor);
     DcMark(4);
-    // Viewport/scissor hoist: skip re-set when unchanged in same open list
-    // (same m_boundTargetsValid pattern). Cache cleared on BeginFrame Reset/
-    // close (Abandon/Present), Resize, RT recreation, BeginRenderPass.
-    // Value compare is the primary guard (target/guest-size change differs).
+
     if (viewportValidRef && ViewportEquals(lastViewportRef, viewport) &&
         ScissorEquals(lastScissorRef, scissor)) {
-        // unchanged in same batch; reuse prior RSSet
+
     } else {
         cl->RSSetViewports(1, &viewport);
         cl->RSSetScissorRects(1, &scissor);
@@ -9879,17 +10426,13 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         viewportValidRef = true;
     }
 
-    // F-637: the caller's topology, gated above. This used to be a literal
-    // D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.
     if (boundTopoRef != desc.topology) { cl->IASetPrimitiveTopology(desc.topology); boundTopoRef = desc.topology; }
     cl->IASetVertexBuffers(0, streamCount, vbViews);
 
     D3D12_INDEX_BUFFER_VIEW ibView = {};
     if (desc.indexed) {
         ibView.BufferLocation = ibGpu;
-        // A D3D12 IBV with SizeInBytes == 0 is treated as unbound (the runtime
-        // considers the slot null), so the cached IB must carry its real byte
-        // size even though it is never re-uploaded.
+
         ibView.SizeInBytes = effectiveIbSize;
         ibView.Format = desc.indexFormat;
         cl->IASetIndexBuffer(&ibView);
@@ -9897,31 +10440,20 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
 
     D3D12_GPU_DESCRIPTOR_HANDLE& boundSrvTableGpuRef = rec ? rec->boundSrvTableGpu : s_boundSrvTableGpu;
     D3D12_GPU_DESCRIPTOR_HANDLE& boundSamplerTableGpuRef = rec ? rec->boundSamplerTableGpu : s_boundSamplerTableGpu;
+    D3D12_GPU_VIRTUAL_ADDRESS& boundCbGpuRef = rec ? rec->boundCbGpu : s_boundCbGpu;
+    D3D12_GPU_VIRTUAL_ADDRESS& boundPsGpuRef = rec ? rec->boundPsGpu : s_boundPsGpu;
     if (boundRootSigRef != m_rootSignature.Get()) {
         cl->SetGraphicsRootSignature(m_rootSignature.Get());
         boundRootSigRef = m_rootSignature.Get();
         boundSrvTableGpuRef = {};
         boundSamplerTableGpuRef = {};
+        boundCbGpuRef = 0;
+        boundPsGpuRef = 0;
     }
-    // RAWVB: the VB just uploaded (already endian-swapped like the IA path's) is the raw SRV.
+
     if (desc.rawVb && !desc.usePrecompiledPipeline) cl->SetGraphicsRootShaderResourceView(4, vbGpu);
     DcMark(5);
 
-    // F-633: root CBV b0 (ShaderConstants) now carries the game's real constant
-    // bank when the producer supplied one. Before this it bound 256 float4 of
-    // zeros, which is not a neutral default: it is a specific wrong answer that a
-    // translated shader consumes silently.
-    //
-    // The pack/unpack is renderer::PackXenosConstantBank (pipeline_cache.h:349) --
-    // the single place the big-endian Xenos float4 bank becomes a native bank.
-    // The producer (render_thread) owns the guest read, because that layer has the
-    // validity check; this layer only consumes host bytes.
-    // CBV hoist (2026-11-09): full-4096 FNV of each guest bank. Reuse the last
-    // upload when the hash matches AND same m_frameIndex batch AND GPU addr
-    // valid; skips MapUpload+Pack+memset but CBVs are still bound below.
-    // Cache written only after the full miss-upload completes.
-    // PERF: the producer already hashed these exact bytes; reuse its values
-    // instead of re-running two full 4 KB FNV/memo passes per draw.
     const uint64_t cbHash = desc.vsConstPreHash
         ? desc.vsConstPreHash
         : FnvaBankHash4096(desc.guestConstBytes, desc.guestConstBytesSize);
@@ -9929,7 +10461,7 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         ? desc.psConstPreHash
         : FnvaBankHash4096(desc.guestPsConstBytes, desc.guestPsConstBytesSize);
     if (BindOrUploadConstantBanks(*this, desc, cbHash, psHash, cl, rec,
-                                  m_frameIndex, m_uploadMap != nullptr,
+                                  m_beginFrameBegins, m_uploadMap != nullptr,
                                   m_drawsIntoGuestRt, m_activeRt != nullptr,
                                   true, rec ? nullptr : &m_constBankDraws,
                                   desc.psProgramHash)) {
@@ -9942,21 +10474,6 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         { m_drawRefuseLine = __LINE__; return false; }
     }
 
-    // F-653: the silent substitution is gone. This used to read:
-    //     // Use the provided pipeline or fall back to test pipeline
-    //     ID3D12PipelineState* pso = pipeline ? pipeline : m_testPipeline.Get();
-    // A null `pipeline` became the FIXED TEST PSO -- a POSITION float3 + COLOR
-    // float4, 28-byte-stride pipeline -- and the draw was issued through it. The
-    // substitution was invisible: no log line, no counter, and a guest draw
-    // whose bytes were read at the test layout's offsets rendered whatever those
-    // offsets happened to hold. render_thread.cpp hands over `nullptr` on every
-    // path where no pipeline was derived (render_thread.cpp:937), so this was
-    // not an edge case, it was the common case.
-    //
-    // The null case is now refused at the TOP of this function, before any
-    // upload-arena or frame-state mutation; there is deliberately no second
-    // check here, because a branch that cannot be taken is a branch nobody
-    // maintains. What remains is the plain binding of a PSO the caller supplied.
     DcMark(6);
     ID3D12PipelineState* pso = pipeline;
     if (boundPsoRef != pso) { cl->SetPipelineState(pso); boundPsoRef = pso; }
@@ -9977,7 +10494,7 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         snapshot.rtvSlotKnown = p0EffectiveRtvKnown;
         AuditPsoRtv(snapshot, rec ? rec->index : 0u);
     }
-    if (desc.stencilOn) {  // Xenia d3d12_command_processor.cc:2963-2969: ref is dynamic state, set only on change
+    if (desc.stencilOn) {
         int32_t& sr = rec ? rec->boundStencilRef : s_boundStencilRef;
         const uint32_t sn = g_stencilDraws.fetch_add(1, std::memory_order_relaxed) + 1;
         if (sn == 1 || (sn % 2000) == 0)
@@ -9988,26 +10505,10 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
             g_stencilRefSets.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    // 2026-10-02: the PSO's EXISTENCE, on the draw path, as a row of its own.
-    //
-    // WHY IT IS HERE AND NOT AT THE CreateGraphicsPipelineState CALL: the PSO
-    // the guest draw uses is created on the pipeline cache's worker thread, in
-    // src/renderer/pipeline_cache.cpp:1972, which this stream does not own.
-    // That site logs FAILURE (LogPsoCreateFailed, kRefusePsoCreateFailed) and
-    // has no success row, which is why build/w696.log's four
-    // "CreateGraphicsPipelineState" hits are all the trailing prose clause of
-    // four DXC-OUTPUTS rows and the real creation is invisible: there is no
-    // line anywhere that says a PSO came into existence. A non-null
-    // ID3D12PipelineState* reaching SetPipelineState is the same fact observed
-    // from the only side this file owns -- the cache is the sole producer of
-    // the pointer, and a null one is refused at the top of this function, so
-    // this row cannot print without a PSO having been created. It reports the
-    // pointer, not a claim about its contents: a D3D12 PSO does not report its
-    // own RTVFormats, so the format agreement is the CP-COLORFMT-BOUND /
-    // D3D12-RTV-FORMAT pair, not this row.
+
     {
-        static std::atomic<uint64_t> s_psoBoundLog{0};  // MD-32: m_psoBoundDraws is folded late; own counter
-        const uint64_t bn = ++s_psoBoundLog;
+        static std::atomic<uint64_t> s_psoBoundLog{0};
+        const uint64_t bn = s_psoBoundLog.fetch_add(1, std::memory_order_relaxed) + 1;
         ++m_psoBoundDraws;
         if (ShouldLogRefusal(bn)) {
             MCLA_LOG_INFO("PC-PSO-BOUND #{} pso={:p} vertices={} indexed={} "
@@ -10020,67 +10521,82 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
                           desc.vertexStride);
         }
     }
-    // F-653: draws issued through a PSO the pipeline CACHE produced (as opposed
-    // to the test PSO). This is deliberately NOT called "rectangle draws" and
-    // does not claim to be: a rectangle draw and a triangle draw are different
-    // PSOs (PipelineState::geometryStage is key identity, pipeline_cache.h),
-    // but this layer is handed a bare ID3D12PipelineState* and a PSO does not
-    // report which variant it is, so per-variant attribution is not available
-    // HERE without either a key or a PSO->stage map, and inventing either would
-    // be a guess. The soak reads this beside renderer::RectangleDrawsOffered()
-    // and PipelineCache::Stats().geomStageCreated instead, which are exact.
+
     ++m_cachePipelineDraws;
-    // PIXPROBE: keep post/final draw hash live before BindGuestTexturesUnlocked
-    // so FOLIAGE-BIND inside ResolveGuestTexturesToStaging reads the current ordinal.
+
     if (PixProbeEnabled()) {
         s_pixprobePsHash = psHash;
         s_pixprobePsProgHash = desc.psProgramHash;
         s_pixprobeDrawSeq = static_cast<uint64_t>(m_cachePipelineDraws);
     }
 
-    // F-727: DISARM "a draw has been issued on this command list". The copy is
-    // recorded AFTER the draw call now, not here; see the note immediately below
-    // the draw. Clearing the flag here means it can only ever be observed true if
-    // a draw call was issued during THIS invocation of this function, which is
-    // what lets the D3D12-DRAW-PIXEL row print copyAfterDraw= as an observation
-    // instead of a restatement of where this line happens to sit.
     drawIssuedRef = false;
 
-    static std::atomic<uint64_t> s_cacheDrawLog{0};  // MD-32: m_cachePipelineDraws is folded late (MT), so it never throttled
-    if (ShouldLogRefusal(++s_cacheDrawLog)) {
+    static std::atomic<uint64_t> s_cacheDrawLog{0};
+    const uint64_t cdN = s_cacheDrawLog.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (ShouldLogRefusal(cdN)) {
         MCLA_LOG_INFO("D3D12Backend: draw #{} issued through a cache-produced PSO "
                       "(not the test PSO) -- F-653; pair with PC-RECT-OFFERED and "
                       "geomStageCreated for the per-variant counts",
                       m_cachePipelineDraws);
     }
-    // F-899 (2026-10-27): bind the guest's textures/sampler BEFORE the
-    // descriptor tables are set. BindGuestTextures writes SRVs into heap slots
-    // 1..(1+count-1) (t0..t3) and BindGuestSampler interns a sampler into the
-    // sampler heap; BindDecodedTexture then binds both tables. If the producer
-    // did not supply guest textures (guestTextures == nullptr), this is a
-    // no-op and the heap keeps whatever single bootstrap texture it had.
+
+    static std::atomic<uint64_t> s_perfCensusDraws{0};
+    const uint64_t pcDraw = s_perfCensusDraws.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (pcDraw == 1 || (pcDraw % 100000) == 0) {
+        MCLA_LOG_WARN("OPT-PERF-CENSUS #{} texSetHits={} texSetMiss={} cbTableHits={} cbUploads={}",
+                      pcDraw,
+                      s_texSetHits.load(std::memory_order_relaxed),
+                      s_texSetMisses.load(std::memory_order_relaxed),
+                      s_cbTableHits.load(std::memory_order_relaxed),
+                      s_cbTableUploads.load(std::memory_order_relaxed));
+    }
+
     DcMark(7);
+    static const bool s_f9Garage = F9GarageT13Enabled();
+    F9T13Bind f9T13;
+    F9T13Bind* const f9T13Out =
+        (s_f9Garage && g_f9State.load(std::memory_order_relaxed) == 2) ? &f9T13 : nullptr;
+    const bool traceS13 = f9T13Out && desc.vsProgramHash == kF9UvDiagVs &&
+        desc.psProgramHash == kF9UvDiagPs && m_drawsIntoGuestRt && m_activeRt &&
+        m_activeRt->base == 0x400u;
+    const bool traceS15 = ReflShadowEnabled() && desc.psProgramHash == kReflShadowPs &&
+        g_f9State.load(std::memory_order_relaxed) == 2;
+    const auto textureBindListClosed = [&]() {
+        if (rec ? rec->listOpen : m_mainListOpen) return false;
+        if (rec) {
+            rec->failedAbort = true;
+        } else if (m_inFrame) {
+            AbandonFrame("draw:main-list-closed-after-bind");
+        }
+        RecordSilentDrawReturn(rec ? "rec-list-closed" : "main-list-closed-after-bind");
+        m_drawRefuseLine = __LINE__;
+        return true;
+    };
+    F9SmpProv f9Smp;
     if (!desc.usePrecompiledPipeline) {
+        const bool timeBind = TempPerfStagesEnabled();
         bool& heapsBoundRef = rec ? rec->heapsBound : s_heapsBound;
         D3D12_GPU_DESCRIPTOR_HANDLE& srvTableGpuRef = rec ? rec->srvTableGpu : m_currentSrvTableGpu;
         D3D12_GPU_DESCRIPTOR_HANDLE& samplerTableGpuRef = rec ? rec->samplerTableGpu : m_samplerTableGpu;
         if (desc.guestTextures && desc.guestTextureCount) {
-            static std::atomic<uint32_t> s_tmpWb{0};  // TEMP-WORLD-BIND: indexed draws only, capped
+            static std::atomic<uint32_t> s_tmpWb{0};
             bool wantWbLog = false;
             uint32_t wbIdx = 0;
             uint64_t tmpRef0 = 0;
             if (desc.indexed) {
                 wbIdx = s_tmpWb.fetch_add(1) + 1;
-                wantWbLog = ((wbIdx - 1) % 1500) == 0;
+                wantWbLog = ((wbIdx - 1) % 1500) == 0 && spdlog::should_log(spdlog::level::warn);
                 if (wantWbLog) {
                     for (uint32_t i = 0; i < 32; ++i) tmpRef0 += g_textureImportRefusals[i];
                     tmpRef0 += g_textureBindRefusals;
                 }
             }
-            const int64_t tbB0 = DcNowNs();
+            const int64_t tbB0 = timeBind ? DcNowNs() : 0;
             const uint32_t tmpBound = BindGuestTexturesUnlocked(desc.guestTextures, desc.guestTextureCount, rec,
-                                                                 desc.commandOrder);
-            g_tbAcc[0] += DcNowNs() - tbB0;
+                                                                 desc.commandOrder, desc.psProgramHash, f9T13Out);
+            if (textureBindListClosed()) return false;
+            if (timeBind) g_tbAcc[0] += DcNowNs() - tbB0;
             if (wantWbLog) {
                 const uint64_t tmpRef1 = [] { uint64_t t = 0; for (uint32_t i = 0; i < 32; ++i) t += g_textureImportRefusals[i]; return t + g_textureBindRefusals; }();
                 std::string ts;
@@ -10097,7 +10613,8 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         } else if (m_srvHeap) {
             srvTableGpuRef = m_srvHeap->GetGPUDescriptorHandleForHeapStart();
         }
-        const int64_t tbS0 = DcNowNs();
+        const int64_t tbS0 = timeBind ? DcNowNs() : 0;
+        p0_audit::P0SamplerOwner legacySamplerOwner;
         if (GuestSamplerTableEnabled()) {
             if (desc.hasGuestSamplerTable) {
                 uint32_t activeMask = desc.activeSamplerMask;
@@ -10111,36 +10628,175 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
                 if (!BindGuestSamplerTableInternal(desc.guestSamplerTable, desc.guestSamplerMask, cl,
                                                    heapsBoundRef, samplerTableGpuRef,
                                                    boundSamplerTableGpuRef, boundRootSigRef, activeMask,
-                                                   &boundSrvTableGpuRef, desc.commandOrder)) {
+                                                   &boundSrvTableGpuRef, desc.commandOrder, &legacySamplerOwner)) {
                     boundSamplerTableGpuRef = {};
                 }
             } else if (desc.hasGuestSampler) {
                 if (!BindGuestSamplerInternal(desc.guestSampler, cl, heapsBoundRef, samplerTableGpuRef,
-                                              boundSamplerTableGpuRef, boundRootSigRef, desc.commandOrder)) {
+                                              boundSamplerTableGpuRef, boundRootSigRef, desc.commandOrder,
+                                              &legacySamplerOwner)) {
                     boundSamplerTableGpuRef = {};
                 }
             }
         } else if (desc.hasGuestSampler) {
             if (!BindGuestSamplerInternal(desc.guestSampler, cl, heapsBoundRef, samplerTableGpuRef,
-                                          boundSamplerTableGpuRef, boundRootSigRef, desc.commandOrder)) {
+                                          boundSamplerTableGpuRef, boundRootSigRef, desc.commandOrder,
+                                          &legacySamplerOwner)) {
                 boundSamplerTableGpuRef = {};
             }
         }
-        const int64_t tbS1 = DcNowNs();
+        const int64_t tbS1 = timeBind ? DcNowNs() : 0;
         BindDecodedTextureInternal(cl, srvTableGpuRef, heapsBoundRef, samplerTableGpuRef,
-                                   boundSrvTableGpuRef, boundSamplerTableGpuRef, boundRootSigRef);
-        g_tbAcc[3] += tbS1 - tbS0; g_tbAcc[4] += DcNowNs() - tbS1;
+                                   boundSrvTableGpuRef, boundSamplerTableGpuRef, boundRootSigRef,
+                                   &legacySamplerOwner);
+        if (traceS13 || traceS15) {
+            f9Smp.flags = static_cast<uint16_t>(f9Smp.flags | kF9SmpLegacy);
+            if (!GuestSamplerTableEnabled()) f9Smp.flags = static_cast<uint16_t>(f9Smp.flags | kF9SmpSingleRoot);
+            if (desc.hasGuestSamplerTable && GuestSamplerTableEnabled())
+                f9Smp.flags = static_cast<uint16_t>(f9Smp.flags | kF9SmpTable);
+            else if (desc.hasGuestSampler)
+                f9Smp.flags = static_cast<uint16_t>(f9Smp.flags | kF9SmpSingle);
+            if (legacySamplerOwner.internOk) f9Smp.flags = static_cast<uint16_t>(f9Smp.flags | kF9SmpInternOk);
+            if (legacySamplerOwner.neutralFallback) f9Smp.flags = static_cast<uint16_t>(f9Smp.flags | kF9SmpNeutral);
+            f9Smp.ownerHeapIndex = legacySamplerOwner.heapIndex;
+            f9Smp.ownerBase = legacySamplerOwner.base;
+            f9Smp.ownerHandle = legacySamplerOwner.handle;
+            f9Smp.ownerHeap = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(legacySamplerOwner.heap));
+            f9Smp.boundHeap = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(BoundSamplerHeapForList(cl)));
+            f9Smp.rootTable = boundSamplerTableGpuRef.ptr;
+            f9Smp.ownerDescSize = legacySamplerOwner.descriptorSize;
+            if (legacySamplerOwner.internOk) {
+                if (f9Smp.ownerHeap != 0 && f9Smp.ownerHeap == f9Smp.boundHeap)
+                    f9Smp.flags = static_cast<uint16_t>(f9Smp.flags | kF9SmpHeapMatch);
+                if (heapsBoundRef && boundRootSigRef == m_rootSignature.Get() &&
+                    f9Smp.rootTable != 0 && f9Smp.rootTable == f9Smp.ownerHandle)
+                    f9Smp.flags = static_cast<uint16_t>(f9Smp.flags | kF9SmpRootMatch);
+            }
+            if (traceS13) {
+                uint8_t s13State = kF9S13NotRecorded;
+                uint64_t s13Rec = 0;
+                if ((f9Smp.flags & kF9SmpPrecompiled) != 0u) {
+                    s13State = kF9S13Precompiled;
+                } else if ((f9Smp.flags & kF9SmpLegacy) == 0u ||
+                           (f9Smp.flags & (kF9SmpTable | kF9SmpSingle)) == 0u) {
+                    s13State = kF9S13NotRecorded;
+                } else if ((f9Smp.flags & kF9SmpSingleRoot) != 0u) {
+                    s13State = kF9S13LegacySingleRoot;
+                } else if ((f9Smp.flags & kF9SmpInternOk) == 0u) {
+                    s13State = kF9S13InternFailed;
+                } else {
+                    const uint32_t s13Heap = legacySamplerOwner.heapIndex;
+                    const uint64_t s13Off = legacySamplerOwner.handle >= legacySamplerOwner.heapBaseGpu
+                        ? legacySamplerOwner.handle - legacySamplerOwner.heapBaseGpu : UINT64_MAX;
+                    const uint64_t s13SlotIdx = legacySamplerOwner.base + kF9S13Slot;
+                    const bool s13Bounds =
+                        legacySamplerOwner.heap != nullptr && s13Heap < kSamplerHeapCount &&
+                        m_samplerHeaps[s13Heap].heap.Get() == legacySamplerOwner.heap &&
+                        legacySamplerOwner.descriptorSize != 0u && s13Off != UINT64_MAX &&
+                        s13Off % legacySamplerOwner.descriptorSize == 0u &&
+                        s13Off / legacySamplerOwner.descriptorSize == legacySamplerOwner.base &&
+                        legacySamplerOwner.descriptorCount == kSamplerBlockSize &&
+                        s13SlotIdx < legacySamplerOwner.heapDescriptorCount &&
+                        legacySamplerOwner.base % kSamplerBlockSize == 0u &&
+                        legacySamplerOwner.base / kSamplerBlockSize < kMaxSamplerBlocks;
+                    if (!s13Bounds) {
+                        s13State = kF9S13Invalid;
+                    } else {
+                        const uint32_t s13Block = static_cast<uint32_t>(legacySamplerOwner.base / kSamplerBlockSize);
+                        const uint64_t raw = m_f9S13Desc[s13Heap * kMaxSamplerBlocks + s13Block].load(
+                            std::memory_order_relaxed);
+                        uint32_t layer = 0, filter = 0, addrU = 0, addrV = 0;
+                        if (!F9S13Unpack(raw, s13Heap, s13Block, layer, filter, addrU, addrV)) {
+                            s13State = kF9S13RecordAbsent;
+                        } else {
+                            s13Rec = raw;
+                            const bool confirmed =
+                                (f9Smp.flags & (kF9SmpHeapMatch | kF9SmpRootMatch)) ==
+                                (kF9SmpHeapMatch | kF9SmpRootMatch);
+                            if (!confirmed) s13State = kF9S13OwnerUnconfirmed;
+                            else if (layer == kF9S13LayerGuest) s13State = kF9S13ConfirmedGuest;
+                            else if (layer == kF9S13LayerNeutralFill) s13State = kF9S13ConfirmedNeutralFill;
+                            else s13State = kF9S13ConfirmedNeutralBlock;
+                        }
+                    }
+                }
+                f9Smp.s13State = s13State;
+                f9Smp.s13Rec = s13Rec;
+            }
+            if (traceS15) {
+                uint8_t s15State = kF9S13NotRecorded;
+                uint64_t s15Rec = 0;
+                if ((f9Smp.flags & kF9SmpLegacy) == 0u ||
+                    (f9Smp.flags & (kF9SmpTable | kF9SmpSingle)) == 0u) {
+                    s15State = kF9S13NotRecorded;
+                } else if ((f9Smp.flags & kF9SmpSingleRoot) != 0u) {
+                    s15State = kF9S13LegacySingleRoot;
+                } else if ((f9Smp.flags & kF9SmpInternOk) == 0u) {
+                    s15State = kF9S13InternFailed;
+                } else if ((f9Smp.flags & kF9SmpSingle) != 0u) {
+                    s15State = kF9S13RecordAbsent;
+                } else {
+                    const uint32_t s15Heap = legacySamplerOwner.heapIndex;
+                    const uint64_t s15Off = legacySamplerOwner.handle >= legacySamplerOwner.heapBaseGpu
+                        ? legacySamplerOwner.handle - legacySamplerOwner.heapBaseGpu : UINT64_MAX;
+                    const uint64_t s15SlotIdx = legacySamplerOwner.base + kF9S15Slot;
+                    const bool s15Bounds =
+                        legacySamplerOwner.heap != nullptr && s15Heap < kSamplerHeapCount &&
+                        m_samplerHeaps[s15Heap].heap.Get() == legacySamplerOwner.heap &&
+                        legacySamplerOwner.descriptorSize != 0u && s15Off != UINT64_MAX &&
+                        s15Off % legacySamplerOwner.descriptorSize == 0u &&
+                        s15Off / legacySamplerOwner.descriptorSize == legacySamplerOwner.base &&
+                        legacySamplerOwner.descriptorCount == kSamplerBlockSize &&
+                        s15SlotIdx < legacySamplerOwner.heapDescriptorCount &&
+                        legacySamplerOwner.base % kSamplerBlockSize == 0u &&
+                        legacySamplerOwner.base / kSamplerBlockSize < kMaxSamplerBlocks;
+                    if (!s15Bounds) {
+                        s15State = kF9S13Invalid;
+                    } else {
+                        const uint32_t s15Block = static_cast<uint32_t>(legacySamplerOwner.base / kSamplerBlockSize);
+                        const uint64_t raw = m_f9S15Desc[s15Heap * kMaxSamplerBlocks + s15Block].load(
+                            std::memory_order_relaxed);
+                        uint32_t layer = 0, filter = 0, addrU = 0, addrV = 0;
+                        if (!F9S15Unpack(raw, s15Heap, s15Block, layer, filter, addrU, addrV)) {
+                            s15State = kF9S13RecordAbsent;
+                        } else {
+                            s15Rec = raw;
+                            const bool confirmed =
+                                (f9Smp.flags & (kF9SmpHeapMatch | kF9SmpRootMatch)) ==
+                                (kF9SmpHeapMatch | kF9SmpRootMatch);
+                            if (!confirmed) s15State = kF9S13OwnerUnconfirmed;
+                            else if (layer == kF9S13LayerGuest) s15State = kF9S13ConfirmedGuest;
+                            else if (layer == kF9S13LayerNeutralFill) s15State = kF9S13ConfirmedNeutralFill;
+                            else s15State = kF9S13ConfirmedNeutralBlock;
+                        }
+                    }
+                }
+                f9Smp.s15State = s15State;
+                f9Smp.s15Rec = s15Rec;
+            }
+        }
+        if (timeBind) {
+            const int64_t sampler = tbS1 - tbS0;
+            const int64_t root = DcNowNs() - tbS1;
+            g_tbAcc[3] += sampler;
+            g_tbAcc[4] += root;
+            BindFrameCharge(BindPhase::Sampler, sampler);
+            BindFrameCharge(BindPhase::Root, root);
+        }
     } else {
-        // Precompiled pipeline: import textures into the SRV heap (slots 1..)
-        // and point the SharedConstants indices at those slots.
+
         if (desc.guestTextures && desc.guestTextureCount) {
-            BindGuestTexturesUnlocked(desc.guestTextures, desc.guestTextureCount, rec, desc.commandOrder);
+            BindGuestTexturesUnlocked(desc.guestTextures, desc.guestTextureCount, rec, desc.commandOrder,
+                                      desc.psProgramHash, f9T13Out);
+            if (textureBindListClosed()) return false;
         }
         uint32_t indices[16] = {};
         for (uint32_t t = 0; t < desc.guestTextureCount && t < 16; ++t) {
             indices[t] = desc.guestTextures[t].descriptorIndex;
         }
         UpdatePrecompiledSharedConstants(indices, 16);
+        if (traceS13) f9Smp.flags = static_cast<uint16_t>(f9Smp.flags | kF9SmpPrecompiled);
+        if (traceS15) f9Smp.s15State = kF9S13Precompiled;
     }
 
     if (PixProbeEnabled() && !rec) {
@@ -10210,26 +10866,39 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
     }
 
     DcMark(8);
-    {   // TEMP-3D-D3D12: log-only count of recorded draws by kind
+    DiagCountDraw(m_drawsIntoGuestRt && m_activeRt ? m_activeRt->base : 0u,
+                  (desc.guestColorMask & 0x7u) != 0u);
+    {
+        static const bool s_rtWriterProbe = std::getenv("MCLA_RT416_PROBE") != nullptr;
+        if (s_rtWriterProbe && m_drawsIntoGuestRt && m_activeRt && m_activeRt->base == 0x1A0u) {
+            static std::atomic<uint32_t> s_w{0};
+            const uint32_t wn = s_w.fetch_add(1) + 1;
+            if (wn <= 40u || (wn % 64u) == 0u)
+                MCLA_LOG_WARN("RT1A0-WRITE #{} frame={} seq={} vs={:016X} ps={:016X} blend={:08X} mask={:08X} depth={:08X} target={}x{}",
+                              wn, m_beginFrameBegins, static_cast<uint64_t>(m_cachePipelineDraws),
+                              desc.vsProgramHash, desc.psProgramHash, desc.guestBlendControl0,
+                              desc.guestColorMask, desc.guestDepthControl, targetW, targetH);
+        }
+    }
+    {
         static std::atomic<uint32_t> s_i{0}, s_n{0};
         const uint32_t c = desc.indexed ? ++s_i : ++s_n;
         if (c <= 4 || (c % (desc.indexed ? 1000u : 20000u)) == 0)
             MCLA_LOG_INFO("TEMP-3D-D3D12 {} #{} cnt={} vp={}x{}", desc.indexed ? "indexed" : "nonindexed", c,
                           desc.indexed ? desc.indexCount : desc.vertexCount, m_width, m_height);
     }
-    // F9 owner pixel probe: record this draw if the probed pixel is inside its viewport+scissor.
+
     uint32_t f9Slot = UINT32_MAX, f9X = 0, f9Y = 0;
-    // MCLA_F9_DEPTHONLY=1: also list depth-only guest passes (shadow casters); rt base = depth base, no texel readback.
-    static const bool s_f9DepthOnly = [] { const char* e = std::getenv("MCLA_F9_DEPTHONLY"); return e && e[0] == '1'; }();
+
+    static const bool s_f9DepthOnly = MclaEnvFlagOn("MCLA_F9_DEPTHONLY");
     const bool f9DepthOnly = s_f9DepthOnly && !drawTarget && passTargets.hasDsv && m_drawsIntoGuestRt;
     if (g_f9State.load(std::memory_order_relaxed) == 2 && (drawTarget || f9DepthOnly) && g_f9Draws.size() < 20000u) {
         D3D12_RESOURCE_DESC rd{};
         if (drawTarget) rd = drawTarget->GetDesc();
-        else { rd.Width = targetW; rd.Height = targetH; rd.SampleDesc.Count = 0; }  // samples=0: skips readback
+        else { rd.Width = targetW; rd.Height = targetH; rd.SampleDesc.Count = 0; }
         const bool isBb = m_frameIndex < kBufferCount && drawTarget == m_renderTargets[m_frameIndex].Get();
-        // Offscreen RTs: the same fraction of the picture, so a half-res bloom target maps to its own texel.
-        // MCLA_F9_VPFRAC=1: offscreen RTs use the same fraction of the draw's VIEWPORT (reaches small passes, e.g. 256^2 in a 280-pitch tile).
-        static const bool s_f9VpFrac = [] { const char* e = std::getenv("MCLA_F9_VPFRAC"); return e && e[0] == '1'; }();
+
+        static const bool s_f9VpFrac = MclaEnvFlagOn("MCLA_F9_VPFRAC");
         const float fx = isBb ? g_f9BbX : s_f9VpFrac ? viewport.TopLeftX + g_f9U * viewport.Width : g_f9U * static_cast<float>(rd.Width);
         const float fy = isBb ? g_f9BbY : s_f9VpFrac ? viewport.TopLeftY + g_f9V * viewport.Height : g_f9V * static_cast<float>(rd.Height);
         const bool inRt = fx >= 0.0f && fy >= 0.0f && fx < static_cast<float>(rd.Width) && fy < static_cast<float>(rd.Height);
@@ -10239,17 +10908,26 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
             ix >= scissor.left && ix < scissor.right && iy >= scissor.top && iy < scissor.bottom) {
             F9Draw d;
             d.seq = static_cast<uint64_t>(m_cachePipelineDraws);
-            d.vsHash = desc.vsProgramHash; d.psHash = desc.psProgramHash; d.psBank = psHash;
+            d.commandOrder = desc.commandOrder;
+            d.psSource = desc.f9PsSource;
+            d.vsHash = desc.vsProgramHash; d.psHash = desc.psProgramHash; d.psBank = psHash; d.vsBank = cbHash;
             d.prim = desc.xenosPrimType; d.indexed = desc.indexed;
             d.verts = desc.indexed ? desc.indexCount : desc.vertexCount;
+            d.vbKey = desc.vbDedupeKey;
+            d.cachedIbGpu = static_cast<uint64_t>(desc.cachedIndexGpu);
+            d.ibBytes = desc.indexBytesSize;
+            d.ifmt = static_cast<uint32_t>(desc.indexFormat);
+            d.vstride = desc.vertexStride;
+            d.startIdx = desc.startIndexLocation;
+            d.baseVtx = desc.baseVertexLocation;
             d.guestRt = m_drawsIntoGuestRt; d.hasDsv = passTargets.hasDsv;
-            d.rtBase = f9DepthOnly ? (desc.rtDepthInfo & 0xFFFu) | 0xD0000000u  // D-prefix = depth base
+            d.rtBase = f9DepthOnly ? (desc.rtDepthInfo & 0xFFFu) | 0xD0000000u
                                    : (m_drawsIntoGuestRt && m_activeRt) ? m_activeRt->base : 0u;
             d.rtW = static_cast<uint32_t>(rd.Width); d.rtH = rd.Height; d.samples = rd.SampleDesc.Count; d.fmt = rd.Format;
             d.hx = static_cast<uint32_t>(ix); d.hy = static_cast<uint32_t>(iy);
             d.blend = desc.guestBlendControl0; d.mask = desc.guestColorMask; d.depth = desc.guestDepthControl;
             d.stencilRef = desc.stencilRef; d.vp = viewport; d.sc = scissor;
-            static const char kSign[4] = {'U', 'S', 'B', 'G'};  // GuestTextureSign 0..3
+            static const char kSign[4] = {'U', 'S', 'B', 'G'};
             for (uint32_t i = 0; desc.guestTextures && i < desc.guestTextureCount; ++i) {
                 native::GuestTextureDesc gd{};
                 if (!native::DecodeGuestTextureDescriptor(desc.guestTextures[i].descriptorBytes, gd)) {
@@ -10257,7 +10935,7 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
                     continue;
                 }
                 DXGI_FORMAT rf = DXGI_FORMAT_UNKNOWN;
-                const bool resolved = GetResolvedTexture(gd.baseAddress, nullptr, &rf);
+                const bool resolved = GetResolvedTexture(gd.baseAddress, nullptr, &rf, desc.commandOrder);
                 d.tex += fmt::format("\n      t{} base={:08X} xenosFmt={} {}x{} mips={}..{} sign={}{}{}{} swz={:03X} expAdj={} "
                                      "resolved={}{} lastColourRebind={}",
                                      desc.guestTextures[i].descriptorIndex, gd.baseAddress, gd.xenosFormat, gd.width, gd.height,
@@ -10268,7 +10946,26 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
                                      resolved ? fmt::format("(dxgi={})", static_cast<uint32_t>(rf)) : std::string(),
                                      m_resolvedLastColour.count(gd.baseAddress) ? 1 : 0);
             }
-            if (d.samples == 1u && g_f9RbUsed + 2u <= kF9RbSlots) {  // every host RT is 1x today; MSAA would need a resolve
+            if (ReflShadowEnabled() && desc.psProgramHash == kReflShadowPs) {
+                for (uint32_t i = 0; desc.guestTextures && i < desc.guestTextureCount; ++i) {
+                    if (desc.guestTextures[i].descriptorIndex != kReflShadowSlot) continue;
+                    d.shadow = t_f9ShadowProducer;
+                    d.shadow.slotSeen = 1;
+                    break;
+                }
+            }
+            if (F9PsConstantsEnabled() && m_drawsIntoGuestRt && m_activeRt && m_activeRt->base == 0x400u &&
+                F9PsSelected(desc.psProgramHash)) {
+                d.psConst = F9PsConstCapture(desc.guestPsConstBytes, desc.guestPsConstBytesSize, desc.psProgramHash,
+                                             psHash, d.seq, desc.commandOrder);
+            }
+            F9UvDiagNote(d, desc.guestConstBytes, desc.guestConstBytesSize, desc.vsProgramHash, desc.psProgramHash,
+                         viewport);
+            F9T13ConstNote(d, desc.guestPsConstBytes, desc.guestPsConstBytesSize, desc.vsProgramHash,
+                           desc.psProgramHash);
+            d.smp = f9Smp;
+            if (f9T13Out) F9GarageT13Capture(cl, d, *f9T13Out, drawTarget);
+            if (d.samples == 1u && g_f9RbUsed + 2u <= kF9RbSlots) {
                 f9Slot = g_f9RbUsed; g_f9RbUsed += 2u;
                 d.rbSlot = f9Slot; f9X = d.hx; f9Y = d.hy;
                 F9RecordPixel(cl, drawTarget, f9X, f9Y, f9Slot);
@@ -10276,9 +10973,134 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
             g_f9Draws.push_back(std::move(d));
         }
     }
+    {
+        static const char* const clEnv = std::getenv("MCLA_CARLIGHT_TRACE");
+        static const char clLevel = (clEnv && clEnv[0] >= '1' && clEnv[0] <= '2') ? clEnv[0] : '\0';
+        static const uint64_t clFrames = [] {
+            const char* e = std::getenv("MCLA_CARLIGHT_FRAMES");
+            return (e && *e) ? std::strtoull(e, nullptr, 10) : 8ull;
+        }();
+        static const uint64_t clFrom = [] {
+            const char* e = std::getenv("MCLA_CARLIGHT_FROM");
+            return (e && *e) ? std::strtoull(e, nullptr, 10) : 0ull;
+        }();
+        static uint64_t clFrame = ~0ull;
+        static uint64_t clFrameNo = 0;
+        static uint32_t clGuest = 0, clAdd = 0, clMinMax = 0, clAlpha = 0, clAddNoTex = 0, clLines = 0;
+        if (clLevel != '\0') {
+            const auto inTraceWindow = [&](uint64_t frame) {
+                return frame >= clFrom && frame - clFrom < clFrames;
+            };
+            if (m_frameIndex != clFrame) {
+                if (clFrame != ~0ull && (clLevel == '1' || inTraceWindow(clFrameNo))) {
+                    MCLA_LOG_WARN("CARLIGHT-FRAME #{} frame={} guestDraws={} additive={} minmax={} "
+                                  "alphaBlend={} addNoTex={}",
+                                  clFrameNo, clFrame, clGuest, clAdd, clMinMax, clAlpha, clAddNoTex);
+                }
+                clFrame = m_frameIndex;
+                ++clFrameNo;
+                clGuest = clAdd = clMinMax = clAlpha = clAddNoTex = clLines = 0;
+            }
+            const bool window = clLevel == '2' && inTraceWindow(clFrameNo);
+            if (m_drawsIntoGuestRt && (clLevel == '1' || window)) {
+                ++clGuest;
+                const uint32_t ctl = desc.guestBlendControl0;
+                const uint32_t cSrc = ctl & 0x1Fu, cOp = (ctl >> 5) & 0x7u, cDst = (ctl >> 8) & 0x1Fu;
+                const uint32_t aSrc = (ctl >> 16) & 0x1Fu, aOp = (ctl >> 21) & 0x7u, aDst = (ctl >> 24) & 0x1Fu;
+                const bool additive = (cDst == 1u && cOp == 0u);
+                const bool minmax = (cOp == 2u || cOp == 3u);
+                const bool alphaBlend = (cSrc == 6u && cDst == 7u && cOp == 0u);
+                uint32_t t0Base = 0, t0Fmt = 0, t0W = 0, t0H = 0, t0Dxgi = 0;
+                bool t0Have = false, t0Resolved = false;
+                if (desc.guestTextures && desc.guestTextureCount > 0) {
+                    native::GuestTextureDesc gd{};
+                    if (native::DecodeGuestTextureDescriptor(desc.guestTextures[0].descriptorBytes, gd)) {
+                        t0Have = true; t0Base = gd.baseAddress; t0Fmt = gd.xenosFormat;
+                        t0W = gd.width; t0H = gd.height;
+                        DXGI_FORMAT rf = DXGI_FORMAT_UNKNOWN;
+                        t0Resolved = GetResolvedTexture(t0Base, nullptr, &rf, desc.commandOrder);
+                        t0Dxgi = static_cast<uint32_t>(rf);
+                    }
+                }
+                if (additive) { ++clAdd; if (!t0Have) ++clAddNoTex; }
+                else if (minmax) ++clMinMax;
+                else if (alphaBlend) ++clAlpha;
+                if (window || ((additive || minmax) && clLines < 48u)) {
+                    ++clLines;
+                    D3D12_RESOURCE_DESC cd{};
+                    if (drawTarget) cd = drawTarget->GetDesc();
+                    const char* kind = additive ? "add" : minmax ? "minmax" : alphaBlend ? "alpha" : "opaque";
+                    MCLA_LOG_WARN("CARLIGHT-DRAW frame={} seq={} kind={} prim=0x{:02X} {}{} ps={:016X} "
+                                  "rt={:08X} {}x{} fmt={} msaa={} blend={:08X} nextPresent={} order={}",
+                                  clFrameNo, static_cast<uint64_t>(m_cachePipelineDraws), kind,
+                                  desc.xenosPrimType, desc.indexed ? "idx=" : "vtx=",
+                                  desc.indexed ? desc.indexCount : desc.vertexCount, desc.psProgramHash,
+                                  (m_activeRt ? m_activeRt->base : 0u), static_cast<uint32_t>(cd.Width),
+                                  static_cast<uint32_t>(cd.Height), static_cast<uint32_t>(cd.Format),
+                                  cd.SampleDesc.Count, ctl, m_presentedFrames + 1u, desc.commandOrder);
+                    MCLA_LOG_WARN("CARLIGHT-STATE c={}-{}-{} a={}-{}-{} mask={:01X} depth={:08X} "
+                                  "dsv={} t0={:08X} fmt={} {}x{} resolved={}{}",
+                                  cSrc, cOp, cDst, aSrc, aOp, aDst,
+                                  desc.guestColorMask, desc.guestDepthControl, passTargets.hasDsv ? 1 : 0,
+                                  t0Base, t0Fmt, t0W, t0H, t0Resolved ? 1 : 0,
+                                  t0Resolved ? fmt::format("(dxgi={})", t0Dxgi) : std::string());
+                }
+            }
+        }
+    }
+    {
+        static const bool s_vt = std::getenv("MCLA_TEMP_VINYL_TRACE") != nullptr;
+        static std::atomic<uint32_t> s_vtn{0};
+        static std::atomic<uint32_t> s_vtu{0};
+        if (s_vt && desc.guestTextures && !(m_activeRt && (m_activeRt->w == 560u || m_activeRt->w == 1040u))) {
+            for (uint32_t ti = 0; ti < desc.guestTextureCount; ++ti) {
+                native::GuestTextureDesc gd{};
+                if (!native::DecodeGuestTextureDescriptor(desc.guestTextures[ti].descriptorBytes, gd)) continue;
+                const uint32_t ba = gd.baseAddress & 0x1FFFFFFFu;
+                bool isDest = false;
+                for (const auto& d : mcla::native::g_vinylDestBase) isDest |= d.load(std::memory_order_relaxed) == ba;
+                if (!isDest && !((ba >= 0x1CDE4000u && ba < 0x1CF3C000u) || (ba >= 0x1D1E4000u && ba < 0x1D33C000u))) continue;
+                static std::atomic<uint64_t> s_lastCid{0};
+                if (isDest && s_lastCid.exchange(desc.guestTextures[ti].contentId) == desc.guestTextures[ti].contentId) continue;
+                if (s_vtu.fetch_add(1) >= 200) break;
+                if (isDest) {
+                    std::string all;
+                    for (uint32_t tj = 0; tj < desc.guestTextureCount; ++tj) {
+                        native::GuestTextureDesc g2{};
+                        if (native::DecodeGuestTextureDescriptor(desc.guestTextures[tj].descriptorBytes, g2))
+                            all += fmt::format(" {}:{:08X}/{}/{}x{}", tj, g2.baseAddress, g2.xenosFormat, g2.width, g2.height);
+                    }
+                    MCLA_LOG_ERROR("VINYL-USE-TEX ps={:016X} vs={:016X}{}", desc.psProgramHash, desc.vsProgramHash, all);
+                }
+                DXGI_FORMAT rf = DXGI_FORMAT_UNKNOWN;
+                const bool res = GetResolvedTexture(gd.baseAddress, nullptr, &rf, desc.commandOrder);
+                MCLA_LOG_ERROR("VINYL-USE list={} dest={} cid={:016X} slot={} fmt={} {}x{} base={:08X} mip={:08X} mips={} res={} dxgi={} ps={:016X} rt={:08X} rtw={}",
+                               m_beginFrameBegins, isDest ? 1 : 0, desc.guestTextures[ti].contentId, ti, gd.xenosFormat, gd.width, gd.height, gd.baseAddress, gd.mipAddress, gd.mipMaxLevel, res ? 1 : 0, static_cast<int>(rf),
+                               desc.psProgramHash, desc.rtColorInfo, m_activeRt ? m_activeRt->w : 0u);
+            }
+        }
+        if (s_vt && m_drawsIntoGuestRt && m_activeRt && (desc.rtColorInfo & 0x7FFu) == 0u &&
+            (m_activeRt->w == 560u || m_activeRt->w == 1040u) && s_vtn.fetch_add(1) < 400) {
+            uint32_t t0Base = 0, t0Fmt = 0, t0W = 0, t0H = 0; bool t0Res = false;
+            if (desc.guestTextures && desc.guestTextureCount > 0) {
+                native::GuestTextureDesc gd{};
+                if (native::DecodeGuestTextureDescriptor(desc.guestTextures[0].descriptorBytes, gd)) {
+                    t0Base = gd.baseAddress; t0Fmt = gd.xenosFormat; t0W = gd.width; t0H = gd.height;
+                    t0Res = GetResolvedTexture(t0Base, nullptr, nullptr, desc.commandOrder);
+                }
+            }
+            MCLA_LOG_ERROR("VINYL-DRAW list={} rtw={} prim=0x{:02X} n={} ps={:016X} vs={:016X} blend={:08X} mask={:X} depth={:08X} dsv={} "
+                           "vp={} {:.0f},{:.0f},{:.0f},{:.0f} z={:.2f}-{:.2f} sc={} {},{},{},{} scBr={:08X} ntex={} t0={:08X} fmt={} {}x{} res={} surf={:08X}",
+                           m_beginFrameBegins, m_activeRt->w, desc.xenosPrimType, desc.indexed ? desc.indexCount : desc.vertexCount,
+                           desc.psProgramHash, desc.vsProgramHash, desc.guestBlendControl0, desc.guestColorMask, desc.guestDepthControl,
+                           passTargets.hasDsv ? 1 : 0, desc.guestVpValid ? 1 : 0, desc.guestVpX, desc.guestVpY, desc.guestVpW, desc.guestVpH,
+                           desc.guestVpMinZ, desc.guestVpMaxZ, desc.winScissorValid ? 1 : 0, desc.winScissorL, desc.winScissorT,
+                           desc.winScissorR, desc.winScissorB, desc.rtScissorBr, desc.guestTextureCount, t0Base, t0Fmt, t0W, t0H,
+                           t0Res ? 1 : 0, desc.rtSurfaceInfo);
+        }
+    }
     if (desc.indexed) {
-        // F-637: the capture's start index and base vertex. Both were hardcoded
-        // 0, so any draw that used them drew the wrong vertices with no log.
+
         cl->DrawIndexedInstanced(desc.indexCount, 1, desc.startIndexLocation,
                                             desc.baseVertexLocation, 0);
     } else {
@@ -10286,10 +11108,37 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
                           static_cast<UINT>(desc.baseVertexLocation > 0 ? desc.baseVertexLocation : 0),
                           0);
     }
+    if (g_p0BlackProbe && m_drawsIntoGuestRt) {
+        ++m_bfGuestRtDraws;
+        if (desc.xenosPrimType == 8u && desc.indexCount == 6u) {
+            ++m_bfQuadDraws;
+            const uint32_t quadBase = m_activeRt ? m_activeRt->base : 0u;
+            if (quadBase == 0x2D0u) ++m_bfComposite;
+            if (quadBase == 0x2D0u || m_bfQuadDegen == 3u) {
+                m_bfQuadBase = quadBase;
+                m_bfQuadSeq = static_cast<uint32_t>(m_cachePipelineDraws);
+                m_bfQuadDegen = 2u;
+                const uint8_t* qb = static_cast<const uint8_t*>(desc.vertexBytes);
+                const uint32_t qs = desc.vertexStride;
+                if (qb && qs >= 8u && desc.vertexBytesSize >= qs * 3u) {
+                    float qp[3][2] = {};
+                    for (uint32_t q = 0; q < 3u; ++q) {
+                        std::memcpy(&qp[q][0], qb + static_cast<size_t>(q) * qs, 4);
+                        std::memcpy(&qp[q][1], qb + static_cast<size_t>(q) * qs + 4u, 4);
+                    }
+                    const bool qZero = qp[0][0] == 0.0f && qp[0][1] == 0.0f && qp[1][0] == 0.0f &&
+                                       qp[1][1] == 0.0f && qp[2][0] == 0.0f && qp[2][1] == 0.0f;
+                    const bool qDegen = (qp[1][0] - qp[0][0]) * (qp[2][1] - qp[0][1]) ==
+                                        (qp[2][0] - qp[0][0]) * (qp[1][1] - qp[0][1]);
+                    m_bfQuadDegen = (qZero || qDegen) ? 1u : 0u;
+                    std::memcpy(m_bfQuadPos, qp, sizeof(m_bfQuadPos));
+                }
+            }
+        }
+    }
     DcMark(9);
     if (f9Slot != UINT32_MAX) F9RecordPixel(cl, drawTarget, f9X, f9Y, f9Slot + 1u);
-    // OCC-DRAW-ISSUED: the single-thread DRAW_CAPTURED path issues here, NOT at the
-    // DrawPreparedStage3 site (~:8412), so g_occDrawMono never saw these draws.
+
     g_occDrawMono.fetch_add(1, std::memory_order_relaxed);
     if (!m_activeOccSlots.empty()) {
         static std::atomic<uint32_t> s_oi{0};
@@ -10300,15 +11149,6 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
                           desc.indexed ? desc.indexCount : desc.vertexCount);
     }
 
-    // F-761: a recorded draw call is a write to m_renderTargets[m_frameIndex] in
-    // the only sense that matters for "are these contents defined": whether it
-    // rasterises anything is a separate question with its own markers, and
-    // conflating the two would let a draw that wrote nothing count as proof
-    // that the buffer was written.
-    // F-XXX: when the draws land in the GUEST'S RENDER TARGET, this draw is
-    // NOT a write to the back buffer -- it is a write to the guest's render
-    // target, and the resolve is what writes the back buffer. Counting it here
-    // would make the ledger claim a back-buffer write that did not happen.
     if (rec) {
         rec->drawIssued = true;
         ++rec->drawsIssued;
@@ -10328,79 +11168,6 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         ++m_drawsThisFrame;
     }
 
-    // ---- DRAW-COMMANDLIST-BOUND ---------------------------------------------
-    // THE STATE THAT COULD STILL SUPPRESS RASTERISATION, AS THIS FILE SETS IT.
-    //
-    // A correct vertex stream that produces no pixel has a short list of
-    // suppressors, and every one of them is state rather than data: a viewport
-    // or scissor that excludes the primitive, a rasteriser state that culls or
-    // does not fill, a depth or blend state that discards the result, a
-    // topology that does not assemble, a render-target format the PSO and the
-    // bound RTV disagree about. None of them was observable before this row,
-    // because the values live in locals that died at the end of the function
-    // and in a pipeline description this file never sees.
-    //
-    // WHAT IS PRINTED, and where each value comes from:
-    //   vp / scissor        the `viewport` and `scissor` locals handed to
-    //                        RSSetViewports / RSSetScissorRects at :3409-3410,
-    //                        read back out of those same locals -- so they are
-    //                        the values the command list was told, not a
-    //                        recomputation of them.
-    //   topology/counts      the `desc` fields the draw call was issued from.
-    //   vb / ib              the `vbView` and `ibView` locals handed to
-    //                        IASetVertexBuffers / IASetIndexBuffer, FIELD BY
-    //                        FIELD in the D3D12_VERTEX_BUFFER_VIEW order
-    //                        (BufferLocation, SizeInBytes, StrideInBytes). The
-    //                        order is written out because getting it backwards
-    //                        reproduces silently a stride that looks plausible,
-    //                        which is the exact symptom this row is here to
-    //                        rule out.
-    //   rtvFormat            m_boundRtvFormat, assigned this pass at :3349 from
-    //                        the bound back buffer's own D3D12_RESOURCE_DESC.
-    //   gs*                  renderer::PipelineCacheStats, read from THIS
-    //                        OBJECT's m_pipelineCache -- the same member
-    //                        render_thread.cpp:3742 calls GetOrCompile on, so
-    //                        these are the totals for the cache that produced
-    //                        the PSO bound above, not a global that might belong
-    //                        to another cache. gsOffered is the free function's
-    //                        counter because PipelineState has no field for it
-    //                        (pipeline_cache.h:814-821). gsStageObtained /
-    //                        gsStageRefused are that struct's geomStageWaited /
-    //                        geomStageWaitFailed under names that do not
-    //                        contain the word their source fields do: the
-    //                        tracking keyword is a two-line match and a row
-    //                        must not inflate another row's count.
-    //
-    // WHAT IS NOT PRINTED, AND WHY -- stated here because a gap that is only
-    // described in a report is a gap that gets re-derived wrongly:
-    //   psoDescReadable=0. The D3D12_GRAPHICS_PIPELINE_STATE_DESC for a guest
-    //     draw is NOT built by this file. It is built at
-    //     renderer/pipeline_cache.cpp:1894-1948, inside that file's worker
-    //     thread, and consumed by one CreateGraphicsPipelineState call at :1972;
-    //     the resulting ID3D12PipelineState exposes no stage, state or input
-    //     layout, and this file's own CreatePipelineFromDxil (d3d12_backend.cpp
-    //     :2785) has zero callers in src/ -- it is not the guest draw's path.
-    //     So DepthEnable, DepthWriteMask, DepthFunc, StencilEnable, BlendEnable,
-    //     SrcBlend, DestBlend, RenderTargetWriteMask, CullMode, FillMode,
-    //     FrontCounterClockwise, DepthClipEnable, MultisampleEnable,
-    //     AntialiasedLineEnable and ConservativeRaster are READABLE NOWHERE from
-    //     this layer, and they are named in `unreadable=` rather than left
-    //     silently absent. The pipeline cache does publish them, as
-    //     psoDesc.RasterizerState/BlendState/DepthStencilState copied verbatim
-    //     from the key (pipeline_cache.cpp:1949-1951), which is another stream's
-    //     file.
-    //   inputLayoutReadable=0. D3D12_INPUT_ELEMENT_DESC is never turned into an
-    //     ID3D12InputLayout anywhere in src/ -- CreateInputLayout has zero
-    //     occurrences across the tree -- because the descriptors go straight
-    //     into psoDesc.InputLayout (pipeline_cache.cpp:1910-1911). This file is
-    //     handed a bare ID3D12PipelineState* and a DynamicMeshDesc, and
-    //     DynamicMeshDesc carries no layout member (d3d12_backend.h:68-104), so
-    //     the descriptors that built the bound PSO do not reach this layer at
-    //     all. The one place in THIS file that materialises a descriptor array
-    //     is BuildInputLayoutFromGrcFvf (:5393), which the live draw path does
-    //     not call.
-    // NOTHING HERE IS FORCED. No state is overwritten to make a draw visible,
-    // no field is defaulted, no check is disabled: this row only reads.
     {
         const uint64_t cln = ++m_commandListBoundRows;
         if (ShouldLogRefusal(cln)) {
@@ -10451,123 +11218,9 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         }
     }
 
-    // ---------------------------------------------------------------------
-    // F-727: THE COPY IS RECORDED HERE, AFTER THE DRAW. It used to be recorded
-    // ABOVE, immediately before the draw call, under a comment that said it was
-    // "between the draw and the PRESENT transition". Both halves of that were
-    // wrong, and the measurement was wrong with them.
-    //
-    // MEASURED from this file's own statement order, not inferred: the copy was
-    // recorded at the top of the draw path, above DrawIndexedInstanced /
-    // DrawInstanced, so the only writes that had reached the back buffer when
-    // that copy executed were the placeholder clear (kPlaceholderBackBufferClear)
-    // and anything earlier draws on the same list had left. The draw being
-    // measured had NOT rasterised yet, so the sample described the surface
-    // BEFORE the draw.
-    //
-    // The consequence is visible in build/w701.log. D3D12-DRAW-PIXEL #2 printed
-    // rgba=(5,8,13,255), and kPlaceholderBackBufferClear is {0.02f, 0.03f, 0.05f,
-    // 1.0f}, which quantises to 8-bit UNORM as exactly 5, 8, 13, 255. The census
-    // on that same row agrees byte for byte with a surface filled by the clear:
-    // sum=23961600 = 921600 * (5+8+13), maxChannel=13, nonBlack=921600. So that
-    // row -- and the DRAW-CP-PIXEL row that re-emits it -- described the PLACEHOLDER
-    // CLEAR, not a draw. It was never a "first confirmed non-black pixel value"
-    // from the guest. The render_thread.cpp row still calls its value "a sample
-    // of the surface THIS draw wrote"; that text is now true of the MECHANISM and
-    // false of those two historical rows, which were taken before this move.
-    //
-    // Moving the copy down here also repairs a SECOND defect the old position
-    // created, which nothing had named. RecordDrawReadback finishes by
-    // transitioning the back buffer COPY_SOURCE -> PRESENT, so recording it
-    // BEFORE the draw left the back buffer's tracked state at PRESENT while the
-    // draw was then recorded against it -- and the conditional barrier below,
-    // which is skipped when rbRecorded, never restored it. The draw is now
-    // recorded while the tracked state is RENDER_TARGET, as D3D12 requires.
-    //
-    // SAFE, on both counts the move could plausibly have broken:
-    //   * BINDINGS. ResourceBarrier and CopyTextureRegion do not disturb the PSO,
-    //     root signature, root constants or RTV binding, so recording the copy
-    //     after the draw leaves the draw the same binding state it would have
-    //     had with the copy before it.
-    //   * FENCE. The copy is still inside the SAME command list, and
-    //     PresentOwnedFrame still Closes, Executes and Signals that list AFTER
-    //     this point, so ReportDrawReadback's wait still covers this copy.
-    //     Moving a recording a few statements later within one list cannot move
-    //     it past the Close.
-    // ---------------------------------------------------------------------
     drawIssuedRef = true;
     const bool rbRecorded = m_batchDrawFrames ? false : RecordDrawReadback();
 
-    // 2026-10-02 (F-727): the four dead ends below were measured on this runtime
-    // and all four are real. They are recorded HERE, next to the working copy, so
-    // that a reader who finds the fifth path does not have to rediscover the
-    // other four -- NOT because the readback is absent from this function. It is
-    // the call above the draw.
-    //   * a buffer on D3D12_HEAP_TYPE_DEFAULT is not CPU-mappable -- Map returns
-    //     hr=0x80070057 (E_INVALIDARG) with ppData null;
-    //   * moving it to D3D12_HEAP_TYPE_UPLOAD makes it an illegal copy
-    //     DESTINATION and the device is REMOVED -- 0x887A0001, which is the same
-    //     failure a previous agent reported and could not diagnose;
-    //   * D3D12 has no D3D12_RESOURCE_STATE_COPY_HOST (um/d3d12.h:3231-3266);
-    //   * a CUSTOM heap rejects CPU_PAGE_PROPERTY_UNKNOWN and
-    //     MEMORY_POOL_UNKNOWN ("D3D12_HEAP_PROPERTIES is invalid", debug id
-    //     628), so its only legal settings are NOT_AVAILABLE + POOL0/POOL1,
-    //     which is GPU-only.
-    //
-    // 2026-10-02 (F-725): EVERY ONE OF THOSE IS CORRECT AND NONE OF THEM IS
-    // THE POINT. All four failed because they tried to MAP something, or to copy
-    // INTO something, rather than to COPY OUT of the back buffer into a resource
-    // whose defining property is that it IS mappable. The heap that D3D12 gives
-    // you for exactly this job is D3D12_HEAP_TYPE_READBACK, and it was the one
-    // heap none of the four tried. Measured on this machine, RTX 3070,
-    // driver-reported vendor=0x10DE device=0x2484, D3D12 debug layer ON, harness
-    // at build/F725_pixharness.log:
-    //   PATH A  Map() on a DEFAULT-heap buffer      -> 0x80070057 (dead end #1)
-    //           debug id 0x336: "Map and Unmap can not be called on a resource
-    //           associated with a heap that has the CPU page properties of
-    //           D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE."
-    //   PATH B  UPLOAD heap as a copy destination    -> 0x80070057 AT CREATE
-    //           (dead end #2, and NOT the reported device removal: this harness
-    //           measured a rejected create, then a refused
-    //           GENERIC_READ->COPY_DEST transition at list->Close(), and never
-    //           reached 0x887A0001)
-    //   PATH C  D3D12_RESOURCE_STATE_COPY_HOST       -> does not compile; 16
-    //           D3D12_RESOURCE_STATE_* enumerators exist and it is not one
-    //   PATH D  CUSTOM heap                          -> 0x80070057; debug id 0x27E
-    //           (638, not the 628 quoted above): "D3D12_HEAP_PROPERTIES is
-    //           invalid. D3D12_CPU_PAGE_PROPERTY_UNKNOWN cannot be used with
-    //           D3D12_HEAP_TYPE_CUSTOM." The NOT_AVAILABLE + L0 combination IS
-    //           accepted and is still GPU-only: Map -> 0x80070057 again.
-    //   PATH E  own R8G8B8A8_UNORM texture -> READBACK buffer   -> WORKS
-    //   PATH C2 copy out of the FLIP_DISCARD back buffer into a READBACK
-    //           buffer                                 -> ALSO WORKS
-    //
-    // C2 is the one this file uses, and it is the cheaper of the two: the guest's
-    // draw already targets the back buffer, so the readback is one extra copy in
-    // a command list that is already open, with no second render target and no
-    // second PSO. The measurement contradicts a claim made above it in this very
-    // comment, and it is kept above rather than deleted because a flip-model back
-    // buffer being a legal copy SOURCE is not a thing one should have to
-    // rediscover: CreateSwapChain's own note above still asks for this legality to
-    // be "PROBED at runtime instead of assumed". It is probed here.
-    //
-    // The values read back are printed by the new D3D12-DRAW-PIXEL row, and the
-    // same measurement is re-emitted after DRAW-CP-DRAWN by the render thread's
-    // DRAW-CP-PIXEL row, so that a pixel sample exists with a timestamp LATER
-    // than a draw -- which, until F-725, no row in the tree had.
-    // F-725: THIS BARRIER IS CONDITIONAL, and it has to be. RecordDrawReadback
-    // already took the back buffer RENDER_TARGET -> COPY_SOURCE -> PRESENT, so
-    // after a recorded readback the tracked state is PRESENT and asserting
-    // StateBefore=RENDER_TARGET here is a state MISMATCH.
-    //
-    // MEASURED, not reasoned: the F-725 harness hit exactly this when the
-    // harness itself recorded the copy and then transitioned unconditionally.
-    // The D3D12 debug layer named it, id 0x20F: "Using ResourceBarrier ...
-    // Before state (0x4: D3D12_RESOURCE_STATE_RENDER_TARGET) of resource ...
-    // does not match with the state (0x800: D3D12_RESOURCE_STATE_COPY_SOURCE)
-    // specified in preceding ResourceBarrier or as InitialState", and the list
-    // then failed to Close. So the fix is to skip the transition when the
-    // readback already performed it, not to weaken the readback.
     if (!m_drawsIntoGuestRt && !m_batchDrawFrames && !rbRecorded) {
         D3D12_RESOURCE_BARRIER barrier = {};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -10577,60 +11230,18 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc,
         barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
         (++g_dcBarriers, m_commandList)->ResourceBarrier(1, &barrier);
     }
-    // F-XXX: WHEN THE DRAWS LANDED IN THE GUEST'S RENDER TARGET, the back
-    // buffer was never transitioned to RENDER_TARGET, so the RENDER_TARGET ->
-    // PRESENT transition above must NOT be issued: it would assert a state the
-    // resource does not have (the F-725 mismatch, id 0x20F, that this file
-    // already documents). The back buffer is still PRESENT and the resolve
-    // (inside PresentOwnedFrame) takes it PRESENT -> COPY_DEST -> PRESENT.
 
-    // F-650: the draw path's own present, through the one sanctioned entry point.
-    // This is the frame the console's scanout is meant to show, and the FRAME-OWNER
-    // row it emits is what makes that claim checkable instead of assumed.
-    //
-    // F-899: UNLESS THE FRAME IS BATCHED. The guest's UI frame is one BURST of
-    // draw commands followed by ONE swap (measured: 553,926 enqueued commands,
-    // 3,400 XE_SWAP emits, build/g919.log). Presenting per draw would end the
-    // frame 11,500 times per guest frame -- and, because BeginFrame() refuses a
-    // second begin, the presents never happen at all: g919 shows begins=501
-    // against 553,926 draws. So in batch mode this returns WITHOUT presenting,
-    // the list stays open, and FlushDrawFrame() presents it once at the swap.
     if (m_batchDrawFrames) {
         m_batchDrawFrameHasDraw = true;
         return true;
     }
     const bool presented = PresentOwnedFrame(FrameOwner::Draw);
-    // F-725: the readback copy, if one was recorded, was executed and fenced by
-    // the call above. Now -- and only now -- is it safe to Map.
+
     if (rbRecorded) {
         ReportDrawReadback();
     }
     return presented;
 }
-
-// ===========================================================================
-// F-725: THE POST-DRAW READBACK. Four dead ends were measured and all four are
-// real (see the note at the end of DrawDynamicMeshWithPipeline). The fifth path
-// -- CopyTextureRegion OUT of the back buffer into a D3D12_HEAP_TYPE_READBACK
-// buffer -- was measured working on this machine and is implemented here.
-//
-// WHY THE READBACK HEAP IS THE WHOLE TRICK. A READBACK-heap resource is
-// mappable by definition; that is the one property the other three heap types
-// refuse. Nothing about the back buffer has to change: the guest's draw already
-// targets it, so this costs one copy inside a command list that is already open.
-// The harness's PATH C2 measured 32.0000% non-black pixels and maxChannel=214
-// reading straight out of a DXGI_SWAP_EFFECT_FLIP_DISCARD back buffer, i.e. the
-// "a flip back buffer is not a legal copy source" assumption is FALSE on this
-// driver and the copy is one line.
-//
-// WHY IT IS BOUNDED TO kDrawReadbackMaxReadbacks ATTEMPTS. Each completed
-// readback costs one GPU->CPU fence wait. An unbounded per-draw fence wait is
-// exactly the cost-with-no-measurement this feature was created to remove, so it
-// runs a fixed number of times and then switches itself off permanently and says
-// so in the log. kDrawReadbackMaxReadbacks is a compile-time constant, not a
-// runtime knob, because a runtime knob is one more thing that can differ between
-// two builds whose logs are being compared.
-// ===========================================================================
 
 bool D3D12Backend::EnsureDrawReadback() {
     if (m_readbackDisabled) return false;
@@ -10641,12 +11252,6 @@ bool D3D12Backend::EnsureDrawReadback() {
 
     m_readbackBuffer.Reset();
 
-    // A buffer, so Format MUST be DXGI_FORMAT_UNKNOWN. MEASURED (F-725 harness,
-    // D3D12 debug id 0x2E2): leaving the source texture's R8G8B8A8_UNORM on a
-    // D3D12_RESOURCE_DIMENSION_BUFFER descriptor makes CreateCommittedResource
-    // return 0x80070057 with "D3D12_RESOURCE_DESC::Format must be
-    // DXGI_FORMAT_UNKNOWN when D3D12_RESOURCE_DESC::Dimension is
-    // D3D12_RESOURCE_DIMENSION_BUFFER."
     D3D12_RESOURCE_DESC rbDesc = {};
     rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
     rbDesc.Format = DXGI_FORMAT_UNKNOWN;
@@ -10682,20 +11287,6 @@ bool D3D12Backend::EnsureDrawReadback() {
     m_readbackW = m_width;
     m_readbackH = m_height;
 
-    // The footprint must be taken from the SAMPLED SURFACE'S OWN descriptor,
-    // not from the readback buffer's. MEASURED (F-725 harness, D3D12 debug id
-    // 0x356): a footprint computed from the buffer descriptor carries
-    // Format=UNKNOWN and CopyTextureRegion rejects it with "D3D12_SUBRESOURCE_
-    // FOOTPRINT::Format is not supported at the current feature level". The
-    // existing blit path gets this right by passing the texture descriptor
-    // (:1544 above).
-    //
-    // F-XXX: THE SAMPLED SURFACE IS NOT ALWAYS THE BACK BUFFER. When the
-    // guest's draws land in the guest's render target, that is the surface
-    // the readback copies out of (.cpp :4454), so its descriptor is the one
-    // the footprint must come from, and the row must NAME it. (In the
-    // measured run both are 1280x720 R8G8B8A8_UNORM, so the footprint is the
-    // same number either way -- the row is what would have been false.)
     ID3D12Resource* sampleDescSource =
         (m_drawsIntoGuestRt && m_guestRt)
             ? m_guestRt.Get()
@@ -10712,9 +11303,7 @@ bool D3D12Backend::EnsureDrawReadback() {
     m_readbackRowPitch = m_readbackFootprint.Footprint.RowPitch;
 
     const uint64_t n = ++m_drawReadbackCreates;
-    // backDesc.Flags is D3D12_RESOURCE_FLAGS, an enum, and fmt cannot format it
-    // (measured: fmt::detail::type_is_unformattable_for<d3d12_resource_flags>).
-    // Cast at every use rather than adding a formatter for one enum.
+
     const uint32_t backFlags = static_cast<uint32_t>(backDesc.Flags);
     MCLA_LOG_INFO("D3D12-DRAW-PIXEL #{} create hr=0x{:08X} heap=READBACK bytes={} "
                   "rowPitch={} rows={} surface={}x{} flags=0x{:X} -- a "
@@ -10730,50 +11319,15 @@ bool D3D12Backend::EnsureDrawReadback() {
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// F-727: THE COPY'S IDENTITY AND ITS POSITION, MEASURED. Two pieces of state
-// that make the D3D12-DRAW-PIXEL row able to say WHICH draw a sample belongs to
-// and WHETHER the copy was recorded after that draw, so that neither fact has to
-// be re-derived by reading statement order again -- which is exactly how the
-// pre-draw recording survived review with a comment asserting the opposite.
-//
-// File-scope statics rather than members, for the reason s_drawCensusInconsistent
-// is a function-local static (see below): this file is not allowed to edit
-// d3d12_backend.h, which another owner may be changing. The single-instance
-// assumption is not an assumption here -- the process holds exactly one backend,
-// the g_d3d12Backend above -- so file scope IS the instance scope for them.
-//
-// drawIssuedRef : set false at the top of the draw path and true immediately
-//   after the draw call. RecordDrawReadback samples it. It is declared ABOVE
-//   DrawDynamicMeshWithPipeline, at its first use, not here.
-// s_readbackCopyAfterDraw : what it sampled, i.e. what the row prints.
-// s_readbackDrawSeq : the F-653 draw ordinal the sample is attributed to.
-// ---------------------------------------------------------------------------
 static bool s_readbackCopyAfterDraw = false;
 static uint64_t s_readbackDrawSeq = 0;
 
-// F-728: THE FENCE VALUE THE READBACK MUST WAIT ON, CAPTURED WHERE IT IS
-// SIGNALLed. This exists because the previous code re-derived it by indexing
-// m_fenceValues AFTER PresentOwnedFrame had already advanced m_frameIndex, so
-// the index named a slot two presents old whose value is <= the value just
-// signalled and the wait was therefore skipped. Measured by the F-728 harness
-// at %TEMP%\opencode\pixrace\ (output in pixrace_out.txt): with the old
-// arithmetic the first submission printed target=0 completed=1 waited=0 and
-// the probe returned the buffer's PREVIOUS contents while the census, run
-// milliseconds later on the same Map, returned the copy's output -- i.e. the
-// exact shape of build/w701.log's and build/w705.log's row #1, where the probe
-// read (0,0,0,0) and the census read a fully written surface. With the value
-// captured at the Signal, the same harness reports probeMismatches=0 and
-// censusMismatches=0 over 12 runs.
-//
-// It is a file-scope static for the same reason s_readbackCopyAfterDraw is.
 static uint64_t s_lastSignalledFenceValue = 0;
 
-static uint32_t s_bmpSavedFs = 0;  // frames MCLA_BMP_DUMP has written (shared with the present path; bounds RecordDrawReadback)
+static uint32_t s_bmpSavedFs = 0;
 static uint64_t s_lastBmpFrame = 0;
 static std::chrono::steady_clock::time_point s_lastBmpTime{};
 
-// Helper to peek whether a BMP dump is due under current cadence without mutating timers/counters.
 static bool IsBmpDumpDue(uint64_t presentedFrames, bool noBound = false) {
     if (!noBound && s_bmpSavedFs >= BmpMax()) {
         return false;
@@ -10796,14 +11350,14 @@ static bool IsBmpDumpDue(uint64_t presentedFrames, bool noBound = false) {
 
 bool D3D12Backend::RecordDrawReadback() {
     if (m_readbackDisabled) return false;
-    if (RenderScale() > 1) return false;  // footprint and the probe's pixel maths assume host == guest size
-    // MCLA_BMP_DUMP needs readbacks past the cap to reach late frames (movie, menus).
-    static const bool s_bmpWanted = [] { const char* e = std::getenv("MCLA_BMP_DUMP"); return e && e[0] == '1'; }();
-    static const bool s_diagReadback = [] { const char* e = std::getenv("MCLA_LOG_LEVEL"); return e && e[0] != '6'; }();
+    if (RenderScale() > 1) return false;
+
+    static const bool s_bmpWanted = MclaEnvFlagOn("MCLA_BMP_DUMP");
+    static const bool s_diagReadback = MclaEnvFlagOn("MCLA_CP_READBACK_DIAG");
     if (!s_bmpWanted && !s_diagReadback) return false;
-    // MD-32: the BMP bypass of the readback cap ends once MCLA_BMP_MAX frames are written; MCLA_NO_BMP_READBACK_BOUND=1 = old unbounded.
-    static const bool s_noBmpBound = [] { const char* e = std::getenv("MCLA_NO_BMP_READBACK_BOUND"); return e && e[0] == '1'; }();
-    static const bool s_noBmpSkipBypassFix = [] { const char* e = std::getenv("MCLA_NO_BMP_SKIP_BYPASS_FIX"); return e && e[0] == '1'; }();
+
+    static const bool s_noBmpBound = MclaEnvFlagOn("MCLA_NO_BMP_READBACK_BOUND");
+    static const bool s_noBmpSkipBypassFix = MclaEnvFlagOn("MCLA_NO_BMP_SKIP_BYPASS_FIX");
     const bool bmpBypass = s_bmpWanted && (
         s_noBmpSkipBypassFix
             ? (s_noBmpBound || s_bmpSavedFs < BmpMax())
@@ -10833,42 +11387,13 @@ bool D3D12Backend::RecordDrawReadback() {
     if (m_frameIndex >= kBufferCount || !m_renderTargets[m_frameIndex]) return false;
     if (!EnsureDrawReadback()) return false;
 
-    // F-XXX: THE SAMPLE MUST DESCRIBE THE SURFACE THIS DRAW WROTE. When the
-    // draws land in the guest's render target, that surface is the GUEST
-    // RENDER TARGET; sampling the back buffer would measure the PREVIOUS
-    // frame's content and the row would be a lie about the draw (the row's
-    // whole purpose: "a sample of the surface THIS draw wrote").
-    // TEMP F-907 BACKBUFFER-PROBE (env-gated, remove after the resolve path
-    // is settled): MCLA_PROBE_READBACK_BB=1 samples the SCANOUT backbuffer
-    // instead of the guest RT. The window shows black while the guest-RT
-    // readback shows navy+UI; sampling the backbuffer names which side of
-    // the resolve the content is lost on. Black here + UI in guest RT =
-    // resolve/present drops it; UI here = the window was stale, not the
-    // pipeline.
-    bool probeBb = false;
-    {
-        static int s_probeBb = -1;
-        if (s_probeBb < 0) {
-            const char* e = std::getenv("MCLA_PROBE_READBACK_BB");
-            s_probeBb = (e && e[0] == '1') ? 1 : 0;
-        }
-        probeBb = (s_probeBb == 1);
-        if (probeBb) {
-            MCLA_LOG_WARN("FLUSH-PROBE-BB sampling the scanout backbuffer "
-                          "instead of the guest RT (frameIndex={})",
-                          m_frameIndex);
-        }
-    }
     ID3D12Resource* sampleSource =
-        (m_drawsIntoGuestRt && m_guestRt && !probeBb)
+        (m_drawsIntoGuestRt && m_guestRt)
             ? m_guestRt.Get()
             : m_renderTargets[m_frameIndex].Get();
     if (!sampleSource) return false;
 
-    static const bool s_noReadbackFmtGuard = [] {
-        const char* e = std::getenv("MCLA_NO_READBACK_FORMAT_GUARD");
-        return e && e[0] == '1';
-    }();
+    static const bool s_noReadbackFmtGuard = MclaEnvFlagOn("MCLA_NO_READBACK_FORMAT_GUARD");
     if (!s_noReadbackFmtGuard) {
         const D3D12_RESOURCE_DESC srcDesc = sampleSource->GetDesc();
         const auto& fp = m_readbackFootprint.Footprint;
@@ -10888,15 +11413,11 @@ bool D3D12Backend::RecordDrawReadback() {
 
     ++m_drawReadbackAttempts;
 
-    // F-727: sample the ordering evidence BEFORE recording anything, so the row
-    // describes the copy this call is about to record rather than some later one.
-    // m_cachePipelineDraws was incremented at the top of the draw path, so its
-    // value here is the most recent draw's ordinal.
     s_readbackCopyAfterDraw = s_drawIssuedOnList;
     s_readbackDrawSeq = static_cast<uint64_t>(m_cachePipelineDraws);
 
     const D3D12_RESOURCE_STATES sampleState =
-        (m_drawsIntoGuestRt && !probeBb)
+        m_drawsIntoGuestRt
             ? D3D12_RESOURCE_STATE_RENDER_TARGET
             : (m_batchDrawFrames ? D3D12_RESOURCE_STATE_PRESENT
                                  : D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -10918,14 +11439,10 @@ bool D3D12Backend::RecordDrawReadback() {
     src.SubresourceIndex = 0;
     m_commandList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
 
-    // Restore the sampled surface's prior state. A batched back-buffer draw
-    // has already transitioned it to PRESENT; guest-RT and non-batched draws
-    // leave their sample source in RENDER_TARGET. The F-907 probe samples the
-    // backbuffer: do not touch the guest-RT tracked state for it.
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     b.Transition.StateAfter = sampleState;
     (++g_dcBarriers, m_commandList)->ResourceBarrier(1, &b);
-    if (m_drawsIntoGuestRt && !probeBb) m_guestRtState = sampleState;
+    if (m_drawsIntoGuestRt) m_guestRtState = sampleState;
     return true;
 }
 
@@ -10944,20 +11461,18 @@ void D3D12Backend::LogRtCacheTable() {
 }
 
 DXGI_FORMAT D3D12Backend::GuestDepthDxgiFormat(bool hasRt, uint32_t rtDepthInfo) {
-    static const bool on = [] { const char* e = std::getenv("MCLA_D32_DEPTH"); return e && e[0] == '1'; }();
+    static const bool on = MclaEnvFlagOn("MCLA_D32_DEPTH");
     return (on && hasRt && ((rtDepthInfo >> 16) & 1u)) ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : DXGI_FORMAT_D24_UNORM_S8_UINT;
 }
 
-static bool XuvRsDisabled() {  // MD-17 off-switch (the translator reads the same variable)
-    static const bool s = [] { const char* e = std::getenv("MCLA_NO_XUV_RS"); return e && e[0] == '1'; }();
+static bool XuvRsDisabled() {
+    static const bool s = MclaEnvFlagOn("MCLA_NO_XUV_RS");
     return s;
 }
 
-// shortcut: a 1024-slot x 4-way table with oldest-eviction; > ~4000 distinct resolve bases would lose some (measured ~80 bases);
-// a miss only leaves that slot at XE_RS=1.0 (the pre-MD-17 behaviour).
 void D3D12Backend::NoteRsResolveBase(uint32_t base) {
     if (RenderScale() <= 1u || XuvRsDisabled() || base == 0) return;
-    const uint32_t h = ((base >> 12) * 2654435761u) >> 22;  // 10 bits
+    const uint32_t h = ((base >> 12) * 2654435761u) >> 22;
     uint32_t victim = 0; uint64_t oldest = ~uint64_t(0);
     for (uint32_t i = 0; i < 4; ++i) {
         const uint32_t s = (h + i) & 1023u;
@@ -10975,7 +11490,7 @@ uint32_t D3D12Backend::XuvRsMask(const GuestTextureEntry* entries, uint32_t coun
     for (uint32_t e = 0; e < count && e < kMaxGuestTextureDescriptors; ++e) {
         const uint8_t* d = entries[e].descriptorBytes;
         const uint32_t fmt = d[7] & 0x3Fu;
-        if (fmt == 22u || fmt == 23u || entries[e].descriptorIndex >= 32u) continue;  // depth fetch: not a scaled colour resolve
+        if (fmt == 22u || fmt == 23u || entries[e].descriptorIndex >= 32u) continue;
         const uint32_t gb = ((uint32_t(d[4]) << 24) | (uint32_t(d[5]) << 16) | (uint32_t(d[6]) << 8) | uint32_t(d[7])) & 0xFFFFF000u;
         if (gb == 0) continue;
         const uint32_t h = ((gb >> 12) * 2654435761u) >> 22;
@@ -10991,10 +11506,11 @@ uint32_t D3D12Backend::XuvRsMask(const GuestTextureEntry* entries, uint32_t coun
     return mask;
 }
 
-bool D3D12Backend::GetResolvedTexture(uint32_t guestBase, ID3D12Resource** res, DXGI_FORMAT* fmt) const {
+bool D3D12Backend::GetResolvedTexture(uint32_t guestBase, ID3D12Resource** res, DXGI_FORMAT* fmt,
+                                      uint64_t drawOrder) const {
     if (m_resolved.empty() && m_resolvedAlt.empty()) return false;
     const auto accept = [&](const ResolvedTex& rt) -> bool {
-        if (!rt.valid || !rt.res) return false;
+        if (!rt.valid || !rt.res || !ResolveOrderAccepts(rt.lastWriteOrder, drawOrder)) return false;
         if (!rt.isDepth && m_presentedFrames - rt.lastPresent > MaxResolveAgeFrames()) return false;
         if (res) *res = rt.res.Get();
         if (fmt) *fmt = rt.fmt;
@@ -11020,6 +11536,14 @@ bool D3D12Backend::GetResolvedTexture(uint32_t guestBase, ID3D12Resource** res, 
     return false;
 }
 
+template <class Fn>
+struct ResolveScopeGuard {
+    Fn fn;
+    bool active = true;
+    void End() { if (active) { fn(); active = false; } }
+    ~ResolveScopeGuard() { End(); }
+};
+
 bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
     if (!m_initialized || !m_device) return false;
@@ -11032,13 +11556,15 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
             MCLA_LOG_WARN("TEMP-RESOLVE-REFUSE #{} why={} flags={:X} surf={:08X} color={:08X} depth={:08X} dest={:08X} destPitch={:08X} destInfo={:08X} copyCtl={:08X}",
                           r, why, rc.flags, rc.surfaceInfo, rc.colorInfo, rc.depthInfo, rc.copyDestBase,
                           rc.copyDestPitch, rc.copyDestInfo, rc.copyControl);
+        static const bool s_vtr = std::getenv("MCLA_TEMP_VINYL_TRACE") != nullptr;
+        static std::atomic<uint32_t> s_vtrn{0};
+        if (s_vtr && ((rc.copyDestInfo >> 7) & 0x3Fu) == 6u && rc.copyDestBase >= 0x1CDE4000u && rc.copyDestBase < 0x1D400000u && s_vtrn.fetch_add(1) < 40)
+            MCLA_LOG_ERROR("VINYL-REFUSE why={} dest={:08X} destPitch={:08X} surf={:08X} color={:08X} flags={:X}",
+                           why, rc.copyDestBase, rc.copyDestPitch, rc.surfaceInfo, rc.colorInfo, rc.flags);
         return false;
     };
     if ((rc.flags & 7u) == 4u) {
-        // Depth source: copy the cached depth surface (whole subresource -- D3D12 allows no box on
-        // depth formats) into a sampleable R24G8_TYPELESS texture keyed by the guest dest base.
-        // shortcut: guest 24_8 / float24 encodings are not converted; the texture holds the host
-        // depth (D24 unorm) and the guest's dest dims are not honoured.
+
         const uint32_t dpitch = rc.surfaceInfo & 0x3FFFu;
         const uint64_t dkey = (1ull << 62) | (uint64_t(rc.depthInfo & 0x7FFu) << 32) | (uint64_t(dpitch) << 16) |
                               ((rc.depthInfo >> 16) & 1u);
@@ -11046,32 +11572,26 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
         if (di == m_dsCache.end() || !di->second.res) return refuse("depth-source-never-drawn");
         if (rc.copyDestBase == 0) return refuse("no-dest-base");
         if (!m_inFrame && !BeginFrameForDraw()) return refuse("begin-frame-false");
+        const TsPassBucket prevDepthBucket = (m_frameIndex < kBufferCount) ? m_tsActiveBucket[m_frameIndex] : TsPassBucket::PostFx;
+        TransitionGpuPass(TsPassBucket::Resolve);
+        ResolveScopeGuard passScope{[this, prevDepthBucket]() { TransitionGpuPass(prevDepthBucket); }};
         GuestDsEntry& ds = di->second;
-        // INV_RESOLVE (a): size the host depth dest from the guest dest pitch/height (RB_COPY_DEST_PITCH: width 14 bits at 0,
-        // height 14 bits at 16) when that is larger than the source depth RT; the source is then copied with a box into the
-        // dest (never CopyResource with unequal dims).
+
         uint32_t ddw = ds.w, ddh = ds.h;
         {
             const uint32_t gw = rc.copyDestPitch & 0x3FFFu, gh = (rc.copyDestPitch >> 16) & 0x3FFFu;
             if (gw <= 4096u && gh <= 4096u) { ddw = std::max(ds.w, gw); ddh = std::max(ds.h, gh); }
         }
-        // MD-02: the guest packs several shadow cascades into ONE tiled 32bpp depth texture by resolving each to a different dest BASE
-        // (st1_90.log: 1B754000 and 1B768000 = +0x14000 = 20 tiles of 4096 B = x+640 at pitch 1280, both "1280x1280 (src 640x720)", and the
-        // guest then fetches 1B754000 as 1280x1280). Keying by base made each cascade its own texture (and each resolve cleared its whole dest),
-        // so the fetch only ever saw the first cascade. A new base inside an existing same-size depth dest is resolved into it at the tile
-        // offset (32x32 tile = 4096 B, row-major tiles, pitch-wide rows). MCLA_NO_DEPTH_SUBRECT=1 = old per-base textures.
+
         uint32_t effBase = rc.copyDestBase;
         int32_t effDX = rc.destX, effDY = rc.destY;
         bool aliasedSub = false;
-        static const bool s_noDepthSubrect = [] { const char* e = std::getenv("MCLA_NO_DEPTH_SUBRECT"); return e && e[0] == '1'; }();
+        static const bool s_noDepthSubrect = MclaEnvFlagOn("MCLA_NO_DEPTH_SUBRECT");
         if (!s_noDepthSubrect && (rc.copyDestBase & 0xFFFu) == 0 && !m_resolved.count(rc.copyDestBase | 1u)) {
             const uint32_t pitchPx = rc.copyDestPitch & 0x3FFFu;
             const uint32_t tpr = (pitchPx + 31u) >> 5;
-            // MD-02b: the atlas is 2x2 cascades of 640x640 (CShadowMap ctor sub_825F6940 stores 640/640 at +592/+596). The
-            // lower row (1BA74000 = 1B754000 + 640*1280*4, 1BA88000) carries guest dest pitch 1280x640, so its own ddh (720)
-            // never equalled the parent's 1280 and its 720-row source overflowed sy=640: s1.log made it a separate 1280x720
-            // texture the guest never fetches. Match by pitch only, clip the copy to the parent. MCLA_NO_CASCADE_ROW2=1 = old match.
-            static const bool s_oldMatch = [] { const char* e = std::getenv("MCLA_NO_CASCADE_ROW2"); return e && e[0] == '1'; }();
+
+            static const bool s_oldMatch = MclaEnvFlagOn("MCLA_NO_CASCADE_ROW2");
             for (const auto& kv : m_resolved) {
                 const ResolvedTex& par = kv.second;
                 if (!(kv.first & 1u) || !par.res || !par.isDepth || tpr == 0 || ((par.w + 31u) >> 5) != tpr) continue;
@@ -11083,16 +11603,13 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
                 if (sy >= par.h || sx >= par.w) continue;
                 if (s_oldMatch && (sx + ds.w > ddw || sy + ds.h > ddh)) continue;
                 effBase = pb; effDX = rc.destX + static_cast<int32_t>(sx); effDY = rc.destY + static_cast<int32_t>(sy);
-                // SHADOW-DESTPOINT: the guest passes the API dest point (640,0)/(0,640)/(640,640) measured from the PARENT base AND a
-                // tile-adjusted copy_dest_base that already holds that offset, so adding both put every cascade at 1280 -> clamped to
-                // (0,0): cascades 1-3 overwrote cascade 0 and the rest of the atlas stayed 0 = the whole road shadowed. When the point
-                // already contains the tile offset, the point alone is the offset. MCLA_NO_SHADOW_DESTPOINT=1 = old sum.
-                static const bool s_noDp = [] { const char* e = std::getenv("MCLA_NO_SHADOW_DESTPOINT"); return e && e[0] == '1'; }();
+
+                static const bool s_noDp = MclaEnvFlagOn("MCLA_NO_SHADOW_DESTPOINT");
                 if (!s_noDp) {
                     if (rc.destX >= static_cast<int32_t>(sx) && rc.destX - static_cast<int32_t>(sx) < 32) effDX = rc.destX;
                     if (rc.destY >= static_cast<int32_t>(sy) && rc.destY - static_cast<int32_t>(sy) < 32) effDY = rc.destY;
                 }
-                ddw = par.w; ddh = par.h;  // resolve INTO the parent; never resize it to the child's dims
+                ddw = par.w; ddh = par.h;
                 aliasedSub = true;
                 static std::atomic<uint32_t> s_al{0};
                 const uint32_t an = s_al.fetch_add(1) + 1;
@@ -11102,10 +11619,10 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
             }
         }
         const uint32_t depthKey = effBase | 1u;
-        if (m_resolved.size() >= 256 && !m_resolved.count(depthKey)) return refuse("resolved-cache-full");  // bound (AUDIT_MEMORY U2; ~80 distinct measured)
-        ResolvedTex& dd = m_resolved[depthKey];  // depth copies keyed apart: the guest reuses one dest for colour AND depth (rb2.log 18DAC000)
+        if (m_resolved.size() >= 256 && !m_resolved.count(depthKey)) return refuse("resolved-cache-full");
+        ResolvedTex& dd = m_resolved[depthKey];
         static const bool s_mirrorResolve = DepthCompareMirrored() && !(std::getenv("MCLA_OLD_DEPTH_RESOLVE") && std::getenv("MCLA_OLD_DEPTH_RESOLVE")[0] == '1');
-        const bool dsD32 = ds.res->GetDesc().Format == DXGI_FORMAT_R32G8X24_TYPELESS;  // MD-04
+        const bool dsD32 = ds.res->GetDesc().Format == DXGI_FORMAT_R32G8X24_TYPELESS;
         const DXGI_FORMAT wantDdFmt = s_mirrorResolve ? DXGI_FORMAT_R32_FLOAT : (dsD32 ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R24G8_TYPELESS);
         if (dd.res && (!dd.isDepth || dd.w != ddw || dd.h != ddh || dd.fmt != wantDdFmt)) {
             auto& altVec = m_resolvedAlt[depthKey];
@@ -11132,6 +11649,13 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
             }
         }
         dd.lastPresent = m_presentedFrames;
+        if (mcla::kernel::g_writeWatchActive.load(std::memory_order_acquire) &&
+            (effBase >> 12) < mcla::kernel::kGuestPageCount) {
+            dd.guestPageEpoch = mcla::kernel::g_guestPageEpoch[effBase >> 12].load(std::memory_order_acquire);
+            dd.hasGuestPageEpoch = true;
+        } else {
+            dd.hasGuestPageEpoch = false;
+        }
         bool ddFresh = false;
         if (!dd.res || !dd.isDepth || dd.w != ddw || dd.h != ddh || dd.fmt != wantDdFmt) {
             if (dd.res) RetireTarget(dd.res);
@@ -11149,6 +11673,7 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
                                                                  D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r));
             if (FAILED(hr) || !r) { dd.res.Reset(); dd.valid = false; return refuse("depth-dest-create-failed"); }
             dd.res = r; dd.w = ddw; dd.h = ddh; dd.fmt = d.Format;
+            dd.contentGen = 0;
             dd.srvFmt = s_mirrorResolve ? DXGI_FORMAT_R32_FLOAT : (dsD32 ? DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS : DXGI_FORMAT_R24_UNORM_X8_TYPELESS); dd.isDepth = true;
             dd.state = D3D12_RESOURCE_STATE_COMMON; dd.stateAtFrameStart = dd.state;
             ddFresh = true;
@@ -11156,8 +11681,7 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
                           rc.copyDestBase, ddw, ddh, ds.w, ds.h, rc.copyDestPitch, rc.copyDestInfo);
         }
         const UINT rs = RenderScale();
-        // MD-02b: copy extent = source, clipped to the guest resolve rect and (atlas only) to the dest from the offset, so a
-        // 640x720 EDRAM source does not spill 80 rows into the cascade below / get dropped back to (0,0).
+
         uint32_t cw = ds.w, ch = ds.h;
         if (aliasedSub || ddw > ds.w || ddh > ds.h) {
             if (rc.hasRect && rc.rect[2] > rc.rect[0] && rc.rect[3] > rc.rect[1]) {
@@ -11169,76 +11693,129 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
         }
         const UINT ddx = (effDX > 0 && static_cast<uint32_t>(effDX) + cw <= ddw) ? static_cast<UINT>(effDX) * rs : 0u;
         const UINT ddy = (effDY > 0 && static_cast<uint32_t>(effDY) + ch <= ddh) ? static_cast<UINT>(effDY) * rs : 0u;
-        if (s_mirrorResolve) {
-            if (StdZShadowFixEnabled() && ds.hasPendingClear) {
-                SetTrackedState(ds.res.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                m_commandList->ClearDepthStencilView(ds.dsv, static_cast<D3D12_CLEAR_FLAGS>(ds.pendingClearFlags), ds.pendingClearZ, ds.pendingClearStencil, 0, nullptr);
-                ds.hasPendingClear = false;
-                ds.isMirrored = false;
-            }
-            D3D12_RESOURCE_BARRIER mb[2] = {};
-            auto mtr = [&](int i, ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
-                mb[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                mb[i].Transition.pResource = res; mb[i].Transition.StateBefore = from; mb[i].Transition.StateAfter = to;
-                mb[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            };
-            mtr(0, ds.res.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            mtr(1, dd.res.Get(), dd.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            (++g_dcBarriers, m_commandList)->ResourceBarrier(2, mb);
-            const bool needClear = !aliasedSub && (ddFresh || ddw > ds.w || ddh > ds.h);  // an aliased cascade must not wipe its siblings
-            const bool invertDepth = StdZShadowFixEnabled() ? ds.isMirrored : true;
-            const bool ok = MirrorDepthResolvePass(ds.res.Get(), dd.res.Get(), cw * rs, ch * rs, ddx, ddy, needClear, false, invertDepth);
-            mtr(0, ds.res.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-            mtr(1, dd.res.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            (++g_dcBarriers, m_commandList)->ResourceBarrier(2, mb);
-            static std::atomic<uint32_t> s_mn{0};
-            const uint32_t mc = s_mn.fetch_add(1) + 1;
-            if (mc <= 8 || (mc % 500) == 0) MCLA_LOG_ERROR("DEPTH-MIRROR-RESOLVE #{} ok={} base={:08X} {}x{} copy={}x{} at ({},{}) into={:08X} {}x{} invert={}", mc, ok ? 1 : 0, rc.copyDestBase, ds.w, ds.h, cw, ch, ddx, ddy, effBase, ddw, ddh, invertDepth ? 1 : 0);
-        } else {
-        D3D12_RESOURCE_BARRIER db[2] = {};
-        UINT dn = 0;
-        auto dtr = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
-            db[dn] = {};
-            db[dn].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            db[dn].Transition.pResource = res;
-            db[dn].Transition.StateBefore = from;
-            db[dn].Transition.StateAfter = to;
-            db[dn].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            ++dn;
-        };
-        dtr(ds.res.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        if (dd.state != D3D12_RESOURCE_STATE_COPY_DEST) dtr(dd.res.Get(), dd.state, D3D12_RESOURCE_STATE_COPY_DEST);
-        (++g_dcBarriers, m_commandList)->ResourceBarrier(dn, db);
-        dn = 0;
-        D3D12_TEXTURE_COPY_LOCATION dl = {}, sl = {};
-        dl.pResource = dd.res.Get(); dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        sl.pResource = ds.res.Get(); sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        if (ddw == ds.w && ddh == ds.h && ddx == 0 && ddy == 0) {
-            m_commandList->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
-        } else {
-            const D3D12_BOX dbox = { 0u, 0u, 0u, cw * rs, ch * rs, 1u };  // source (clipped, MD-02b) into the dest
-            m_commandList->CopyTextureRegion(&dl, ddx, ddy, 0, &sl, &dbox);
+        static const bool s_noSkipRedundantResolve = MclaEnvFlagOn("MCLA_NO_SKIP_REDUNDANT_RESOLVE");
+        const bool depthHasClears = (rc.flags & 0x200u) != 0;
+        const bool isSplitDepthTile = aliasedSub || ddw > ds.w || ddh > ds.h || ddx > 0 || ddy > 0 || cw < ds.w || ch < ds.h;
+        const bool canSkipDepthCopy = !s_noSkipRedundantResolve && !isSplitDepthTile &&
+            (ds.lastResolveFrame == m_beginFrameBegins) &&
+            (ds.draws == ds.lastResolveDraws) && (ds.lastResolveDestBase == rc.copyDestBase) &&
+            dd.contentGen != 0 && dd.contentGen == ds.lastResolveGen &&
+            dd.valid && dd.res;
+        if (ddw >= 1280u && ddh >= 720u) {
+            static std::atomic<uint32_t> s_bigDepth{0};
+            const uint32_t bn = s_bigDepth.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (bn <= 4000u)
+                MCLA_LOG_WARN("P0-BIG-DEPTH-RESOLVE #{} ds({}x{}) copy={}x{} at ({},{}) into={:08X} {}x{} aliased={} split={} skip={} flags={:X}",
+                              bn, ds.w, ds.h, cw, ch, ddx, ddy, rc.copyDestBase, ddw, ddh,
+                              aliasedSub ? 1 : 0, isSplitDepthTile ? 1 : 0, canSkipDepthCopy ? 1 : 0, rc.flags);
         }
-        dtr(ds.res.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-        dtr(dd.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        (++g_dcBarriers, m_commandList)->ResourceBarrier(dn, db);
+        bool depthResolveRecorded = true;
+        bool depthResolveInvert = false;
+        if (!canSkipDepthCopy) {
+            if (s_mirrorResolve) {
+                if (StdZShadowFixEnabled() && ds.hasPendingClear) {
+                    SetTrackedState(ds.res.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                    m_commandList->ClearDepthStencilView(ds.dsv, ds.pendingClearFlags, ds.pendingClearZ,
+                                                         ds.pendingClearStencil, 0, nullptr);
+                    ds.hasPendingClear = false;
+                    ds.isMirrored = false;
+                }
+                D3D12_RESOURCE_BARRIER mb[2] = {};
+                auto mtr = [&](int i, ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+                    mb[i].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    mb[i].Transition.pResource = res; mb[i].Transition.StateBefore = from; mb[i].Transition.StateAfter = to;
+                    mb[i].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                };
+                mtr(0, ds.res.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                mtr(1, dd.res.Get(), dd.state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                (++g_dcBarriers, m_commandList)->ResourceBarrier(2, mb);
+                const bool needClear = !aliasedSub && (ddFresh || ddw > ds.w || ddh > ds.h);
+                const bool invertDepth = StdZShadowFixEnabled() ? ds.isMirrored : true;
+                depthResolveInvert = invertDepth;
+                const bool ok = MirrorDepthResolvePass(ds.res.Get(), dd.res.Get(), cw * rs, ch * rs, ddx, ddy, needClear, false, invertDepth);
+                depthResolveRecorded = ok;
+                mtr(0, ds.res.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                mtr(1, dd.res.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                (++g_dcBarriers, m_commandList)->ResourceBarrier(2, mb);
+                static std::atomic<uint32_t> s_mn{0};
+                const uint32_t mc = s_mn.fetch_add(1) + 1;
+                if (mc <= 8 || (mc % 500) == 0) MCLA_LOG_ERROR("DEPTH-MIRROR-RESOLVE #{} ok={} base={:08X} {}x{} copy={}x{} at ({},{}) into={:08X} {}x{} invert={}", mc, ok ? 1 : 0, rc.copyDestBase, ds.w, ds.h, cw, ch, ddx, ddy, effBase, ddw, ddh, invertDepth ? 1 : 0);
+            } else {
+                D3D12_RESOURCE_BARRIER db[2] = {};
+                UINT dn = 0;
+                auto dtr = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+                    db[dn] = {};
+                    db[dn].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    db[dn].Transition.pResource = res;
+                    db[dn].Transition.StateBefore = from;
+                    db[dn].Transition.StateAfter = to;
+                    db[dn].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    ++dn;
+                };
+                dtr(ds.res.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                if (dd.state != D3D12_RESOURCE_STATE_COPY_DEST) dtr(dd.res.Get(), dd.state, D3D12_RESOURCE_STATE_COPY_DEST);
+                (++g_dcBarriers, m_commandList)->ResourceBarrier(dn, db);
+                dn = 0;
+                D3D12_TEXTURE_COPY_LOCATION dl = {}, sl = {};
+                dl.pResource = dd.res.Get(); dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                sl.pResource = ds.res.Get(); sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                if (ddw == ds.w && ddh == ds.h && ddx == 0 && ddy == 0) {
+                    if (dd.fmt == ds.fmt) {
+                        m_commandList->CopyResource(dd.res.Get(), ds.res.Get());
+                    } else {
+                        m_commandList->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+                    }
+                } else {
+                    const D3D12_BOX dbox = { 0u, 0u, 0u, cw * rs, ch * rs, 1u };
+                    m_commandList->CopyTextureRegion(&dl, ddx, ddy, 0, &sl, &dbox);
+                }
+                dtr(ds.res.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                dtr(dd.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                (++g_dcBarriers, m_commandList)->ResourceBarrier(dn, db);
+            }
+            dd.contentGen = ++m_resolveGeneration;
+            if (depthResolveRecorded) {
+                ds.lastResolveFrame = m_beginFrameBegins;
+                ds.lastResolveDraws = ds.draws;
+                ds.lastResolveDestBase = rc.copyDestBase;
+                ds.lastResolveGen = isSplitDepthTile ? 0 : dd.contentGen;
+            }
         }
         dd.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        dd.valid = true;
-        ++dd.resolves;
-        ++m_rtResolvesExec;
-        // STENCIL-TEX: a depth resolve whose copy_dest_format is k_8_8_8_8 (6) is the guest's "stencil" render target
-        // (RAGE CreateRenderTarget("stencil") at sub_822E5D40 -> [obj+408] -> motion blur var StencilTexture via
-        // sub_8260E998). The guest reads its D24S8 bits as 8888, X byte = stencil (vehicle id: StreakMotionBlur PS
-        // 6FA95F4486AA80FB indexes Mc4MotionBlurVehicleMtxs with 4*floor(stencil/4)). The host depth copy above holds
-        // 1 - z only and is keyed apart, so a colour fetch of this base found the previous colour resolve (shadow mask,
-        // 0.09..0.5) instead: vehicle-matrix index 20..128 -> garbage matrices -> full-screen streaks. Publish the
-        // stencil as the latest colour content of the base. MCLA_NO_STENCIL_TEX=1 = old behaviour.
-        // shortcut: stencil is written to all four channels (the depth bytes of Y/Z/W are dropped); only the X/stencil
-        // byte is consumed by the measured reader.
-        // 2026-11-24: default OFF — publishing the stencil at 1B3BC000 replaced the shadow mask the world PS reads there
-        // (seed 0x2 road luma 35 with it, 85 without). Opt-in MCLA_STENCIL_TEX=1 until binding is time-ordered per draw.
-        static const bool s_noStencilTex = [] { const char* e = std::getenv("MCLA_STENCIL_TEX"); return !(e && e[0] == '1'); }();
+        if (depthResolveRecorded) {
+            dd.valid = true;
+            ++dd.resolves;
+            if (!canSkipDepthCopy || depthHasClears) {
+                dd.lastWriteOrder = rc.commandOrder ? rc.commandOrder : static_cast<uint64_t>(n);
+            }
+            ++m_rtResolvesExec;
+        } else {
+            dd.valid = false;
+            AdvanceSrvTableEpoch();
+        }
+
+        if (ReflShadowEnabled() && g_f9State.load(std::memory_order_relaxed) == 2 && g_f9Draws.size() < 20000u) {
+            F9Draw d;
+            d.seq = static_cast<uint64_t>(m_cachePipelineDraws);
+            d.prim = 0xFFu;
+            d.rtBase = rc.copyDestBase;
+            d.rtW = ddw;
+            d.rtH = ddh;
+            d.guestRt = true;
+            d.commandOrder = rc.commandOrder;
+            d.tex = fmt::format("\n      DEPTH-RESOLVE dest={:08X} eff={:08X} {}x{} from ds {}x{} copy={}x{} at ({},{}) "
+                                "mode={} invert={} recorded={} skip={} aliased={} split={} clears={} flags={:X} "
+                                "lastWrite={}",
+                                rc.copyDestBase, effBase, ddw, ddh, ds.w, ds.h, cw, ch, ddx, ddy,
+                                s_mirrorResolve ? "mirror" : "copy",
+                                (s_mirrorResolve && depthResolveInvert) ? 1 : 0,
+                                depthResolveRecorded ? 1 : 0, canSkipDepthCopy ? 1 : 0,
+                                aliasedSub ? 1 : 0, isSplitDepthTile ? 1 : 0, depthHasClears ? 1 : 0,
+                                rc.flags, static_cast<unsigned long long>(dd.lastWriteOrder));
+            g_f9Draws.push_back(std::move(d));
+        }
+
+        static const bool s_noStencilTex = !MclaEnvFlagOn("MCLA_STENCIL_TEX");
         if (!s_noStencilTex && ((rc.copyDestInfo >> 7) & 0x3Fu) == 6u && !aliasedSub &&
             (m_resolved.size() < 256 || m_resolved.count(rc.copyDestBase | (28u << 2)))) {
             const uint32_t sk = rc.copyDestBase | (28u << 2);
@@ -11246,7 +11823,7 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
             const auto fits = [&](const ResolvedTex& t) {
                 return t.res && !t.isDepth && t.w == ddw && t.h == ddh && t.fmt == DXGI_FORMAT_R8G8B8A8_UNORM && t.rtFlag;
             };
-            if (st.res && !fits(st)) {  // keep the colour entry's other sizes resident, as the colour path does
+            if (st.res && !fits(st)) {
                 auto& altVec = m_resolvedAlt[sk];
                 bool swapped = false;
                 for (ResolvedTex& alt : altVec)
@@ -11277,6 +11854,7 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
                 if (SUCCEEDED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON,
                                                                 nullptr, IID_PPV_ARGS(&r))) && r) {
                     st.res = r; st.w = ddw; st.h = ddh; st.fmt = st.srvFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
+                    st.contentGen = 0;
                     st.isDepth = false; st.rtFlag = true;
                     st.state = D3D12_RESOURCE_STATE_COMMON; st.stateAtFrameStart = st.state;
                     stFresh = true;
@@ -11298,13 +11876,19 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
                 str(1, st.res.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
                 (++g_dcBarriers, m_commandList)->ResourceBarrier(2, sb);
                 st.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                st.contentGen = ++m_resolveGeneration;
                 st.valid = ok;
-                st.lastPresent = m_presentedFrames;
-                ++st.resolves;
-                st.expBias = 0;
-                st.destFormat = 6u;
-                st.destSwap = (rc.copyDestInfo & (1u << 24)) != 0u;
-                if (ok) m_resolvedLastColour[rc.copyDestBase] = sk;
+                if (ok) {
+                    st.lastPresent = m_presentedFrames;
+                    ++st.resolves;
+                    st.lastWriteOrder = rc.commandOrder ? rc.commandOrder : static_cast<uint64_t>(n);
+                    st.expBias = 0;
+                    st.destFormat = 6u;
+                    st.destSwap = (rc.copyDestInfo & (1u << 24)) != 0u;
+                    m_resolvedLastColour[rc.copyDestBase] = sk;
+                } else {
+                    AdvanceSrvTableEpoch();
+                }
                 static std::atomic<uint32_t> s_stn{0};
                 const uint32_t sn = s_stn.fetch_add(1) + 1;
                 if (sn <= 4 || (sn % 2000) == 0)
@@ -11313,6 +11897,7 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
             }
         }
         if (rc.flags & 0x200u) {
+            ds.lastResolveDraws = UINT64_MAX;
             const float rawZ = GuestDepthClearToFloat(rc.depthClear, rc.depthInfo);
             if (StdZShadowFixEnabled()) {
                 ds.hasPendingClear = true;
@@ -11329,8 +11914,9 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
         if (n <= 40 || (n % 1000) == 0)
             MCLA_LOG_WARN("TEMP-RESOLVE-DEPTH #{} dsKey={:X} {}x{} -> dest={:08X} flags={:X} execTotal={}", n, dkey,
                           ds.w, ds.h, rc.copyDestBase, rc.flags, m_rtResolvesExec);
-        BumpRtPassEpoch();
-        return true;
+        if (!canSkipDepthCopy || depthHasClears) BumpRtPassEpoch();
+        passScope.End();
+        return depthResolveRecorded ? true : refuse("depth-mirror-recording-failed");
     }
     const uint32_t pitch = rc.surfaceInfo & 0x3FFFu;
     const uint32_t msaa = (rc.surfaceInfo >> 16) & 3u;
@@ -11342,6 +11928,22 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
     if (it == m_rtCache.end() || !it->second.res) return refuse("source-rt-never-drawn");
     GuestRtEntry& src = it->second;
     src.base = rc.colorInfo & 0x7FFu; src.pitch = pitch; src.msaa = msaa;
+    {
+        static const bool s_vt = std::getenv("MCLA_TEMP_VINYL_TRACE") != nullptr;
+        if (s_vt && (rc.copyDestPitch & 0x3FFFu) == 512u && ((rc.copyDestPitch >> 16) & 0x3FFFu) == 512u) {
+            static std::atomic<uint32_t> s_n{0};
+            if (s_n.fetch_add(1) < 6) {
+                MCLA_LOG_ERROR("VINYL-TRACE resolve dest={:08X} key={:X} pitch={} colorInfo={:08X} surf={:08X} list={} rect={} {},{},{},{}",
+                               rc.copyDestBase, key, pitch, rc.colorInfo, rc.surfaceInfo, m_beginFrameBegins, rc.hasRect ? 1 : 0,
+                               rc.rect[0], rc.rect[1], rc.rect[2], rc.rect[3]);
+                for (auto& kv : m_rtCache)
+                    if (((kv.first >> 32) & 0x7FFu) == (rc.colorInfo & 0x7FFu) || kv.second.lastClearList == m_beginFrameBegins)
+                        MCLA_LOG_ERROR("VINYL-TRACE   rt key={:X} {}x{} fmt={} draws={} sinceClear={} lastClear={} drawPresent={}",
+                                       kv.first, kv.second.w, kv.second.h, static_cast<int>(kv.second.fmt), kv.second.draws,
+                                       kv.second.drawsSinceClear, kv.second.lastClearList, kv.second.lastDrawPresent);
+            }
+        }
+    }
 
     int32_t x1 = 0, y1 = 0, x2 = static_cast<int32_t>(src.w), y2 = static_cast<int32_t>(src.h);
     if (rc.hasRect) { x1 = rc.rect[0]; y1 = rc.rect[1]; x2 = rc.rect[2]; y2 = rc.rect[3]; }
@@ -11356,35 +11958,31 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
     if (dx >= static_cast<int32_t>(dw) || dy >= static_cast<int32_t>(dh)) return refuse("dest-point-outside");
     x2 = std::min<int32_t>(x2, x1 + static_cast<int32_t>(dw) - dx);
     y2 = std::min<int32_t>(y2, y1 + static_cast<int32_t>(dh) - dy);
-    {   // The dest pitch width is 32-aligned (rb118 TEMP-RBIND2: fetch 16x16 / 4x4 / 1x1 bound host 32x16 / 32x4 /
-        // 32x1), and the shader samples 0..1 over the WHOLE host texture, so the luminance chain read padding.
-        // Size the host texture to the written width when the pitch is exactly that width's 32-alignment.
+    {
+
         const uint32_t written = static_cast<uint32_t>(dx + (x2 - x1));
         if (written < dw && dw == ((written + 31u) & ~31u)) dw = written;
     }
     if (rc.copyDestBase == 0) return refuse("no-dest-base");
 
     if (!m_inFrame && !BeginFrameForDraw()) return refuse("begin-frame-false");
+    const TsPassBucket prevColorBucket = (m_frameIndex < kBufferCount) ? m_tsActiveBucket[m_frameIndex] : TsPassBucket::PostFx;
+    TransitionGpuPass(TsPassBucket::Resolve);
+    ResolveScopeGuard passScope{[this, prevColorBucket]() { TransitionGpuPass(prevColorBucket); }};
 
-    // shortcut: the host texture has the SOURCE RT's DXGI format (no format conversion,
-    // exp-bias or swizzle); the guest's dest format is only logged.
-    const uint32_t colourKey = rc.copyDestBase | ((dxgiRaw & 0xFFu) << 2);  // base is 4K-aligned; bit0 = depth
-    if (m_resolved.size() >= 256 && !m_resolved.count(colourKey)) return refuse("resolved-cache-full");  // bound (AUDIT_MEMORY U2)
-    m_resolvedLastColour[rc.copyDestBase] = colourKey;
+    const uint32_t colourKey = rc.copyDestBase | ((dxgiRaw & 0xFFu) << 2);
+    if (m_resolved.size() >= 256 && !m_resolved.count(colourKey)) return refuse("resolved-cache-full");
     ResolvedTex& dst = m_resolved[colourKey];
-    // copy_dest_exp_bias: bits 16-21 signed (registers.h:878). Xenia multiplies the resolved colour by 2^bias (draw_util.cc:1104,
-    // resolve copy shaders). Applied after the copy by ApplyResolveExpBias (blend-factor multiply); MCLA_TEMP_NO_EXPBIAS=1 = old plain copy.
-    static const bool s_noExpBias = [] { const char* e = std::getenv("MCLA_TEMP_NO_EXPBIAS"); return e && e[0] == '1'; }();
+
+    static const bool s_noExpBias = MclaEnvFlagOn("MCLA_TEMP_NO_EXPBIAS");
     int32_t resolveBias = static_cast<int32_t>((rc.copyDestInfo >> 16) & 0x3Fu);
     if (resolveBias >= 32) resolveBias -= 64;
-    // The RT-side half (RB_COLOR_INFO bits 20-25, Xenia d3d12_command_processor.cc:3299 scales the PS output by 2^bias) is NOT applied by this
-    // host (fp16 RTs hold true values), so only the net 2^(resolveBias+rtBias) is applied; measured: every nonzero resolve bias is paired with the
-    // opposite RT bias (-4/+4, -2/+2), i.e. net 0 and the plain copy was already right.
+
     const int32_t rtBias = (int32_t(rc.colorInfo << 6) >> 26);
     const int32_t netBias = resolveBias + rtBias;
     const bool wantBias = netBias != 0 && !s_noExpBias;
     if (dst.res && (dst.isDepth || dst.w != dw || dst.h != dh || dst.fmt != static_cast<DXGI_FORMAT>(dxgiRaw) || (wantBias && !dst.rtFlag))) {
-        // A1: keep up to kMaxResolvedAltPerKey distinct sizes/formats resident per base|fmt key.
+
         auto& altVec = m_resolvedAlt[colourKey];
         bool swapped = false;
         for (ResolvedTex& alt : altVec) {
@@ -11409,7 +12007,14 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
         }
     }
     dst.lastPresent = m_presentedFrames;
-    NoteRsResolveBase(rc.copyDestBase);  // MD-17: slots bound to this base get XE_RS_<n> = RenderScale() in the next PS variant
+    if (mcla::kernel::g_writeWatchActive.load(std::memory_order_acquire) &&
+        (rc.copyDestBase >> 12) < mcla::kernel::kGuestPageCount) {
+        dst.guestPageEpoch = mcla::kernel::g_guestPageEpoch[rc.copyDestBase >> 12].load(std::memory_order_acquire);
+        dst.hasGuestPageEpoch = true;
+    } else {
+        dst.hasGuestPageEpoch = false;
+    }
+    NoteRsResolveBase(rc.copyDestBase);
     if (!dst.res || dst.isDepth || dst.w != dw || dst.h != dh || dst.fmt != static_cast<DXGI_FORMAT>(dxgiRaw) || (wantBias && !dst.rtFlag)) {
         if (dst.res) RetireTarget(dst.res);
         D3D12_HEAP_PROPERTIES hp = {};
@@ -11427,6 +12032,7 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
         if (FAILED(hr) || !r) { dst.res.Reset(); dst.valid = false; return refuse("dest-create-failed"); }
         dst.rtFlag = wantBias;
         dst.res = r; dst.w = dw; dst.h = dh; dst.fmt = static_cast<DXGI_FORMAT>(dxgiRaw);
+        dst.contentGen = 0;
         dst.srvFmt = dst.fmt; dst.isDepth = false;
         dst.state = D3D12_RESOURCE_STATE_COMMON; dst.stateAtFrameStart = dst.state;
         MCLA_LOG_WARN("TEMP-RESOLVE-DEST-NEW base={:08X} {}x{} dxgi={} guestDestInfo={:08X}", rc.copyDestBase, dw, dh,
@@ -11436,6 +12042,10 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
         dst.expBias = resolveBias;
         dst.destFormat = static_cast<uint8_t>((rc.copyDestInfo >> 7) & 0x3Fu);
         dst.destSwap = (rc.copyDestInfo & (1u << 24)) != 0u;
+        const uint32_t sourcePitch = rc.surfaceInfo & 0x3FFFu;
+        dst.vinylBaseAtlas = dst.destFormat == 6u && rc.colorInfo == 0u && dw == dh &&
+                             ((dw == 512u && sourcePitch == 560u) ||
+                              (dw == 1024u && sourcePitch == 1040u));
         static std::set<uint64_t> s_biasSeen;
         if (s_biasSeen.size() < 512 && s_biasSeen.insert((uint64_t(rc.copyDestBase) << 8) | uint8_t(resolveBias)).second)
             MCLA_LOG_WARN("RESOLVE-EXP-BIAS dest={:08X} bias={} (rtBias={} net={} {}) destInfo={:08X} srcFmt={} rtColorExpBias={}",
@@ -11443,153 +12053,236 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
                           (rc.colorInfo >> 16) & 0xFu, rtBias);
     }
 
-    D3D12_RESOURCE_STATES& srcState = RtStateRef(src);
-    D3D12_RESOURCE_BARRIER b[2] = {};
-    UINT nb = 0;
-    auto tr = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
-        b[nb] = {};
-        b[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b[nb].Transition.pResource = res;
-        b[nb].Transition.StateBefore = from;
-        b[nb].Transition.StateAfter = to;
-        b[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        ++nb;
-    };
-    if (srcState != D3D12_RESOURCE_STATE_COPY_SOURCE) tr(src.res.Get(), srcState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    if (dst.state != D3D12_RESOURCE_STATE_COPY_DEST) tr(dst.res.Get(), dst.state, D3D12_RESOURCE_STATE_COPY_DEST);
-    if (nb) (++g_dcBarriers, m_commandList)->ResourceBarrier(nb, b);
-    nb = 0;
-    D3D12_TEXTURE_COPY_LOCATION dl = {}, sl = {};
-    dl.pResource = dst.res.Get(); dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    sl.pResource = src.res.Get(); sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    const UINT rs = RenderScale();  // guest rect -> host pixels, once
-    const D3D12_BOX box = { static_cast<UINT>(x1) * rs, static_cast<UINT>(y1) * rs, 0, static_cast<UINT>(x2) * rs, static_cast<UINT>(y2) * rs, 1 };
-    m_commandList->CopyTextureRegion(&dl, static_cast<UINT>(dx) * rs, static_cast<UINT>(dy) * rs, 0, &sl, &box);
-    // A resolve rewrites the texture at this guest address: drop the per-frame descriptor->texture memo so no later bind this frame is served stale.
-    static const bool s_noMemoFlush = [] { const char* e = std::getenv("MCLA_TEMP_NO_RESOLVE_MEMO_FLUSH"); return e && e[0] == '1'; }();
-    if (!s_noMemoFlush) ClearFrameTextures();
-    // PIXPROBE 3D snapshot: capture (MCLA_PIXPROBE_X, MCLA_PIXPROBE_Y) from the 3D scene RT
-    // right as the resolve copies it out, before post-process/tonemap overwrites the output.
-    if (PixProbeEnabled() && PixProbePassMode() != PixProbePass::kPost &&
-        !s_pixprobe3dRbCapturedThisFrame && s_pixprobe3d.valid &&
-        m_activeRt == &src && src.msaa == 0 && dw >= 640u && dh >= 360u &&
-        m_frameIndex < kBufferCount) {
-        uint32_t px = 0, py = 0;
-        PixProbeXY(px, py);
-        if (px < src.w && py < src.h) {
-            D3D12_RESOURCE_DESC pxDesc = {};
-            pxDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-            pxDesc.Width = 1; pxDesc.Height = 1; pxDesc.DepthOrArraySize = 1; pxDesc.MipLevels = 1;
-            pxDesc.Format = src.fmt; pxDesc.SampleDesc.Count = 1;
-            D3D12_PLACED_SUBRESOURCE_FOOTPRINT pxFp = {};
-            UINT64 pxTotal = 0;
-            m_device->GetCopyableFootprints(&pxDesc, 0, 1, 0, &pxFp, nullptr, nullptr, &pxTotal);
-            const UINT64 allocBytes = std::max<UINT64>(pxTotal, 512u);
-            auto& rbBuf = m_pixprobe3dRb[m_frameIndex];
-            if (!rbBuf || rbBuf->GetDesc().Width < allocBytes) {
-                D3D12_HEAP_PROPERTIES hpRb = {};
-                hpRb.Type = D3D12_HEAP_TYPE_READBACK;
-                D3D12_RESOURCE_DESC bdRb = {};
-                bdRb.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                bdRb.Width = allocBytes; bdRb.Height = 1; bdRb.DepthOrArraySize = 1; bdRb.MipLevels = 1;
-                bdRb.SampleDesc.Count = 1; bdRb.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                if (rbBuf) RetireTarget(rbBuf);
-                rbBuf.Reset();
-                (void)m_device->CreateCommittedResource(&hpRb, D3D12_HEAP_FLAG_NONE, &bdRb,
-                                                        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rbBuf));
-            }
-            if (rbBuf && pxTotal > 0) {
-                D3D12_TEXTURE_COPY_LOCATION plDst = {};
-                plDst.pResource = rbBuf.Get();
-                plDst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                plDst.PlacedFootprint = pxFp;
-                D3D12_TEXTURE_COPY_LOCATION plSrc = {};
-                plSrc.pResource = src.res.Get();
-                plSrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-                const D3D12_BOX pbox = { px * rs, py * rs, 0u, px * rs + 1u, py * rs + 1u, 1u };
-                m_commandList->CopyTextureRegion(&plDst, 0, 0, 0, &plSrc, &pbox);
-                m_pixprobe3dRbPending[m_frameIndex] = true;
-                m_pixprobe3dRbFmt[m_frameIndex] = src.fmt;
-                m_pixprobe3dRbBase[m_frameIndex] = src.base;
-                m_pixprobe3dRbX[m_frameIndex] = px;
-                m_pixprobe3dRbY[m_frameIndex] = py;
-                s_pixprobe3dRbCapturedThisFrame = true;
-                s_pixprobe3dRbSlot = m_frameIndex;
-            }
-        }
-    }
-    if (wantBias) ApplyResolveExpBias(dst.res.Get(), dst.fmt, netBias, dx * int32_t(rs), dy * int32_t(rs), (x2 - x1) * int32_t(rs), (y2 - y1) * int32_t(rs));
-    // TEMP-RESOLVE readback of the destination (first resolves of each dest, then every 600th).
-    // For multi-tile resolves (e.g. 1280x720 fmt=10 split into y=0..512 and y=512..720), only sample
-    // after the final/bottom tile completes so the full frame is read back rather than top 512 rows only.
-    ++dst.resolves;
-    static const bool s_rbDiag = [] { const char* e = std::getenv("MCLA_LOG_LEVEL"); const char* b = std::getenv("MCLA_SCENE_BMP"); return (e && e[0] != '6') || (b && b[0] == '1'); }();
-    static const bool s_radarRb = [] { const char* e = std::getenv("MCLA_TEMP_RESOLVE_RB"); return e && e[0] == '1'; }();
-    const bool isSplitTile = (y1 > 0 || dy > 0 || y2 < static_cast<int32_t>(dh));
+    static const bool s_noSkipRedundantResolve = MclaEnvFlagOn("MCLA_NO_SKIP_REDUNDANT_RESOLVE");
+    const bool colorHasClears = (rc.flags & 0x300u) != 0;
+    const bool isSplitTile = (y1 > 0 || dy > 0 || y2 < static_cast<int32_t>(dh)) ||
+        (x1 > 0 || dx > 0 || x2 < static_cast<int32_t>(dw));
     const bool tileComplete = (dy + (y2 - y1)) >= static_cast<int32_t>(dh) || y2 >= static_cast<int32_t>(dh);
-    const uint64_t rbCount = (isSplitTile && tileComplete && dst.resolves >= 2) ? (dst.resolves / 2) : dst.resolves;
-    const bool sample = s_rbDiag && RenderScale() == 1 && tileComplete && !m_rsRbPending && !dst.isDepth && (rbCount == 1 || rbCount == 40 || (rbCount % 600) == 0 || ((rc.copyDestBase == 0x194EC000u || rc.copyDestBase == 0x1E098000u || (dst.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT && dw == 1280 && dh == 720)) && (rbCount % 25) == 0) || (rc.copyDestBase == 0x1E115000u && (rbCount % 10) == 0) || (s_radarRb && ((dw == 220 && dh == 220) || (dw == 128 && dh == 128 && (dst.resolves % 20) == 1)))) && (dw >= 128 || rc.copyDestBase == 0x1E115000u);  // TEMP-COMPOSITE-INPUT
-    if (sample) {
-        D3D12_RESOURCE_DESC dd = dst.res->GetDesc();
-        UINT64 total = 0;
-        m_device->GetCopyableFootprints(&dd, 0, 1, 0, &m_rsRbFp, &m_rsRbRows, &m_rsRbRowSize, &total);
-        if (!m_rsRb || m_rsRbSize < total) {
-            D3D12_HEAP_PROPERTIES hp = {};
-            hp.Type = D3D12_HEAP_TYPE_READBACK;
-            D3D12_RESOURCE_DESC bd = {};
-            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            bd.Width = total; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
-            bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            if (m_rsRb) RetireTarget(m_rsRb);
-            m_rsRb.Reset();
-            if (SUCCEEDED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
-                                                           D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&m_rsRb))))
-                m_rsRbSize = total;
+    const bool canSkipColorCopy = !s_noSkipRedundantResolve && !wantBias && !isSplitTile &&
+        (src.lastResolveFrame == m_beginFrameBegins) &&
+        (src.draws == src.lastResolveDraws) && (src.lastResolveDestBase == rc.copyDestBase) &&
+        dst.contentGen != 0 && dst.contentGen == src.lastResolveGen &&
+        dst.valid && dst.res;
+    D3D12_RESOURCE_STATES& srcState = RtStateRef(src);
+    bool colourCopyFailed = false;
+    if (!canSkipColorCopy) {
+        D3D12_RESOURCE_BARRIER b[2] = {};
+        UINT nb = 0;
+        auto tr = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+            b[nb] = {};
+            b[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b[nb].Transition.pResource = res;
+            b[nb].Transition.StateBefore = from;
+            b[nb].Transition.StateAfter = to;
+            b[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            ++nb;
+        };
+        if (srcState != D3D12_RESOURCE_STATE_COPY_SOURCE) tr(src.res.Get(), srcState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        if (dst.state != D3D12_RESOURCE_STATE_COPY_DEST) tr(dst.res.Get(), dst.state, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (nb) (++g_dcBarriers, m_commandList)->ResourceBarrier(nb, b);
+        nb = 0;
+        const UINT rs = RenderScale();
+        if (x1 == 0 && y1 == 0 && dx == 0 && dy == 0 &&
+            static_cast<uint32_t>(x2) == src.w && static_cast<uint32_t>(y2) == src.h &&
+            dw == src.w && dh == src.h && dst.fmt == src.fmt) {
+            m_commandList->CopyResource(dst.res.Get(), src.res.Get());
+        } else {
+            D3D12_TEXTURE_COPY_LOCATION dl = {}, sl = {};
+            dl.pResource = dst.res.Get(); dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            sl.pResource = src.res.Get(); sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            const D3D12_BOX box = { static_cast<UINT>(x1) * rs, static_cast<UINT>(y1) * rs, 0, static_cast<UINT>(x2) * rs, static_cast<UINT>(y2) * rs, 1 };
+            m_commandList->CopyTextureRegion(&dl, static_cast<UINT>(dx) * rs, static_cast<UINT>(dy) * rs, 0, &sl, &box);
         }
-        if (m_rsRb && m_rsRbSize >= total) {
-            tr(dst.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            (++g_dcBarriers, m_commandList)->ResourceBarrier(nb, b);
-            nb = 0;
-            D3D12_TEXTURE_COPY_LOCATION bl = {};
-            bl.pResource = m_rsRb.Get(); bl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; bl.PlacedFootprint = m_rsRbFp;
-            D3D12_TEXTURE_COPY_LOCATION sl2 = {};
-            sl2.pResource = dst.res.Get(); sl2.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            m_commandList->CopyTextureRegion(&bl, 0, 0, 0, &sl2, nullptr);
-            tr(dst.res.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-            (++g_dcBarriers, m_commandList)->ResourceBarrier(nb, b);
-            nb = 0;
-            m_rsRbPending = true; m_rsRbBase = rc.copyDestBase; m_rsRbW = dw; m_rsRbH = dh; m_rsRbFmt = dst.fmt;
-            m_rsRbIdx = n;
+        dst.contentGen = ++m_resolveGeneration;
+
+        static const bool s_noMemoFlush = MclaEnvFlagOn("MCLA_TEMP_NO_RESOLVE_MEMO_FLUSH");
+        if (!s_noMemoFlush) ClearFrameTextures();
+
+        const bool compareScene = PixProbeCompareEnabled() && RenderScale() == 1 &&
+            m_presentedFrames >= BmpSkip() && src.base == 1024u &&
+            (rc.copyDestBase == 0x1A874000u || rc.copyDestBase == 0x1A4DC000u) &&
+            src.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT && dw == 1280u && dh == 720u &&
+            src.w >= dw && src.h >= dh && src.res->GetDesc().SampleDesc.Count == 1;
+        uint32_t compareMask = 0;
+        if (compareScene && (s_pixprobeCompareDest == 0 || rc.copyDestBase == s_pixprobeCompareDest)) {
+            const auto& points = PixProbeComparePoints();
+            for (size_t i = 0; i < points.size(); ++i) {
+                const auto [x, y] = points[i];
+                const int32_t sx = x1 + static_cast<int32_t>(x) - dx;
+                const int32_t sy = y1 + static_cast<int32_t>(y) - dy;
+                if (sx >= x1 && sx < x2 && sy >= y1 && sy < y2) compareMask |= 1u << i;
+            }
+            compareMask &= ~s_pixprobeCompareMask;
         }
+        if ((compareMask || (PixProbeEnabled() && PixProbePassMode() != PixProbePass::kPost &&
+                             s_pixprobe3d.valid && m_activeRt == &src && src.msaa == 0 &&
+                             dw >= 640u && dh >= 360u && !s_pixprobe3dRbCapturedThisFrame)) &&
+            m_frameIndex < kBufferCount) {
+            uint32_t px = 0, py = 0;
+            PixProbeXY(px, py);
+            if (px < src.w && py < src.h) {
+                D3D12_RESOURCE_DESC pxDesc = {};
+                pxDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                pxDesc.Width = 1; pxDesc.Height = 1; pxDesc.DepthOrArraySize = 1; pxDesc.MipLevels = 1;
+                pxDesc.Format = src.fmt; pxDesc.SampleDesc.Count = 1;
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT pxFp = {};
+                UINT64 pxTotal = 0;
+                m_device->GetCopyableFootprints(&pxDesc, 0, 1, 0, &pxFp, nullptr, nullptr, &pxTotal);
+                const UINT sampleCount = compareMask ? static_cast<UINT>(std::size(kPixProbeComparePoints)) : 1u;
+                const UINT64 allocBytes = (sampleCount - 1u) * kPixProbeCompareStride +
+                    std::max<UINT64>(pxTotal, kPixProbeCompareStride);
+                auto& rbBuf = m_pixprobe3dRb[m_frameIndex];
+                if (!rbBuf || rbBuf->GetDesc().Width < allocBytes) {
+                    D3D12_HEAP_PROPERTIES hpRb = {};
+                    hpRb.Type = D3D12_HEAP_TYPE_READBACK;
+                    D3D12_RESOURCE_DESC bdRb = {};
+                    bdRb.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                    bdRb.Width = allocBytes; bdRb.Height = 1; bdRb.DepthOrArraySize = 1; bdRb.MipLevels = 1;
+                    bdRb.SampleDesc.Count = 1; bdRb.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                    if (rbBuf) RetireTarget(rbBuf);
+                    rbBuf.Reset();
+                    (void)m_device->CreateCommittedResource(&hpRb, D3D12_HEAP_FLAG_NONE, &bdRb,
+                                                            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rbBuf));
+                }
+                if (rbBuf && pxTotal > 0) {
+                    D3D12_TEXTURE_COPY_LOCATION plDst = {};
+                    plDst.pResource = rbBuf.Get();
+                    plDst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                    plDst.PlacedFootprint = pxFp;
+                    D3D12_TEXTURE_COPY_LOCATION plSrc = {};
+                    plSrc.pResource = src.res.Get();
+                    plSrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    for (UINT i = 0; i < sampleCount; ++i) {
+                        if (compareMask && !(compareMask & (1u << i))) continue;
+                        const UINT sx = compareMask ? static_cast<UINT>(x1 + static_cast<int32_t>(PixProbeComparePoints()[i][0]) - dx) : px * rs;
+                        const UINT sy = compareMask ? static_cast<UINT>(y1 + static_cast<int32_t>(PixProbeComparePoints()[i][1]) - dy) : py * rs;
+                        plDst.PlacedFootprint.Offset = i * kPixProbeCompareStride;
+                        const D3D12_BOX pbox = { sx, sy, 0u, sx + 1u, sy + 1u, 1u };
+                        m_commandList->CopyTextureRegion(&plDst, 0, 0, 0, &plSrc, &pbox);
+                    }
+                    if (compareMask) {
+                        s_pixprobeCompareMask |= compareMask;
+                        s_pixprobeCompareDest = rc.copyDestBase;
+                        static bool logged = false;
+                        if (!logged) {
+                            logged = true;
+                            MCLA_LOG_INFO("PIXPROBE-COMPARE armed present={} dest={:08X} guestMsaa={} rect={},{},{},{}",
+                                          m_presentedFrames, rc.copyDestBase, src.msaa, x1, y1, x2, y2);
+                        }
+                    }
+                    m_pixprobe3dRbPending[m_frameIndex] = true;
+                    m_pixprobe3dRbFmt[m_frameIndex] = src.fmt;
+                    m_pixprobe3dRbBase[m_frameIndex] = src.base;
+                    m_pixprobe3dRbX[m_frameIndex] = px;
+                    m_pixprobe3dRbY[m_frameIndex] = py;
+                    s_pixprobe3dRbCapturedThisFrame = true;
+                    s_pixprobe3dRbSlot = m_frameIndex;
+                }
+            }
+        }
+        if (wantBias && !ApplyResolveExpBias(dst.res.Get(), dst.fmt, netBias, dx * int32_t(rs), dy * int32_t(rs), (x2 - x1) * int32_t(rs), (y2 - y1) * int32_t(rs)))
+            colourCopyFailed = true;
+
+        if (!colourCopyFailed) {
+            ++dst.resolves;
+            dst.lastWriteOrder = rc.commandOrder ? rc.commandOrder : static_cast<uint64_t>(n);
+        }
+        static const bool s_rbDiag = [] { const char* e = std::getenv("MCLA_CP_READBACK_DIAG"); const char* b = std::getenv("MCLA_SCENE_BMP"); return (e && e[0] == '1') || (b && b[0] == '1'); }();
+        static const bool s_radarRb = MclaEnvFlagOn("MCLA_TEMP_RESOLVE_RB");
+        const uint64_t rbCount = (isSplitTile && tileComplete && dst.resolves >= 2) ? (dst.resolves / 2) : dst.resolves;
+        const bool sample = !colourCopyFailed && s_rbDiag && RenderScale() == 1 && tileComplete && !m_rsRbPending && !dst.isDepth && (rbCount == 1 || rbCount == 40 || (rbCount % 600) == 0 || ((rc.copyDestBase == 0x194EC000u || rc.copyDestBase == 0x1E098000u || (dst.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT && dw == 1280 && dh == 720)) && (rbCount % 25) == 0) || (rc.copyDestBase == 0x1E115000u && (rbCount % 10) == 0) || (s_radarRb && ((dw == 220 && dh == 220) || (dw == 128 && dh == 128 && (dst.resolves % 20) == 1)))) && (dw >= 128 || rc.copyDestBase == 0x1E115000u);
+        if (sample) {
+            D3D12_RESOURCE_DESC dd = dst.res->GetDesc();
+            UINT64 total = 0;
+            m_device->GetCopyableFootprints(&dd, 0, 1, 0, &m_rsRbFp, &m_rsRbRows, &m_rsRbRowSize, &total);
+            if (!m_rsRb || m_rsRbSize < total) {
+                D3D12_HEAP_PROPERTIES hp = {};
+                hp.Type = D3D12_HEAP_TYPE_READBACK;
+                D3D12_RESOURCE_DESC bd = {};
+                bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                bd.Width = total; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
+                bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if (m_rsRb) RetireTarget(m_rsRb);
+                m_rsRb.Reset();
+                if (SUCCEEDED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&m_rsRb))))
+                    m_rsRbSize = total;
+            }
+            if (m_rsRb && m_rsRbSize >= total) {
+                tr(dst.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                (++g_dcBarriers, m_commandList)->ResourceBarrier(nb, b);
+                nb = 0;
+                D3D12_TEXTURE_COPY_LOCATION bl = {};
+                bl.pResource = m_rsRb.Get(); bl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; bl.PlacedFootprint = m_rsRbFp;
+                D3D12_TEXTURE_COPY_LOCATION sl2 = {};
+                sl2.pResource = dst.res.Get(); sl2.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                m_commandList->CopyTextureRegion(&bl, 0, 0, 0, &sl2, nullptr);
+                tr(dst.res.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+                (++g_dcBarriers, m_commandList)->ResourceBarrier(nb, b);
+                nb = 0;
+                m_rsRbPending = true; m_rsRbBase = rc.copyDestBase; m_rsRbW = dw; m_rsRbH = dh; m_rsRbFmt = dst.fmt;
+                m_rsRbIdx = n;
+            }
+        }
+
+        tr(dst.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        tr(src.res.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        (++g_dcBarriers, m_commandList)->ResourceBarrier(nb, b);
+        dst.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        srcState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (!colourCopyFailed && !m_resMipOwner.empty() && !ResolvedMipsDisabled()) {
+            const auto ow = m_resMipOwner.find(rc.copyDestBase);
+            if (ow != m_resMipOwner.end()) {
+                const auto pc = m_resMips.find(static_cast<uint32_t>(ow->second >> 8));
+                const uint32_t lv = static_cast<uint32_t>(ow->second & 0xFFu);
+                if (pc != m_resMips.end() && pc->second.created && lv < pc->second.levels && pc->second.base[lv] == rc.copyDestBase) {
+                    static const bool s_noStaleMipFix = MclaEnvFlagOn("MCLA_NO_STALE_MIP_FIX");
+                    bool stale = false;
+                    if (!s_noStaleMipFix && pc->second.tex.res && dst.res) {
+                        const D3D12_RESOURCE_DESC cd = pc->second.tex.res->GetDesc(), sd = dst.res->GetDesc();
+                        stale = sd.Format != cd.Format || sd.Width != std::max<UINT64>(1, cd.Width >> lv) ||
+                                sd.Height != std::max<UINT>(1u, cd.Height >> lv);
+                    }
+                    if (stale) {
+                        InvalidateResMipLevel(pc->second, lv);
+                        static std::atomic<uint32_t> s_stale{0};
+                        const uint32_t sn = s_stale.fetch_add(1) + 1;
+                        if (sn <= 8 || (sn % 1000) == 0)
+                            MCLA_LOG_ERROR("RESOLVED-MIPS-STALE #{} parent={:08X} level={} dest={:08X} {}x{}: chain kept for the sampler to rebuild, resolve not refused",
+                                           sn, pc->first, lv, rc.copyDestBase, dw, dh);
+                    } else if (!ResolvedMipsCopyLevel(pc->second, lv, dst, m_commandList.Get(), rc.commandOrder)) {
+                        InvalidateResMipLevel(pc->second, lv);
+                        if (dst.contentGen != 0 && dst.contentGen <= m_submittedResolveGeneration) {
+                            m_resolvedLastColour[rc.copyDestBase] = colourKey;
+                            dst.valid = true;
+                            BumpRtPassEpoch();
+                        }
+                        return refuse("mip-barrier-failed");
+                    }
+                }
+            }
+        }
+        if (!colourCopyFailed) {
+            src.lastResolveFrame = m_beginFrameBegins;
+            src.lastResolveDraws = src.draws;
+            src.lastResolveDestBase = rc.copyDestBase;
+            src.lastResolveGen = isSplitTile || wantBias ? 0 : dst.contentGen;
+        }
+    } else {
+        ++dst.resolves;
     }
-    // Leave the destination readable by shaders (phase 3) and the source as a render target.
-    tr(dst.res.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    tr(src.res.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    (++g_dcBarriers, m_commandList)->ResourceBarrier(nb, b);
-    dst.state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-    srcState = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    if (!m_resMipOwner.empty() && !ResolvedMipsDisabled()) {  // MD-09: refresh this level inside its parent's mipped texture
-        const auto ow = m_resMipOwner.find(rc.copyDestBase);
-        if (ow != m_resMipOwner.end()) {
-            const auto pc = m_resMips.find(static_cast<uint32_t>(ow->second >> 8));
-            const uint32_t lv = static_cast<uint32_t>(ow->second & 0xFFu);
-            if (pc != m_resMips.end() && pc->second.created && lv < pc->second.levels && pc->second.base[lv] == rc.copyDestBase)
-                ResolvedMipsCopyLevel(pc->second, lv, dst, m_commandList.Get());
-        }
-    }
-    // Clear-after-copy (flags 0x100 colour, 0x200 depth): the guest clears what it just resolved.
+    const UINT rs = RenderScale();
+
     if (rc.flags & 0x100u) {
+        src.lastResolveDraws = UINT64_MAX;
         float col[4] = {0.f, 0.f, 0.f, 0.f};
-        // shortcut: only 8_8_8_8 clear values are decoded (R = low byte); other Xenos
-        // formats (2_10_10_10_FLOAT, 16_16_16_16_FLOAT packed) clear to 0 -- decode when a
-        // visible mismatch is measured.
+
         const uint32_t guestFmt = (rc.colorInfo >> 16) & 0xFu;
-        static const bool s_no7e3Clear = [] { const char* e = std::getenv("MCLA_NO_7E3_CLEAR"); return e && e[0] == '1'; }();
+        static const bool s_no7e3Clear = MclaEnvFlagOn("MCLA_NO_7E3_CLEAR");
         if (static_cast<DXGI_FORMAT>(dxgiRaw) == DXGI_FORMAT_R8G8B8A8_UNORM)
             for (int i = 0; i < 4; ++i) col[i] = static_cast<float>((rc.colorClear[0] >> (8 * i)) & 0xFFu) / 255.0f;
         else if (!s_no7e3Clear && (guestFmt == 3u || guestFmt == 12u)) {
-            // MD-23: k_2_10_10_10_FLOAT(_AS_16_16_16_16) clear = packed 7e3 RGB + 2-bit A (xenia d3d12_render_target_cache.cc:5317-5324).
-            // 7e3 -> f32 per the DXBC path (dxbc_shader_translator_om.cc:3136-3140: mantissa at bit 16); xenos.cc:123 `<<3` disagrees.
+
             auto f7e3 = [](uint32_t v) -> float {
                 v &= 0x3FFu;
                 if (!v) return 0.0f;
@@ -11604,7 +12297,7 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
             const uint32_t c7 = s_c7.fetch_add(1) + 1;
             if (c7 <= 4 || (c7 % 2000) == 0)
                 MCLA_LOG_INFO("RESOLVE-CLEAR-7E3 #{} fmt={} clr={:08X} -> ({:.4f},{:.4f},{:.4f},{:.3f})", c7, guestFmt, rc.colorClear[0], col[0], col[1], col[2], col[3]);
-        } else if (rc.colorClear[0] | rc.colorClear[1]) {  // MD-23 census (log-only): non-zero clear on a format that is NOT decoded (cleared to 0)
+        } else if (rc.colorClear[0] | rc.colorClear[1]) {
             static std::atomic<uint32_t> s_cn{0};
             const uint32_t cn = s_cn.fetch_add(1) + 1;
             if (cn <= 8 || (cn % 500) == 0)
@@ -11612,12 +12305,16 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
         }
         const D3D12_RECT cr = { x1 * LONG(rs), y1 * LONG(rs), x2 * LONG(rs), y2 * LONG(rs) };
         m_commandList->ClearRenderTargetView(src.rtv, col, 1, &cr);
+        if (g_f9State.load(std::memory_order_relaxed) == 2)
+            F9NoteColorClear(true, src.base, static_cast<uint64_t>(m_cachePipelineDraws), rc.commandOrder, rc.seq,
+                             src.w, src.h, &cr, 1u, col);
     }
     if (rc.flags & 0x200u) {
         const uint64_t dkey = (1ull << 62) | (uint64_t(rc.depthInfo & 0x7FFu) << 32) | (uint64_t(pitch) << 16) |
                               ((rc.depthInfo >> 16) & 1u);
         auto di = m_dsCache.find(dkey);
         if (di != m_dsCache.end() && di->second.res) {
+            di->second.lastResolveDraws = UINT64_MAX;
             const float rawZ = GuestDepthClearToFloat(rc.depthClear, rc.depthInfo);
             if (StdZShadowFixEnabled()) {
                 di->second.hasPendingClear = true;
@@ -11640,7 +12337,7 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
         }
     }
     if (src.base == 1024 && m_edWorld0 == 0) m_edWorld0 = m_presentedFrames;
-    if (src.base == 1024) {  // TEMP-RT-RESOLVE-ORDER
+    if (src.base == 1024) {
         static std::atomic<uint32_t> s_ro{0};
         const uint32_t q = s_ro.fetch_add(1) + 1;
         if (q <= 40 || (q % 100) == 0)
@@ -11648,29 +12345,63 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
                           q, m_beginFrameBegins, src.lastClearList, src.drawsSinceClear, src.draws, rc.flags, rc.copyDestBase);
         src.drawsSinceClear = 0;
     }
+    if (colourCopyFailed) {
+        dst.valid = false;
+        AdvanceSrvTableEpoch();
+        BumpRtPassEpoch();
+        passScope.End();
+        return refuse("exp-bias-pass-failed");
+    }
+    m_resolvedLastColour[rc.copyDestBase] = colourKey;
     dst.valid = true;
     ++m_rtResolvesExec;
-    // Front-buffer class resolve (full 1280x720 colour) feeds the present.
+
     if (dw >= 1280 && dh >= 720) m_presentRt = &src;
+    if (dw >= 1280u && dh >= 720u) {
+        static std::atomic<uint32_t> s_bigResolve{0};
+        const uint32_t bn = s_bigResolve.fetch_add(1, std::memory_order_relaxed) + 1u;
+        if (bn <= 4000u)
+            MCLA_LOG_WARN("P0-BIG-RESOLVE #{} src(base={} {}x{}) rect=({},{},{},{}) -> dest={:08X} {}x{} at ({},{}) skip={} split={} flags={:X}",
+                          bn, src.base, src.w, src.h, x1, y1, x2, y2, rc.copyDestBase, dw, dh, dx, dy,
+                          canSkipColorCopy ? 1 : 0, isSplitTile ? 1 : 0, rc.flags);
+    }
     if (n <= 24 || (n % 1000) == 0)
         MCLA_LOG_WARN("TEMP-RESOLVE #{} src(base={} pitch={} msaa={} fmt={} {}x{}) rect=({},{},{},{}) -> dest={:08X} {}x{} at ({},{}) destInfo={:08X} copyCtl={:08X} flags={:X} execTotal={}",
                       n, src.base, pitch, msaa, dxgiRaw, src.w, src.h, x1, y1, x2, y2, rc.copyDestBase, dw, dh, dx, dy,
                       rc.copyDestInfo, rc.copyControl, rc.flags, m_rtResolvesExec);
-    if (g_f9State.load(std::memory_order_relaxed) == 2 && g_f9Draws.size() < 20000u) {  // F9: list resolves in submission order too (prim=0xFF)
+    if (g_f9State.load(std::memory_order_relaxed) == 2 && g_f9Draws.size() < 20000u) {
         F9Draw d;
         d.seq = static_cast<uint64_t>(m_cachePipelineDraws); d.prim = 0xFFu; d.rtBase = src.base; d.rtW = src.w; d.rtH = src.h;
+        d.commandOrder = rc.commandOrder;
+        d.guestRt = true;
         d.tex = fmt::format("\n      RESOLVE src(base={:X} fmt={} msaa={}) rect=({},{},{},{}) -> dest={:08X} {}x{} destInfo={:08X} expBias={} flags={:X}",
                             src.base, dxgiRaw, msaa, x1, y1, x2, y2, rc.copyDestBase, dw, dh, rc.copyDestInfo,
                             int32_t(rc.copyDestInfo << 10) >> 26, rc.flags);
         g_f9Draws.push_back(std::move(d));
     }
-    BumpRtPassEpoch();
+    if (!canSkipColorCopy || colorHasClears) BumpRtPassEpoch();
+    passScope.End();
 
-    // Wave 2 §2: Targeted resolve-to-guest readback rules (no stall on non-matching resolves).
-    static const bool s_noResolveReadback = [] {
-        const char* e = std::getenv("MCLA_NO_RESOLVE_READBACK");
-        return e && e[0] == '1';
-    }();
+    static const bool s_noResolveReadback = MclaEnvFlagOn("MCLA_NO_RESOLVE_READBACK");
+    static const bool s_vinylL0Trace = MclaEnvFlagOn("MCLA_VINYL_L0_TRACE");
+    const uint32_t destFmt = (rc.copyDestInfo >> 7) & 0x3Fu;
+    static std::atomic<uint32_t> s_vinylL0Samples{0};
+    const bool traceVinylL0 = s_vinylL0Trace && dw == 1024u && dh == 1024u && destFmt == 6u &&
+                              s_vinylL0Samples.fetch_add(1, std::memory_order_relaxed) < 32u;
+    uint32_t l0BytesWritten = 0;
+    if (traceVinylL0) {
+        MCLA_LOG_ERROR("VINYL-L0-GATE seq={} ticket={} dest={:08X} rect={},{},{},{} point={},{} complete={} depth={} readback={}",
+                       rc.seq, rc.rbTicket, rc.copyDestBase, x1, y1, x2, y2, dx, dy, tileComplete,
+                       dst.isDepth, !s_noResolveReadback && mcla::native::VinylReadbackOn());
+    }
+    {
+        static const bool s_vt = std::getenv("MCLA_TEMP_VINYL_TRACE") != nullptr;
+        static std::atomic<uint32_t> s_vrb{0};
+        if (s_vt && dw == 512u && dh == 512u && ((rc.copyDestInfo >> 7) & 0x3Fu) == 6u && s_vrb.fetch_add(1) < 30)
+            MCLA_LOG_ERROR("VINYL-RBGATE dest={:08X} tile={} destFmt={} depth={} dx={} dy={} rect={},{},{},{} list={}",
+                           rc.copyDestBase, tileComplete ? 1 : 0, (rc.copyDestInfo >> 7) & 0x3Fu, dst.isDepth ? 1 : 0,
+                           dx, dy, x1, y1, x2, y2, m_beginFrameBegins);
+    }
     if (!s_noResolveReadback && tileComplete && !dst.isDepth && m_device && m_commandList && m_commandQueue && m_fence) {
         struct ResolveReadbackRule {
             const char* name;
@@ -11681,18 +12412,25 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
             uint32_t xenosFmt;
             DXGI_FORMAT dxgiFmt;
             uint32_t bpp;
+            bool relToVinylBase;
         };
         static constexpr ResolveReadbackRule kResolveReadbackRules[] = {
-            { "vinyl-readback",  0x051A0000u, 0x051F7FFFu, 512u, 512u,  6u, DXGI_FORMAT_R8G8B8A8_UNORM, 4u },
-            { "rain-vs11aad997", 0x0561F000u, 0x0563FFFFu, 128u, 128u, 37u, DXGI_FORMAT_R32G32_FLOAT,   8u },
+            { "vinyl-base",      0x00000000u, 0xFFFFFFFFu, 512u, 512u,  6u, DXGI_FORMAT_R8G8B8A8_UNORM, 4u, false },
+            { "vinyl-mips",      0x00100000u, 0x00157FFFu,   0u,   0u,  6u, DXGI_FORMAT_R8G8B8A8_UNORM, 4u, true },
+            { "vinyl-l0",        0x00000000u, 0xFFFFFFFFu, 1024u, 1024u, 6u, DXGI_FORMAT_R8G8B8A8_UNORM, 4u, false },
+            { "rain-vs11aad997", 0x0561F000u, 0x0563FFFFu, 128u, 128u, 37u, DXGI_FORMAT_R32G32_FLOAT,   8u, false },
         };
-        const uint32_t destFmt = (rc.copyDestInfo >> 7) & 0x3Fu;
+        static uint32_t s_vinylBase = 0;
+        static const bool s_vinylRb = mcla::native::VinylReadbackOn();
         const uint32_t destEndian = rc.copyDestInfo & 0x7u;
         for (const auto& rule : kResolveReadbackRules) {
-            if (rc.copyDestBase < rule.baseMin || rc.copyDestBase > rule.baseMax ||
-                dw != rule.w || dh != rule.h || destFmt != rule.xenosFmt) {
+            const uint32_t key = rule.relToVinylBase ? rc.copyDestBase - s_vinylBase : rc.copyDestBase;
+            if ((!s_vinylRb && rule.xenosFmt == 6u) || (rule.relToVinylBase && s_vinylBase == 0u) || key < rule.baseMin || key > rule.baseMax ||
+                (rule.w && dw != rule.w) || (rule.h && dh != rule.h) || destFmt != rule.xenosFmt) {
                 continue;
             }
+            if (&rule == &kResolveReadbackRules[0]) s_vinylBase = rc.copyDestBase;
+            const auto rbT0 = std::chrono::steady_clock::now();
             ID3D12Resource* src1xRes = dst.res.Get();
             bool converted = false;
             if (RenderScale() != 1u || dst.fmt != rule.dxgiFmt) {
@@ -11822,14 +12560,17 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
                         if (SUCCEEDED(m_commandQueue->Signal(m_fence.Get(), m_currentFenceValue))) {
                             if (m_fence->GetCompletedValue() < m_currentFenceValue && m_fenceEvent) {
                                 m_fence->SetEventOnCompletion(m_currentFenceValue, m_fenceEvent);
-                                LARGE_INTEGER w0, w1, wf;  // MD-30 census (log-only): how often / how long this sync wait blocks
+                                LARGE_INTEGER w0, w1, wf;
                                 QueryPerformanceCounter(&w0);
                                 WaitForSingleObject(m_fenceEvent, INFINITE);
                                 QueryPerformanceCounter(&w1); QueryPerformanceFrequency(&wf);
                                 static std::atomic<uint32_t> s_rw{0};
+                                static std::atomic<uint64_t> s_rwUs{0};
+                                const uint64_t us = static_cast<uint64_t>((w1.QuadPart - w0.QuadPart) * 1000000 / wf.QuadPart);
+                                const uint64_t totUs = s_rwUs.fetch_add(us) + us;
                                 const uint32_t rwn = s_rw.fetch_add(1) + 1;
                                 if (rwn <= 4 || (rwn % 200) == 0)
-                                    MCLA_LOG_WARN("RESOLVE-RB-WAIT #{} rule={} base={:08X} waited_us={}", rwn, rule.name, rc.copyDestBase, (w1.QuadPart - w0.QuadPart) * 1000000 / wf.QuadPart);
+                                    MCLA_LOG_WARN("RESOLVE-RB-WAIT #{} rule={} base={:08X} waited_us={} total_us={}", rwn, rule.name, rc.copyDestBase, us, totUs);
                             }
                             if (m_currentFenceValue > m_fenceCompletedLB) m_fenceCompletedLB = m_currentFenceValue;
                             void* mapped = nullptr;
@@ -11845,6 +12586,23 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
                                 }
                                 const D3D12_RANGE wr = { 0, 0 };
                                 m_resolveRbBuf->Unmap(0, &wr);
+                                {
+                                    static const bool s_vt = std::getenv("MCLA_TEMP_VINYL_TRACE") != nullptr;
+                                    static std::atomic<uint32_t> s_vs{0};
+                                    if (s_vt && dw == 512u && dh == 512u && s_vs.fetch_add(1) < 40) {
+                                        uint32_t nz[4] = {}, mx[4] = {};
+                                        uint64_t sum[4] = {};
+                                        for (size_t i = 0; i + 3 < linear.size(); i += 4)
+                                            for (int c = 0; c < 4; ++c) {
+                                                const uint8_t v = linear[i + c];
+                                                nz[c] += v != 0; sum[c] += v; mx[c] = std::max<uint32_t>(mx[c], v);
+                                            }
+                                        const double px = static_cast<double>(linear.size() / 4);
+                                        MCLA_LOG_ERROR("VINYL-STATS dest={:08X} nz={}/{}/{}/{} max={}/{}/{}/{} mean={:.1f}/{:.1f}/{:.1f}/{:.1f}",
+                                                       rc.copyDestBase, nz[0], nz[1], nz[2], nz[3], mx[0], mx[1], mx[2], mx[3],
+                                                       sum[0] / px, sum[1] / px, sum[2] / px, sum[3] / px);
+                                    }
+                                }
 
                                 if (destEndian >= 1u && destEndian <= 3u) {
                                     ConvertTextureEndianness(destEndian, linear.data(),
@@ -11873,11 +12631,13 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
                                     const uint32_t guestVa = 0xA0000000u + rc.copyDestBase;
                                     auto& gmem = GetActiveGuestMemoryView();
                                     if (gmem.WriteBytes(guestVa, tiled.data(), maxEnd)) {
+                                        if (traceVinylL0) l0BytesWritten = maxEnd;
                                         static std::atomic<uint64_t> s_rbWrites{0};
                                         const uint64_t rw = s_rbWrites.fetch_add(1, std::memory_order_relaxed) + 1;
-                                        if (rw <= 8 || (rw % 200) == 0) {
-                                            MCLA_LOG_INFO("RESOLVE-READBACK #{} rule={} dest={:08X} va={:08X} {}x{} fmt={} endian={} bytes={}",
-                                                          rw, rule.name, rc.copyDestBase, guestVa, dw, dh, destFmt, destEndian, maxEnd);
+                                        if (rw <= 64 || (rw % 200) == 0) {
+                                            MCLA_LOG_ERROR("RESOLVE-READBACK #{} rule={} dest={:08X} va={:08X} {}x{} at ({},{}) fmt={} endian={} bytes={} scale={} src(base={} {}x{} fmt={} draws={} sinceClear={}) rect=({},{},{},{}) skip={} clears={}",
+                                                          rw, rule.name, rc.copyDestBase, guestVa, dw, dh, dx, dy, destFmt, destEndian, maxEnd, RenderScale(),
+                                                          src.base, src.w, src.h, static_cast<int>(src.fmt), src.draws, src.drawsSinceClear, x1, y1, x2, y2, canSkipColorCopy ? 1 : 0, colorHasClears ? 1 : 0);
                                         }
                                     }
                                 }
@@ -11886,8 +12646,21 @@ bool D3D12Backend::ExecuteGuestResolve(const native::ResolveCommand& rc) {
                     }
                 }
             }
+            if (rule.xenosFmt == 6u) {
+                static std::atomic<uint32_t> s_rbn{0};
+                static std::atomic<uint64_t> s_rbUs{0};
+                const uint64_t us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - rbT0).count());
+                const uint64_t tot = s_rbUs.fetch_add(us) + us;
+                const uint32_t k = s_rbn.fetch_add(1) + 1;
+                if (k <= 4 || (k % 100) == 0)
+                    MCLA_LOG_INFO("VINYL-RB-COST #{} rule={} {}x{} us={} total_us={}", k, rule.name, dw, dh, us, tot);
+            }
             break;
         }
+    }
+    if (traceVinylL0) {
+        MCLA_LOG_ERROR("VINYL-L0-WRITE seq={} ticket={} dest={:08X} bytes={}",
+                       rc.seq, rc.rbTicket, rc.copyDestBase, l0BytesWritten);
     }
     return true;
 }
@@ -11993,10 +12766,7 @@ bool D3D12Backend::EnsureOcclusionQueryResources() {
 }
 
 static bool OccCloseFixEnabled() {
-    static const bool s_on = [] {
-        const char* e = std::getenv("MCLA_NO_OCC_CLOSE_FIX");
-        return !(e && e[0] == '1');
-    }();
+    static const bool s_on = !MclaEnvFlagOn("MCLA_NO_OCC_CLOSE_FIX");
     return s_on;
 }
 
@@ -12070,7 +12840,7 @@ bool D3D12Backend::ExecuteQueryOp(const QueryOpCommand& qc) {
         if (it == m_activeOccSlots.end()) return false;
         const uint32_t slot = it->second;
         m_activeOccSlots.erase(it);
-        {   // MD-12 census (log-only): how many draws did the guest bracket between Begin and End?
+        {
             const auto bd = g_occBeginDraws.find(qc.queryVa);
             const uint64_t between = bd == g_occBeginDraws.end() ? ~0ull : g_occDrawMono.load(std::memory_order_relaxed) - bd->second;
             static std::atomic<uint32_t> s_ob{0};
@@ -12111,7 +12881,7 @@ void D3D12Backend::PollPendingOcclusionQueries() {
             LONG* p16 = reinterpret_cast<LONG*>(ptr + 16);
             const LONG expectedBe = static_cast<LONG>(bswap32(0xFFFFFEEDu));
             const LONG replacementBe = static_cast<LONG>(bswap32(zpass));
-            {   // MD-12 census (log-only): xe_gpu_depth_sample_counts (.research/xenia/src/xenia/gpu/xenos.h:1525-1540): Total_A=+0, ZPass_A=+16, ZPass_B=+20
+            {
                 static std::atomic<uint32_t> s_zr{0};
                 const uint32_t zn = s_zr.fetch_add(1) + 1;
                 if (zn <= 8 || (zn % 2000) == 0) {
@@ -12132,11 +12902,6 @@ void D3D12Backend::PollPendingOcclusionQueries() {
     m_pendingOccQueries.resize(writeIdx);
 }
 
-// Guest D3DDevice_Clear/ClearF, executed in queue order. Only targets the draws already created are cleared
-// (a never-drawn RT has nothing stale to wipe; the placeholder auto-clear covers its first draw).
-// A FULL-target clear marks lastClearList so the per-list placeholder auto-clear does not wipe it again;
-// partial-rect clears do not (the placeholder still runs for the rest). Colour: RT0 only.
-// shortcut: rects are host pixels 1:1 with guest pixels (no MSAA scale); MRT1-3 colour clears ignored.
 void D3D12Backend::ExecuteGuestClear(const native::ClearCommand& cc) {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
     if (!m_initialized || !m_device) return;
@@ -12173,13 +12938,13 @@ void D3D12Backend::ExecuteGuestClear(const native::ClearCommand& cc) {
         for (uint32_t i = 0; i < cc.nRects && i < 8; ++i) {
             const LONG x1 = std::clamp<LONG>(cc.rect[i][0], 0, LONG(w)), y1 = std::clamp<LONG>(cc.rect[i][1], 0, LONG(h));
             const LONG x2 = std::clamp<LONG>(cc.rect[i][2], 0, LONG(w)), y2 = std::clamp<LONG>(cc.rect[i][3], 0, LONG(h));
-            if (x2 > x1 && y2 > y1) out[n++] = { x1 * rs, y1 * rs, x2 * rs, y2 * rs };  // guest -> host pixels
+            if (x2 > x1 && y2 > y1) out[n++] = { x1 * rs, y1 * rs, x2 * rs, y2 * rs };
         }
         return n;
     };
     auto full = [&](uint32_t w, uint32_t h, UINT n, const D3D12_RECT* r) {
         if (cc.nRects == 0) return true;
-        for (UINT i = 0; i < n; ++i) if (r[i].left <= 0 && r[i].top <= 0 && r[i].right >= LONG(w) * rs && r[i].bottom >= LONG(h) * rs) return true;  // r[] is host pixels
+        for (UINT i = 0; i < n; ++i) if (r[i].left <= 0 && r[i].top <= 0 && r[i].right >= LONG(w) * rs && r[i].bottom >= LONG(h) * rs) return true;
         return false;
     };
     D3D12_RECT rr[8];
@@ -12198,8 +12963,12 @@ void D3D12Backend::ExecuteGuestClear(const native::ClearCommand& cc) {
                 st = D3D12_RESOURCE_STATE_RENDER_TARGET;
             }
             m_commandList->ClearRenderTargetView(rt->rtv, cc.color, cc.nRects ? n : 0, cc.nRects ? rr : nullptr);
+            if (g_f9State.load(std::memory_order_relaxed) == 2)
+                F9NoteColorClear(false, cc.colorInfo & 0x7FFu, static_cast<uint64_t>(m_cachePipelineDraws), 0u, cc.seq,
+                                 rt->w, rt->h, cc.nRects ? rr : nullptr, cc.nRects ? n : 0u, cc.color);
             if (full(rt->w, rt->h, n, rr)) rt->lastClearList = m_beginFrameBegins;
             rt->drawsSinceClear = 0;
+            rt->lastResolveDraws = UINT64_MAX;
             if (rt->w == 220 && rt->h == 220) s_radar.fetch_add(1);
             if ((cc.colorInfo & 0x7FFu) == 168) s_base168.fetch_add(1);
         }
@@ -12214,6 +12983,7 @@ void D3D12Backend::ExecuteGuestClear(const native::ClearCommand& cc) {
             ds->pendingClearStencil = static_cast<UINT8>(cc.stencil & 0xFFu);
             ds->pendingClearFlags = f;
             ds->lastClearList = m_beginFrameBegins;
+            ds->lastResolveDraws = UINT64_MAX;
             if ((cc.depthInfo & 0x7FFu) == 0) s_depth0.fetch_add(1);
         } else if (cc.nRects == 0 || n) {
             if (StdZShadowFixEnabled() && ds->hasPendingClear) {
@@ -12227,8 +12997,11 @@ void D3D12Backend::ExecuteGuestClear(const native::ClearCommand& cc) {
             const float cz = (StdZShadowFixEnabled() && !ds->isMirrored) ? cc.z : MirrorDepth(cc.z);
             m_commandList->ClearDepthStencilView(ds->dsv, f, cz, static_cast<UINT8>(cc.stencil & 0xFFu),
                                                  cc.nRects ? n : 0, cc.nRects ? rr : nullptr);
-            // placeholder auto-clear is depth+stencil together: only skip it when both were cleared
-            if ((cc.flags & 0x30u) == 0x30u && full(ds->w, ds->h, n, rr)) ds->lastClearList = m_beginFrameBegins;
+
+            if ((cc.flags & 0x30u) == 0x30u && full(ds->w, ds->h, n, rr)) {
+                ds->lastClearList = m_beginFrameBegins;
+                ds->lastResolveDraws = UINT64_MAX;
+            }
             if ((cc.depthInfo & 0x7FFu) == 0) s_depth0.fetch_add(1);
         }
     }
@@ -12241,32 +13014,6 @@ void D3D12Backend::ExecuteGuestClear(const native::ClearCommand& cc) {
                        e, seen, s_noTarget.load(), s_radar.load(), s_base168.load(), s_depth0.load(), cc.flags,
                        rt ? rt->w : 0, rt ? rt->h : 0, cc.colorInfo & 0x7FFu, ds ? ds->w : 0, ds ? ds->h : 0, cc.nRects,
                        cc.z, cc.color[0], cc.color[1], cc.color[2], cc.color[3]);
-}
-
-// TEMP-PROBE: queue a full-texture readback recorded in the open list; FlushTexProbes writes BMPs after the fence.
-void D3D12Backend::QueueTexProbe(ID3D12Resource* res, D3D12_RESOURCE_STATES cur, D3D12_RESOURCE_STATES back, const char* name) {
-    if (!res || !m_device || m_texProbes.size() >= 48) return;
-    TexProbe tp = {};
-    const D3D12_RESOURCE_DESC dd = res->GetDesc();
-    UINT64 total = 0;
-    m_device->GetCopyableFootprints(&dd, 0, 1, 0, &tp.fp, nullptr, nullptr, &total);
-    D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK;
-    D3D12_RESOURCE_DESC bd = {};
-    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = total; bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
-    bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    if (FAILED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&tp.rb)))) return;
-    D3D12_RESOURCE_BARRIER b = {};
-    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION; b.Transition.pResource = res;
-    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    if (cur != D3D12_RESOURCE_STATE_COPY_SOURCE) { b.Transition.StateBefore = cur; b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE; (++g_dcBarriers, m_commandList)->ResourceBarrier(1, &b); }
-    D3D12_TEXTURE_COPY_LOCATION dl = {}, sl = {};
-    dl.pResource = tp.rb.Get(); dl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dl.PlacedFootprint = tp.fp;
-    sl.pResource = res; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    m_commandList->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
-    if (back != D3D12_RESOURCE_STATE_COPY_SOURCE) { b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE; b.Transition.StateAfter = back; (++g_dcBarriers, m_commandList)->ResourceBarrier(1, &b); }
-    tp.w = static_cast<uint32_t>(dd.Width); tp.h = dd.Height; tp.fmt = dd.Format;
-    snprintf(tp.name, sizeof tp.name, "%s", name);
-    m_texProbes.push_back(std::move(tp));
 }
 
 void D3D12Backend::FlushTexProbes() {
@@ -12354,31 +13101,6 @@ void D3D12Backend::ReportDrawReadback() {
     if (!m_readbackBuffer || !m_device) return;
     ++m_drawReadbackCompletions;
 
-    // PresentOwnedFrame signalled m_fence after executing the list this copy is
-    // in, so waiting on that value is what makes the Map below safe. This is a
-    // CPU/GPU sync point and the reason the readback is bounded.
-    //
-    // F-728: THIS WAIT USED TO INDEX THE WRONG SLOT, AND IT IS NOW FIXED. It
-    // read
-    //   const uint64_t target = m_fenceValues[m_frameIndex];
-    // but PresentOwnedFrame writes that slot (below, at the Signal) and then
-    // IMMEDIATELY advances the index, and this function is called after
-    // PresentOwnedFrame has returned. So the slot named belonged to a frame up
-    // to two presents old, its value was <= the value just signalled, and
-    // GetCompletedValue() had already passed it -- the wait was skipped and the
-    // Map could run before the copy. kBufferCount is 3 (d3d12_backend.h:34).
-    //
-    // It was never merely theoretical. The F-728 harness measured the shipped
-    // arithmetic on a real device: target=0 completed=1 waited=0, and the probe
-    // returned the readback buffer's previous contents while the census, run
-    // milliseconds later over the same Map, returned the copy's output. That is
-    // the shape of build/w705.log row #1, whose probe read (0,0,0,0) beside a
-    // census reporting nonBlack=921600/921600.
-    //
-    // The target is now the value captured at the Signal itself
-    // (s_lastSignalledFenceValue). The two values are appended to the row so
-    // that whether the wait was needed, and whether it was taken, is a
-    // measurement on the next soak rather than a reading of this comment.
     const uint64_t fenceTarget = s_lastSignalledFenceValue;
     const uint64_t fenceCompletedAtEntry =
         m_fence ? m_fence->GetCompletedValue() : 0;
@@ -12386,12 +13108,7 @@ void D3D12Backend::ReportDrawReadback() {
     bool fenceWaitTimedOut = false;
     if (m_fence && fenceCompletedAtEntry < fenceTarget) {
         m_fence->SetEventOnCompletion(fenceTarget, m_fenceEvent);
-        // F-XXX (2026-10-27): CHECK THE WAIT. The timeout return was ignored,
-        // so a timed-out wait still fell through to Map -- the readback buffer
-        // could be read before the copy completed, and a zero sample could be
-        // an uncompleted copy rather than a rendered black pixel. A timed-out
-        // wait is recorded on the row and the Map is skipped: an unmeasured
-        // sample is honest, a fabricated zero is not.
+
         fenceWaited = true;
         if (WaitForSingleObject(m_fenceEvent, 2000) != WAIT_OBJECT_0 ||
             m_fence->GetCompletedValue() < fenceTarget) {
@@ -12429,9 +13146,6 @@ void D3D12Backend::ReportDrawReadback() {
     const uint8_t* base = static_cast<const uint8_t*>(mapped) + m_readbackFootprint.Offset;
     const uint32_t pitch = static_cast<uint32_t>(m_readbackRowPitch);
 
-    // Probe 0 is the viewport centre. It is inside a full-screen guest draw and
-    // outside a small one, which is why the value is reported with its coordinates
-    // and never as "the colour of the frame".
     const uint32_t px = m_width / 2u;
     const uint32_t py = m_height / 2u;
     const size_t probeOffset =
@@ -12439,134 +13153,14 @@ void D3D12Backend::ReportDrawReadback() {
     const uint8_t* p = base + probeOffset;
     const uint8_t preR = p[0], preG = p[1], preB = p[2], preA = p[3];
 
-    // ---------------------------------------------------------------------
-    // F-728: THE ROW USED TO CONTRADICT ITSELF, AND IT WAS NOT THE VALUES.
-    // build/w705.log line 7972 reads
-    //   rgba=(0,0,0,0) at (640,360) ... nonBlack=921600/921600 (100.0000%) maxChannel=13
-    // A surface cannot be wholly non-black and hold a fully black pixel at the
-    // probe point, so one of the two numbers was not describing the surface the
-    // other described. It was not a plumbing split: every one of the five
-    // fields is computed from the single `base` above, and there is no call
-    // between the probe and the loop. It was TIME. The four probe bytes were
-    // four loads at the line this comment replaces, and the census -- ~3.5 MB
-    // and 921,600 iterations at 1280x720 -- started after them, with nothing
-    // ordering the GPU copy in between because the fence wait above named the
-    // wrong slot and was skipped. So the probe read the buffer's previous
-    // contents and the census read the copy's output.
-    //
-    // MEASURED, not inferred, by the F-728 harness: with the shipped
-    // wrong-slot arithmetic it prints target=0 completed=1 waited=0 and the
-    // probe reads the PREVIOUS submission's bytes on 12 of 12 runs while the
-    // census is correct; with the captured Signal value it prints waited=1 and
-    // both agree on 12 of 12. The census is exposed to the same race -- one of
-    // those 12 runs read a half-copied surface (nonBlack=3634971/3686400) --
-    // which is why fixing the wait and not just the probe was necessary.
-    //
-    // The probe is therefore no longer an independent read. It is tapped from
-    // the SAME q the census is already holding, inside the loop, so rgba and
-    // the four census fields are the same memory access and cannot disagree
-    // about the surface by construction. The old up-front read is KEPT and
-    // printed as probePreRgba, because the difference between the two is the
-    // measurement: if a future edit breaks the wait again, that difference is
-    // visible in the row instead of being a contradiction. Nothing is clamped
-    // and no field is removed (charter F-609).
-    // ---------------------------------------------------------------------
+    static constexpr uint64_t kDrawCensusMaxPixels = 1ull << 20;
 
-    // ---------------------------------------------------------------------
-    // F-726: THIS CENSUS PRINTED AN ARITHMETICALLY IMPOSSIBLE ROW, AND THE
-    // MEASUREMENT OF HOW IS BELOW. build/w700.log line 7830 reads
-    //   meanChannel=26.0000 ... maxChannel=13
-    // A mean over a surface cannot exceed that surface's maximum. The cause was
-    // the DENOMINATOR, and it is visible two lines apart: `sum` accumulated
-    // THREE bytes per pixel (the k = 0,1,2 loop below) while `total` was
-    // incremented ONCE per pixel, so the printed mean was exactly 3x the mean
-    // channel and could - did - exceed maxChannel. Confirmed at instruction
-    // level, not inferred: in build/CMakeFiles/mcla.dir/src/d3d12_backend.cpp.obj
-    // the loop body is three `addq` into the sum register and a single `incq`
-    // into the total register, and the division is `divsd` of (double)sum by
-    // (double)total. 26.0000 / 3 = 8.6667, a legal mean under a maximum of 13.
-    //
-    // The denominator is now CHANNEL SAMPLES (total * 3), so mean <= maxChannel
-    // holds BY CONSTRUCTION: every one of the channelSamples bytes in `sum` is
-    // <= maxChannel, because maxChannel was taken from the same bytes.
-    // ---------------------------------------------------------------------
-    //
-    // BOUNDED (F-726). This loop runs on the render thread, and at 1280x720 it
-    // was 921,600 iterations touching 3.5 MB of mapped memory. Below
-    // kDrawCensusMaxPixels every pixel is still examined and the two fields mean
-    // exactly what they meant before; above it, ROWS ARE STRIDED and the stride
-    // and the examined row/pixel counts are appended to the row, so a sampled
-    // census can never be read as an exhaustive one. The cap is a compile-time
-    // constant, like kDrawReadbackMaxReadbacks, for the same reason: a runtime
-    // knob is one more thing that can differ between two compared logs.
-    static constexpr uint64_t kDrawCensusMaxPixels = 1ull << 20;  // 1,048,576
-    // The count of censuses whose mean exceeded their maximum. A function-local
-    // static rather than a member, so this file needs no header change and
-    // cannot collide with another owner's edit to d3d12_backend.h.
     static uint64_t s_drawCensusInconsistent = 0;
 
-    // ---------------------------------------------------------------------
-    // F-729: THE CENSUS KNEW HOW MUCH OF THE SURFACE WAS BLACK AND NOTHING
-    // ELSE. The four fields above are aggregates over 921,600 pixels, and
-    // aggregates cannot answer "where" or "what colour": a solid triangle of
-    // one colour and scattered noise of the same area and the same per-pixel
-    // byte sums print IDENTICAL nonBlack, maxChannel, meanChannel and sum. That
-    // is not a defect in those fields -- they are correct and they stay -- it
-    // is that they are the wrong SHAPE of measurement for the question the boot
-    // now asks, which is whether the guest's first rasterised fragment is a
-    // shape at all.
-    //
-    // So four more measurements are appended, and each is derived from the same
-    // `base` and the same censusStride the fields above already use, so a
-    // strided census is described as strided here too and cannot be read as an
-    // exhaustive one:
-    //
-    //   1. THE MODAL COLOUR and the bounding box of every pixel that DIFFERS
-    //      from it, plus the count of those pixels. The comparison is against
-    //      the surface's own most common RGBA value, not against black: at
-    //      1280x720 the placeholder clear rgba=(5,8,13,255) is itself non-black
-    //      and covers most of an unrasterised surface, so a "non-black bounding
-    //      box" would be the whole surface by construction and would answer
-    //      nothing. A box of the pixels that differ from the modal value is
-    //      the first measurement that can distinguish "one solid region of the
-    //      right size" from "the right number of pixels scattered".
-    //   2. HOW MANY DISTINCT RGBA VALUES the surface holds and a bounded top-N
-    //      with counts. This is the field that separates "a triangle of one
-    //      colour" from "noise": noise is many colours, a triangle is one.
-    //   3. ROW AND COLUMN COVERAGE of the differing pixels, so a solid region
-    //      and a blob of equal area are told apart by their edge counts.
-    //   4. THE COUNT OF PIXELS THAT ARE EXACTLY rgba=(0,0,0,255), beside the
-    //      count the nonBlack percentage IMPLIES (total - nonBlack). nonBlack
-    //      counts a pixel when any of r,g,b is nonzero, so total-nonBlack is
-    //      "pixels with r==0 and g==0 and b==0" -- which INCLUDES rgba=(0,0,0,0).
-    //      Printing both, and their difference, is what makes "the black really
-    //      is black" a measurement instead of an assumption.
-    //
-    // BOUNDS, because this runs on the render thread and the log is already
-    // megabytes per soak. The distinct-value table is an open-addressed set of
-    // at most kDrawCensusDistinctCap RGBA keys; past that the row prints
-    // distinctCapped=1 and says the modal value and the top-N are then exact
-    // only over the first kDrawCensusDistinctCap distinct values seen -- so a
-    // surface too varied for this table reports that it is, rather than
-    // reporting a confident wrong modal. The top-N is kDrawCensusTopN entries.
-    // The row and column coverage needs one counter per row and per column;
-    // above kDrawCoverageMaxDim of those the counters are NOT allocated and the
-    // coverage fields print as -1 beside coverageRefused=1, because a silent 0
-    // there would read as "this surface has no changed rows".
-    //
-    // COST: the shape pass is a SECOND walk of the same bytes over the same
-    // strided rows, so the census is bounded at 2 * kDrawCensusMaxPixels pixel
-    // visits rather than kDrawCensusMaxPixels. It cannot be fused into the loop
-    // above because the modal value is not known until that loop has ended --
-    // comparing a pixel against a colour that the same loop has not yet decided
-    // on is how a bounding box gets printed for the wrong colour. Two walks of
-    // ~3.5 MB, twice per soak, in exchange for the first measurement of WHERE
-    // the guest drew anything.
     static constexpr uint32_t kDrawCensusDistinctCap = 4096u;
     static constexpr uint32_t kDrawCensusTopN = 8u;
     static constexpr uint64_t kDrawCoverageMaxDim = 1ull << 20;
-    // Power of two, four times the cap, so the open-addressed set is at most a
-    // quarter full and linear probing stays short.
+
     static constexpr uint32_t kDrawCensusSlots = kDrawCensusDistinctCap * 4u;
 
     const uint64_t surfacePixels = static_cast<uint64_t>(m_width) * m_height;
@@ -12575,46 +13169,28 @@ void D3D12Backend::ReportDrawReadback() {
         censusStride *= 2;
     }
 
-    // Whole-surface census, so "black" is a measurement and not an impression.
-    // nonBlack counts a pixel when ANY OF ITS R,G,B BYTES IS NON-ZERO, i.e. it is
-    // "not black", and alpha is deliberately NOT part of the predicate: a pixel
-    // with rgb=0,0,0 and alpha=255 is black and must not be counted as non-black.
     uint64_t nonBlack = 0, maxChannel = 0, sum = 0, total = 0, censusRows = 0;
-    // F-728: the reported probe bytes and the two counters that say where they
-    // came from. probeTaps is 1 in every reachable path; probeFromCensus is 0
-    // only when the stride skipped row py and the fallback below ran, which the
-    // row prints so a reader never has to guess.
+
     uint8_t r = 0, g = 0, b = 0, a = 0;
     uint64_t probeTaps = 0, probeFromCensus = 0;
     uint32_t lastCensusRow = 0;
-    // F-729: the colour side of the census. `slots` is the open-addressed index
-    // (0 = empty, otherwise key index + 1), `keys` holds each distinct RGBA once
-    // in first-seen order, `counts` the pixels per key. Insertion order is kept
-    // so the top-N tie-break below is over a stable list rather than over hash
-    // order, which would make the printed histogram differ between two runs of
-    // the same surface.
+
     std::vector<uint32_t> slots(kDrawCensusSlots, 0u);
     std::vector<uint32_t> keys;
     std::vector<uint64_t> counts;
     keys.reserve(kDrawCensusDistinctCap);
     counts.reserve(kDrawCensusDistinctCap);
     uint64_t distinctOverflow = 0;
-    // F-729: pixels whose four bytes are EXACTLY 0,0,0,255. Counted directly,
-    // never derived from nonBlack: nonBlack's predicate is (r|g|b) != 0, so
-    // total - nonBlack also counts rgba=(0,0,0,0), and the difference between
-    // the two numbers is exactly the finding if there is one.
+
     uint64_t exactBlack = 0;
     for (uint32_t y = 0; y < m_height; y += censusStride) {
         const uint8_t* row = base + static_cast<size_t>(y) * pitch;
         lastCensusRow = y;
-        // F-728: one comparison per row, hoisted out of the pixel loop, so the
-        // tap costs nothing per pixel except the x compare on that one row.
+
         const bool probeRow = (y == py);
         for (uint32_t x = 0; x < m_width; ++x) {
             const uint8_t* q = row + static_cast<size_t>(x) * 4u;
-            // F-728: the SAME q the four census lines below read. This is the
-            // whole fix -- rgba is now that load, not a load taken at a
-            // different instant.
+
             if (probeRow && x == px) {
                 r = q[0]; g = q[1]; b = q[2]; a = q[3];
                 ++probeTaps; ++probeFromCensus;
@@ -12625,7 +13201,7 @@ void D3D12Backend::ReportDrawReadback() {
             if (q[2] > maxChannel) maxChannel = q[2];
             sum += static_cast<uint64_t>(q[0]) + q[1] + q[2];
             ++total;
-            // F-729: the histogram tap. Same q, one packed key, one probe.
+
             const uint32_t key = static_cast<uint32_t>(q[0]) |
                                  (static_cast<uint32_t>(q[1]) << 8) |
                                  (static_cast<uint32_t>(q[2]) << 16) |
@@ -12647,29 +13223,21 @@ void D3D12Backend::ReportDrawReadback() {
                 counts.push_back(1u);
                 slots[slot] = static_cast<uint32_t>(keys.size());
             } else {
-                // The table is at its cap. Recorded, not silently ignored: the
-                // row prints distinctCapped=1 so no reader can take the modal
-                // value and the top-N as exact over a surface that outran them.
+
                 ++distinctOverflow;
             }
             if (q[0] == 0u && q[1] == 0u && q[2] == 0u && q[3] == 255u) ++exactBlack;
         }
         ++censusRows;
     }
-    // A strided census can skip row py. Then there is no q to tap, so the probe
-    // is read from that row immediately after the loop and the row says so via
-    // probeFromCensus=0. It is NOT skipped silently and it is NOT invented.
+
     if (probeTaps == 0) {
         const uint8_t* row = base + static_cast<size_t>(py) * pitch;
         const uint8_t* q = row + static_cast<size_t>(px) * 4u;
         r = q[0]; g = q[1]; b = q[2]; a = q[3];
         ++probeTaps;
     }
-    // F-729: THE MODAL VALUE, decided only now that the histogram is complete.
-    // Strictly greater-than on the count, scanning in first-seen order, so ties
-    // go to the value that appeared first -- deterministic, and stated here
-    // because a modal value that moved between two runs of the same surface
-    // would make every field below it move too.
+
     uint32_t modalIdx = 0;
     for (size_t i = 1; i < keys.size(); ++i) {
         if (counts[i] > counts[modalIdx]) modalIdx = static_cast<uint32_t>(i);
@@ -12681,12 +13249,6 @@ void D3D12Backend::ReportDrawReadback() {
     const uint8_t modalB = static_cast<uint8_t>((modalKey >> 16) & 0xFFu);
     const uint8_t modalA = static_cast<uint8_t>((modalKey >> 24) & 0xFFu);
 
-    // F-729: the bounded top-N, as one pre-rendered string so the format call
-    // below gains exactly one argument instead of forty. Selected, not sorted:
-    // kDrawCensusTopN passes of "take the largest not yet taken", which is
-    // O(kDrawCensusTopN * distinct) and needs no <algorithm> include. Ties go
-    // to the lower packed key, so the printed order is a function of the
-    // histogram and not of the hash.
     std::string topRgba;
     {
         char ent[80];
@@ -12720,11 +13282,6 @@ void D3D12Backend::ReportDrawReadback() {
         }
     }
 
-    // F-729: THE SHAPE PASS. A second walk of the same bytes over the same
-    // strided rows, because the modal value did not exist until the walk above
-    // ended. Everything here is counted against the SAME pixel set the four
-    // original fields used, so the box and the histogram describe one set of
-    // pixels and cannot be compared across two different samples.
     const uint32_t kNoCoord = static_cast<uint32_t>(-1);
     uint64_t changedPx = 0;
     uint32_t chgMinX = kNoCoord, chgMaxX = 0, chgMinY = kNoCoord, chgMaxY = 0;
@@ -12759,12 +13316,7 @@ void D3D12Backend::ReportDrawReadback() {
         }
         for (uint32_t y = 0; y < m_height; ++y) {
             if (rowHits[y] == 0u) continue;
-            // The "first" test is on chgFirstRow, NOT on chgRows. chgRows is a
-            // COUNT and starts at zero, so testing it would make a rectangle
-            // spanning rows 0..359 print 359 instead of 360: the sentinel
-            // belongs to the index, not to the tally. MEASURED -- the harness
-            // in %TEMP%\opencode\f729 reported 359 rows for a 640x360
-            // rectangle with this bug, and 640x360 is 360 rows.
+
             if (chgFirstRow < 0) { chgFirstRow = static_cast<int64_t>(y);
                                    chgFirstRowCount = rowHits[y]; }
             chgLastRow = static_cast<int64_t>(y);
@@ -12780,11 +13332,7 @@ void D3D12Backend::ReportDrawReadback() {
             ++chgCols;
         }
     }
-    // changedPx is 0 iff every examined pixel WAS the modal value, i.e. the
-    // examined set is uniform -- so in that case there is no box to report and
-    // the row says absent. Printing 0,0,0,0 would be inventing a corner for a
-    // region that does not exist (charter F-609), and printing the surface's
-    // own 0,0,1280,720 box would be answering a different question.
+
     char chgBox[96];
     if (changedPx == 0u) {
         std::snprintf(chgBox, sizeof(chgBox), "absent");
@@ -12794,16 +13342,8 @@ void D3D12Backend::ReportDrawReadback() {
                       static_cast<unsigned>(chgMinY), static_cast<unsigned>(chgMaxY));
     }
 
-    // F-729: what the nonBlack percentage IMPLIES. total - nonBlack is the count
-    // of pixels with r==0 AND g==0 AND b==0, alpha unconstrained, so it is an
-    // upper bound on exactBlack rather than the same number -- unless every
-    // black pixel also carries alpha 255, in which case the two are equal and
-    // that equality is the measurement that "the black really is black" rests
-    // on. Printed as both numbers so a reader never has to do the subtraction.
     const uint64_t blackImplied = total - (nonBlack < total ? nonBlack : total);
 
-    // The probe's own byte offset and the range the census actually walked, so
-    // the two are comparable by eye instead of by trust.
     const size_t censusFirstByte = 0;
     const size_t censusLastByte = static_cast<size_t>(lastCensusRow) * pitch +
                                   static_cast<size_t>(m_width) * 4u - 1u;
@@ -12814,15 +13354,6 @@ void D3D12Backend::ReportDrawReadback() {
                                    ? static_cast<double>(sum) / static_cast<double>(channelSamples)
                                    : 0.0;
 
-    // ---------------------------------------------------------------------
-    // F-726: THE GUARD. The invariant above is structural, but "a reader has to
-    // notice" is not a guard. One comparison, and if any future edit breaks the
-    // denominator again this row prints NaN -- which fmt renders as `nan` -- and
-    // counts the event, instead of printing a mean above the surface maximum
-    // again. It does NOT clamp: clamping a summary into looking plausible is
-    // fabricating a pixel value (charter F-609), so the honest answer, "this
-    // number does not exist", is the one that gets printed.
-    // ---------------------------------------------------------------------
     double printedMean = meanChannel;
     if (meanChannel > static_cast<double>(maxChannel)) {
         const uint64_t bad = ++s_drawCensusInconsistent;
@@ -12843,16 +13374,13 @@ void D3D12Backend::ReportDrawReadback() {
     m_lastPixelA = a;
     m_lastPixelNonBlack = nonBlack;
     m_lastPixelMaxChannel = maxChannel;
-    m_lastPixelMeanChannel = printedMean;  // F-726: the guarded value, never a bare quotient
+    m_lastPixelMeanChannel = printedMean;
     m_lastPixelTotal = total;
     m_lastPixelRowPitch = pitch;
     m_lastPixelValid = true;
 
     const uint64_t n = m_drawReadbackCompletions;
-    // F-729 APPENDED FIELDS, every field above the F-729 line in the row below
-    // is unchanged and in its old position, including the four aggregates.
-    // F-729's own comment lives here, not inside the argument list, so that the
-    // format string and its arguments stay one contiguous, auditable block.
+
     MCLA_LOG_INFO(
         "D3D12-DRAW-PIXEL #{} rgba=({},{},{},{}) at ({},{}) of {}x{} rowPitch={} | "
         "nonBlack={}/{} ({:.4f}%) maxChannel={} meanChannel={:.4f} -- READ THESE "
@@ -12948,9 +13476,7 @@ void D3D12Backend::ReportDrawReadback() {
         n, r, g, b, a, px, py, m_width, m_height, pitch, nonBlack, total,
         total ? (100.0 * static_cast<double>(nonBlack) / static_cast<double>(total)) : 0.0,
         maxChannel, m_lastPixelMeanChannel,
-        // F-XXX: the surface the draw targeted, named because the prose above
-        // now says "the draw targeted {}" and that word has to be the TRUTH:
-        // it is the guest's render target when the guest's draws land in it.
+
         (m_drawsIntoGuestRt && m_guestRt) ? "the guest's render target (EDRAM)"
                                           : "the swap-chain back buffer",
         sum, channelSamples, censusRows,
@@ -12967,16 +13493,30 @@ void D3D12Backend::ReportDrawReadback() {
         chgLastCol, chgLastColCount, coverageRefused ? 1 : 0,
         exactBlack, blackImplied);
 
-    // PIXPROBE (MCLA_PIXPROBE=1): second sample at (110,420), inside the
-    // flat-grey-box quad (x70-146,y384-465) that the (640,360) centre probe
-    // misses. Prints the PS hash and the staged SRV index of every shader slot
-    // for the draw this copy is attributed to, so a flat pixel can be joined to
-    // its draw and texture bindings. Default off: this block is skipped and the
-    // D3D12-DRAW-PIXEL row above is the only row, byte-for-byte unchanged.
+    if (PixProbeCompareEnabled() && m_width == 1280u && m_height == 720u &&
+        s_pixprobe3dRbSlot < kBufferCount && m_pixprobe3dRbPending[s_pixprobe3dRbSlot]) {
+        auto& scene = m_pixprobe3dRb[s_pixprobe3dRbSlot];
+        void* sceneData = nullptr;
+        const D3D12_RANGE readRange = {0, std::size(kPixProbeComparePoints) * kPixProbeCompareStride};
+        if (scene && SUCCEEDED(scene->Map(0, &readRange, &sceneData)) && sceneData) {
+            for (size_t i = 0; i < std::size(kPixProbeComparePoints); ++i) {
+                if (!(s_pixprobeCompareMask & (1u << i))) continue;
+                const auto [x, y] = PixProbeComparePoints()[i];
+                uint16_t hdr[4] = {};
+                std::memcpy(hdr, static_cast<const uint8_t*>(sceneData) + i * kPixProbeCompareStride, sizeof(hdr));
+                const uint8_t* ldr = base + y * pitch + x * 4u;
+                MCLA_LOG_INFO("PIXPROBE-COMPARE present={} at=({}, {}) world=({:.5f},{:.5f},{:.5f}) final=({},{},{}) exactBlack={}",
+                              m_presentedFrames, x, y, PixProbeHalfToFloat(hdr[0]), PixProbeHalfToFloat(hdr[1]),
+                              PixProbeHalfToFloat(hdr[2]), ldr[0], ldr[1], ldr[2], exactBlack);
+            }
+            const D3D12_RANGE written = {0, 0};
+            scene->Unmap(0, &written);
+        }
+        m_pixprobe3dRbPending[s_pixprobe3dRbSlot] = false;
+    }
+
     if (PixProbeEnabled()) {
-        // MCLA_PIXPROBE_X/Y: probe a custom pixel (default 110,420 = flat box).
-        // MCLA_PIXPROBE_PASS=3d|post|both (default both): track and report the
-        // last 3D scene-pass draw before post-process resolves/overwrites the RT.
+
         uint32_t sx = 0, sy = 0;
         PixProbeXY(sx, sy);
         const PixProbePass ppMode = PixProbePassMode();
@@ -13107,30 +13647,22 @@ void D3D12Backend::ReportDrawReadback() {
         }
     }
 
-    // F-XXX: KEEP THE GUEST RENDER TARGET'S OWN PIXEL COUNT. This census ran
-    // over the surface THIS draw wrote, and when the draws land in the guest
-    // render target that surface IS the guest's render target (the sample
-    // source is chosen at .cpp :4454). The resolve's row prints this number,
-    // because "the copy ran" and "what was copied was not blank" are two
-    // different facts and only this one is the second.
     if (m_drawsIntoGuestRt) {
         m_guestRtChangedPx = changedPx;
         m_guestRtModalRgba = modalKey;
         m_guestRtModalCount = modalCount;
     }
 
-    // Direct D3D12 frame capture: save live frames as top-down 32-bit BMPs for ground-truth inspection.
-    // Use the frame index that was just presented (before m_frameIndex advanced).
     uint32_t& s_bmpSaved = s_bmpSavedFs;
     uint32_t bmpFrameIndex = (m_frameIndex == 0) ? (kBufferCount - 1) : (m_frameIndex - 1);
     if (bmpFrameIndex >= kBufferCount) bmpFrameIndex = 0;
     ID3D12Resource* bmpTarget = m_renderTargets[bmpFrameIndex].Get();
-    // Opt-in only (MCLA_BMP_DUMP=1): writing files from the present path is a debug cost.
-    static const bool s_bmpDump = [] { const char* e = std::getenv("MCLA_BMP_DUMP"); return e && e[0] == '1'; }();
-    // MCLA_BMP_SKIP=N: start dumping only after N presents (to catch the world pass).
+
+    static const bool s_bmpDump = MclaEnvFlagOn("MCLA_BMP_DUMP");
+
     const uint64_t s_bmpSkip = BmpSkip();
-    static const bool s_noBmpBoundPresent = [] { const char* e = std::getenv("MCLA_NO_BMP_READBACK_BOUND"); return e && e[0] == '1'; }();
-    static const bool s_noBmpSkipBypassFixPresent = [] { const char* e = std::getenv("MCLA_NO_BMP_SKIP_BYPASS_FIX"); return e && e[0] == '1'; }();
+    static const bool s_noBmpBoundPresent = MclaEnvFlagOn("MCLA_NO_BMP_READBACK_BOUND");
+    static const bool s_noBmpSkipBypassFixPresent = MclaEnvFlagOn("MCLA_NO_BMP_SKIP_BYPASS_FIX");
     bool bmpDue = false;
     if (s_noBmpSkipBypassFixPresent) {
         bmpDue = (s_bmpSaved == 0 || m_presentedFrames >= s_lastBmpFrame + BmpEvery());
@@ -13150,9 +13682,7 @@ void D3D12Backend::ReportDrawReadback() {
         s_lastBmpFrame = m_presentedFrames;
         s_lastBmpTime = std::chrono::steady_clock::now();
         const uint32_t bmpSeq = s_bmpSaved++;
-        // BMP-SIDECAR: emit present index + wall clock + guest draw sequence for
-        // EVERY dumped frame, so a sheet can be content/time aligned across boots
-        // regardless of boot-phase frame-index jitter (rule 14: measured).
+
         if (std::FILE* sf = std::fopen("bmp_sidecar.csv", "a")) {
             auto nowT = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -13185,11 +13715,11 @@ void D3D12Backend::ReportDrawReadback() {
             } hdr;
 #pragma pack(pop)
             hdr.biWidth = static_cast<int32_t>(m_width);
-            hdr.biHeight = -static_cast<int32_t>(m_height); // top-down
+            hdr.biHeight = -static_cast<int32_t>(m_height);
             hdr.bfSize = 54 + m_width * m_height * 4;
             std::fwrite(&hdr, 1, sizeof(hdr), f);
             std::vector<uint8_t> rowBuf(m_width * 4);
-            // MD-40: this readback is the guest RT (pre-scanout), so apply the same DC_LUT the present blit applies.
+
             uint8_t lutR[256], lutG[256], lutB[256];
             const bool bmpLut = m_drawsIntoGuestRt && GammaLutActive();
             for (uint32_t k = 0; k < 256u; ++k) lutR[k] = lutG[k] = lutB[k] = uint8_t(k);
@@ -13205,11 +13735,11 @@ void D3D12Backend::ReportDrawReadback() {
             for (uint32_t row = 0; row < m_height; ++row) {
                 const uint8_t* srcRow = base + static_cast<size_t>(row) * pitch;
                 for (uint32_t col = 0; col < m_width; ++col) {
-                    // Swap R and B for BI_RGB Windows BMP
-                    rowBuf[col * 4 + 0] = lutB[srcRow[col * 4 + 2]]; // B
-                    rowBuf[col * 4 + 1] = lutG[srcRow[col * 4 + 1]]; // G
-                    rowBuf[col * 4 + 2] = lutR[srcRow[col * 4 + 0]]; // R
-                    rowBuf[col * 4 + 3] = srcRow[col * 4 + 3]; // A
+
+                    rowBuf[col * 4 + 0] = lutB[srcRow[col * 4 + 2]];
+                    rowBuf[col * 4 + 1] = lutG[srcRow[col * 4 + 1]];
+                    rowBuf[col * 4 + 2] = lutR[srcRow[col * 4 + 0]];
+                    rowBuf[col * 4 + 3] = srcRow[col * 4 + 3];
                 }
                 std::fwrite(rowBuf.data(), 1, m_width * 4, f);
             }
@@ -13220,45 +13750,6 @@ void D3D12Backend::ReportDrawReadback() {
     m_readbackBuffer->Unmap(0, nullptr);
 }
 
-// ===========================================================================
-// F-761: THE LATE-FRAME READBACK. A pixel sample of a frame that carries NO
-// draw on it, which is the frame the window is showing for the overwhelming
-// majority of a run in which the guest draws twice and then stops.
-//
-// WHY THE DRAW-PATH SAMPLE CANNOT ANSWER THE QUESTION. RecordDrawReadback is
-// called from one place, immediately after a draw call is recorded on the open
-// list, so a run's pixel census is a census of the frames the guest drew. In
-// build/w716.log the guest issued two draws in 150 seconds, at 17:08:05.586 and
-// 17:08:05.604, and the run's last present was 17:10:20.932 at presented=4400.
-// So both existing samples describe a frame that had been off the screen for
-// 135.3 seconds, and every pixel fact read out of that log -- the modal colour,
-// the changed box, the distinct-value count -- is a fact about t = 17:08:05 and
-// not about what anyone was looking at.
-//
-// THE BOUND IS NOT THE REASON. kDrawReadbackMaxReadbacks is 4
-// (d3d12_backend.h:976) and the run made 2 draw-path readbacks, so the bound was
-// never reached and is not why the census has two rows. The reason is that the
-// census fires only after a draw and the run contained two draws.
-//
-// WHAT IS DELIBERATELY DUPLICATED, AND WHY. The census below re-implements the
-// histogram, modal value, changed-box and exact-black measurements rather than
-// sharing the draw path's. The alternative was refactoring ReportDrawReadback's
-// census into a common helper, which would have touched a marker whose format is
-// fixed; a refactor that cannot be shown to be byte-identical on 244 tracked
-// markers is a worse trade than 60 duplicated lines. The two are kept honest
-// against each other by printing the same field names in the same order, so a
-// reader can put one row and the other side by side.
-//
-// drawSeq is NOT printed and neither is any other marker's name: naming another
-// marker in this row's prose would make this row a hit for a census counting
-// lines, which is how a marker with two real rows came to measure four.
-// ===========================================================================
-
-// What the ledger said about the buffer at the moment the copy was recorded, so
-// the row describes the buffer it sampled rather than whatever the buffer is by
-// the time the row is formatted. File-scope statics for the same reason
-// s_readbackCopyAfterDraw is: they are written and read inside one present,
-// under m_mutex, and they keep the header free of a second copy of the ledger.
 static uint32_t s_lateFrameBuffer = 0;
 static uint64_t s_lateFrameEverWritten = 0;
 static uint64_t s_lateFramePresents = 0;
@@ -13289,8 +13780,6 @@ bool D3D12Backend::RecordLateFrameReadback() {
 
     ++m_lateFrameReadbackAttempts;
 
-    // The ledger snapshot and the index are taken BEFORE anything is recorded,
-    // so the row describes this copy and not a later one.
     s_lateFrameBuffer = m_frameIndex;
     s_lateFrameDrawsOnList = s_drawIssuedOnList ? 1u : 0u;
     const BufferLedger& led = m_ledger[m_frameIndex];
@@ -13300,11 +13789,6 @@ bool D3D12Backend::RecordLateFrameReadback() {
     s_lateFrameDraws = led.draws;
     s_lateFrameBlits = led.blits;
 
-    // This path records NO barrier of its own before the copy: the caller is the
-    // refusal branch of ClearAndPresent, which transitions nothing, so the
-    // buffer's tracked state on entry is PRESENT -- which is what the previous
-    // present left it in. Asserting PRESENT here is the F-725 lesson applied in
-    // the other direction: the state named must be the state that is there.
     D3D12_RESOURCE_BARRIER b = {};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = m_renderTargets[m_frameIndex].Get();
@@ -13323,8 +13807,6 @@ bool D3D12Backend::RecordLateFrameReadback() {
     src.SubresourceIndex = 0;
     m_commandList->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
 
-    // Straight back to PRESENT, because PresentOwnedFrame presents this buffer
-    // immediately afterwards and D3D12 requires the tracked state to match.
     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     (++g_dcBarriers, m_commandList)->ResourceBarrier(1, &b);
@@ -13335,12 +13817,6 @@ void D3D12Backend::ReportLateFrameReadback() {
     if (!m_readbackBuffer || !m_device) return;
     ++m_lateFrameReadbackCompletions;
 
-    // The same discipline the draw path uses, for the same reason: the copy
-    // executed when the list was closed and executed, so the Map below must be
-    // ordered after the Signal that followed it. s_lastSignalledFenceValue is
-    // written by PresentOwnedFrame at the Signal itself and read here after that
-    // function has returned, so it names THIS present's list and not a slot
-    // indexed by a frame index that has already moved on.
     const uint64_t fenceTarget = s_lastSignalledFenceValue;
     const uint64_t fenceCompletedAtEntry =
         m_fence ? m_fence->GetCompletedValue() : 0;
@@ -13348,9 +13824,7 @@ void D3D12Backend::ReportLateFrameReadback() {
     bool fenceWaitTimedOut = false;
     if (m_fence && fenceCompletedAtEntry < fenceTarget) {
         m_fence->SetEventOnCompletion(fenceTarget, m_fenceEvent);
-        // Same checked wait as the draw-path readback: a timed-out wait must
-        // not fall through to Map, or the sample would read an uncompleted
-        // copy and could report a fabricated zero.
+
         fenceWaited = true;
         if (WaitForSingleObject(m_fenceEvent, 2000) != WAIT_OBJECT_0 ||
             m_fence->GetCompletedValue() < fenceTarget) {
@@ -13388,10 +13862,6 @@ void D3D12Backend::ReportLateFrameReadback() {
     const uint8_t* base = static_cast<const uint8_t*>(mapped) + m_readbackFootprint.Offset;
     const uint32_t pitch = static_cast<uint32_t>(m_readbackRowPitch);
 
-    // Bounded exactly as the draw-path census is bounded, with the same constant
-    // and the same reason: this runs on the render thread and a strided census
-    // must never be readable as an exhaustive one, so the stride and the
-    // examined counts are printed.
     static constexpr uint64_t kLateCensusMaxPixels = 1ull << 20;
     static constexpr uint32_t kLateCensusDistinctCap = 4096u;
     static constexpr uint32_t kLateCensusTopN = 8u;
@@ -13450,20 +13920,12 @@ void D3D12Backend::ReportLateFrameReadback() {
         ++censusRows;
     }
 
-    // The probe is the viewport centre, taken from the SAME mapped bytes the
-    // census just walked, for the reason the draw-path row gives: a probe read at
-    // a different instant than the census is how a row comes to contradict
-    // itself. Here it is read after the walk rather than inside it, and the walk
-    // does not modify anything, so the two cannot disagree.
     {
         const uint8_t* row = base + static_cast<size_t>(m_height / 2u) * pitch;
         const uint8_t* q = row + static_cast<size_t>(m_width / 2u) * 4u;
         pr = q[0]; pg = q[1]; pb = q[2]; pa = q[3];
     }
 
-    // The modal value, decided only now the histogram is complete. Strictly
-    // greater-than in first-seen order, so ties go to the value seen first and
-    // two runs of the same surface print the same row.
     uint32_t modalKey = 0;
     uint64_t modalCount = 0;
     for (size_t i = 0; i < keys.size(); ++i) {
@@ -13474,9 +13936,6 @@ void D3D12Backend::ReportLateFrameReadback() {
     const unsigned modalB = (modalKey >> 16) & 0xFFu;
     const unsigned modalA = (modalKey >> 24) & 0xFFu;
 
-    // Second walk, because the modal value is not known until the first has
-    // ended. Comparing a pixel against a colour the same loop has not yet chosen
-    // is how a bounding box gets printed for the wrong colour.
     uint64_t changedPx = 0;
     int64_t chgMinX = -1, chgMaxX = -1, chgMinY = -1, chgMaxY = -1;
     for (uint32_t y = 0; y < m_height; y += censusStride) {
@@ -13498,9 +13957,6 @@ void D3D12Backend::ReportLateFrameReadback() {
         }
     }
 
-    // The top-N histogram, in descending count with first-seen order as the
-    // tie-break, so the printed histogram is stable between two runs of one
-    // surface.
     std::string topRgba;
     {
         std::vector<uint32_t> order(keys.size());
@@ -13597,7 +14053,7 @@ bool D3D12Backend::StreamingUpload(ID3D12Resource* dest, const void* data, uint3
 
     D3D12_RESOURCE_DESC bufDesc = {};
     bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    bufDesc.Width = (size + 255) & ~255u; // align to 256 bytes
+    bufDesc.Width = (size + 255) & ~255u;
     bufDesc.Height = 1;
     bufDesc.DepthOrArraySize = 1;
     bufDesc.MipLevels = 1;
@@ -13648,21 +14104,6 @@ bool D3D12Backend::StreamingUpload(ID3D12Resource* dest, const void* data, uint3
     return true;
 }
 
-uint64_t D3D12Backend::SignalCopyFence() {
-    if (!m_copyQueue || !m_copyFence) return 0;
-    ++m_copyFenceValue;
-    m_copyQueue->Signal(m_copyFence.Get(), m_copyFenceValue);
-    return m_copyFenceValue;
-}
-
-void D3D12Backend::WaitForCopyFence(uint64_t fenceValue) {
-    if (!m_copyFence || !m_copyFenceEvent) return;
-    if (m_copyFence->GetCompletedValue() < fenceValue) {
-        m_copyFence->SetEventOnCompletion(fenceValue, m_copyFenceEvent);
-        WaitForSingleObject(m_copyFenceEvent, INFINITE);
-    }
-}
-
 void D3D12Backend::SetGraphicsSettings(const GraphicsSettings& s) {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
     m_graphicsSettings = s;
@@ -13671,13 +14112,13 @@ void D3D12Backend::SetGraphicsSettings(const GraphicsSettings& s) {
 }
 
 float D3D12Backend::GuestAspectRatio() const {
-    // §2.3: a live menu change wins; otherwise the graphics setting is used.
-    // A zero/non-finite value falls back to 16:9 so an unset or corrupted
-    // setting cannot produce a degenerate letterbox. Default is 16:9, so an
-    // unconfigured build is unchanged.
+
     const float live = s_wave3LiveAspect.load(std::memory_order_relaxed);
-    const float a = (live > 0.0f && std::isfinite(live))
+    const float a = (live >= 0.0f && std::isfinite(live))
                         ? live : m_graphicsSettings.guestAspectRatio;
+    if (a == 0.0f && m_swapW > 0 && m_swapH > 0) {
+        return static_cast<float>(m_swapW) / static_cast<float>(m_swapH);
+    }
     return (a > 0.0f && std::isfinite(a)) ? a : (16.0f / 9.0f);
 }
 
@@ -13698,14 +14139,14 @@ D3D12_VIEWPORT D3D12Backend::GetAspectCorrectViewport(float targetAspect) const 
 
     constexpr float kAspectEpsilon = 0.001f;
     if (windowAspect > targetAspect + kAspectEpsilon) {
-        // Window is wider than target aspect -> Pillarbox (black bars on left/right)
+
         const float targetW = h * targetAspect;
         vp.Width = targetW;
         vp.Height = h;
         vp.TopLeftX = (w - targetW) * 0.5f;
         vp.TopLeftY = 0.0f;
     } else if (windowAspect < targetAspect - kAspectEpsilon) {
-        // Window is taller than target aspect -> Letterbox (black bars on top/bottom)
+
         const float targetH = w / targetAspect;
         vp.Width = w;
         vp.Height = targetH;
@@ -13741,7 +14182,6 @@ bool D3D12Backend::Resize(uint32_t width, uint32_t height) {
         m_fenceValues[i] = m_fenceValues[m_frameIndex];
     }
 
-    // Blit texture is sized to the backbuffer; recreate on next PresentBgra.
     m_fbTexture.Reset();
     m_fbUpload.Reset();
     m_fbFootprint = {};
@@ -13749,48 +14189,32 @@ bool D3D12Backend::Resize(uint32_t width, uint32_t height) {
     m_fbTexH = 0;
     m_fbTexState = D3D12_RESOURCE_STATE_COPY_DEST;
 
-    HRESULT hr = m_swapChain->ResizeBuffers(kBufferCount, width, height, DXGI_FORMAT_R8G8B8A8_UNORM,
+    HRESULT hr = m_swapChain->ResizeBuffers(kBufferCount, width, height, m_swapChainFormat,
                                             m_tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0);
     if (FAILED(hr)) {
         MCLA_LOG_ERROR("D3D12Backend: ResizeBuffers failed with hr=0x{:08X}", static_cast<uint32_t>(hr));
         return false;
     }
+    if (m_hdrActive) {
+        (void)m_swapChain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+    }
 
     m_width = width;
     m_height = height;
 
-    // The extent CHANGED, so the rescale must be republished for every shader
-    // translated from here on. Placed after ResizeBuffers has succeeded, so the
-    // published extent is always one the swapchain really has. Resize is reached
-    // from the window-resize path (src/app.cpp:328 OnResize -> RESIZE command ->
-    // src/render_thread.cpp:4183), and build/w707.log:386 shows it firing once
-    // during initialization, before any draw.
-    // Guest-RT draws keep the guest surface's extent; only the window changed.
     if (!m_guestRtValid)
         PublishClipDisableExtent("resize", m_width, m_height, m_cachePipelineDraws);
 
     m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
 
-    // Viewport/scissor + constant-bank addresses from the old size/list are
-    // stale after ResizeBuffers; force re-set/re-upload on the next draw.
     InvalidateDrawCaches();
     BumpRtPassEpoch();
 
-    // F-761: ResizeBuffers has just handed back NEW back-buffer resources. Their
-    // contents are undefined, so every "was this buffer ever written" answer from
-    // before this call describes resources that no longer exist. MEASURED in
-    // build/w716.log: this fires at 17:07:53.702, the same millisecond as the
-    // first present of the run, which is precisely why the first three presents
-    // after it are the ones that make all three indices written.
     ResetBufferLedger("ResizeBuffers");
 
     return CreateRenderTargets();
 }
 
-// Wait until the GPU is done with everything recorded against the current back
-// buffer. Callers that write into the upload arena region for this frame must
-// do so only after this returns, otherwise the CPU can overwrite bytes the GPU
-// is still reading from the previous frame that used the same region.
 bool D3D12Backend::WaitForCurrentFrameGpu() {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
     return WaitForCurrentFrameGpuUnlocked();
@@ -13798,9 +14222,8 @@ bool D3D12Backend::WaitForCurrentFrameGpu() {
 
 bool D3D12Backend::WaitForCurrentFrameGpuUnlocked() {
     if (!m_initialized) return false;
-    // R8: the fence's completed value is monotonic, so once it has been observed >= the value this
-    // frame slot needs, later calls skip the GetCompletedValue COM call. MCLA_NO_FENCE_LB=1 disables.
-    static const bool s_fenceLb = [] { const char* e = std::getenv("MCLA_NO_FENCE_LB"); return !(e && e[0] == '1'); }();
+
+    static const bool s_fenceLb = !MclaEnvFlagOn("MCLA_NO_FENCE_LB");
     if (s_fenceLb && m_fenceValues[m_frameIndex] <= m_fenceCompletedLB) {
         g_fenceWaitCalls.fetch_add(1, std::memory_order_relaxed);
         if (!m_pendingOccQueries.empty()) PollPendingOcclusionQueries();
@@ -13815,22 +14238,18 @@ bool D3D12Backend::WaitForCurrentFrameGpuUnlocked() {
         WaitForSingleObject(m_fenceEvent, INFINITE);
         g_fenceWaitNs.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count()), std::memory_order_relaxed);
         g_fenceWaitBlocked.fetch_add(1, std::memory_order_relaxed);
-        if (m_fenceValues[m_frameIndex] > m_fenceCompletedLB) m_fenceCompletedLB = m_fenceValues[m_frameIndex];  // the wait just proved it
+        if (m_fenceValues[m_frameIndex] > m_fenceCompletedLB) m_fenceCompletedLB = m_fenceValues[m_frameIndex];
     }
     if (!m_pendingOccQueries.empty()) PollPendingOcclusionQueries();
     return true;
 }
 
-// 2026-10-02: the gate's own name table. A function-local static table rather
-// than a switch in the recorder so the token a soak greps for is written down
-// exactly once per gate and the recorder cannot be handed a name that does not
-// match its counter index.
 static const char* const kBeginFrameGateName[] = {
-    "not-initialised",  // BeginFrameGate::kNotInitialized
-    "already-in-frame", // BeginFrameGate::kAlreadyInFrame
-    "fence-gate",       // BeginFrameGate::kFenceGate
-    "allocator-reset",  // BeginFrameGate::kAllocatorReset
-    "commandlist-reset",// BeginFrameGate::kCommandListReset
+    "not-initialised",
+    "already-in-frame",
+    "fence-gate",
+    "allocator-reset",
+    "commandlist-reset",
 };
 static_assert(sizeof(kBeginFrameGateName) / sizeof(kBeginFrameGateName[0]) ==
                   static_cast<size_t>(D3D12Backend::BeginFrameGate::kCount),
@@ -13840,11 +14259,7 @@ static_assert(sizeof(kBeginFrameGateName) / sizeof(kBeginFrameGateName[0]) ==
 void D3D12Backend::RecordBeginFrameRefusal(BeginFrameGate gate, uint32_t a,
                                            uint32_t b) {
     const size_t idx = static_cast<size_t>(gate);
-    // Counted UNCONDITIONALLY, before the throttle (F-649: the throttle gates
-    // the TEXT, never the count -- a suppressed row that is not counted is how a
-    // soak reads "nothing happened" out of something that happened 616,824
-    // times). Per-gate n, so each exit throttles on its OWN count and a flood
-    // of one gate cannot silence another.
+
     const uint64_t n = ++m_beginFrameRefusalByGate[idx];
     ++m_beginFrameRefusals;
     if (!ShouldLogRefusal(n)) {
@@ -13868,35 +14283,36 @@ void D3D12Backend::RecordBeginFrameRefusal(BeginFrameGate gate, uint32_t a,
         m_framesAbandoned);
 }
 
-// 2026-10-02: the release-on-abandon half of the BeginFrame fix. See the
-// declaration in d3d12_backend.h for why `m_inFrame` needed one.
-//
-// WHAT IT DOES AND DOES NOT DO. It closes the command list and clears
-// `m_inFrame` and `m_frameWriter`, and nothing else: no render target is
-// created, no back buffer is bound, no command is recorded, no HRESULT is
-// forced. The next BeginFrame() Resets the command allocator and the command
-// list, which discards whatever this frame recorded but never executed.
-//
-// THE Close() IS NOT OPTIONAL, AND THE HARNESS IS WHY. The first version of
-// this function cleared `m_inFrame` and nothing else, on the reasoning that
-// "the next BeginFrame's Reset discards the unexecuted commands". MEASURED on
-// this machine against real D3D12 objects, that is FALSE:
-// ID3D12CommandAllocator::Reset fails with hr=0x80070057 while any command
-// list is still RECORDING with that allocator, and the debug layer names it --
-// "The command allocator cannot be reset because a command list is currently
-// being recorded with the allocator." So clearing the latch alone converts a
-// refusal on `already-in-frame` into a refusal on `allocator-reset`: still
-// refused, still silent about why, and now with a misleading gate name.
-// BeginFrame() opened the list, so abandoning the frame must close it. That is
-// the whole D3D12 rule, and it is why the fix is two statements and not one.
-//
-// The Close() HRESULT is deliberately NOT checked as a pass/fail: closing a list
-// that is already closed returns 0x80004005 (measured) and that is not an error
-// here, it means the frame never opened. `m_inFrame` is the real guard -- the
-// function returns before touching the list when no frame is in flight, which
-// is also what makes it safe to call unconditionally at every
-// BeginFrame-then-call site without threading a success flag out of five
-// different functions.
+void D3D12Backend::InvalidateUnsubmittedResolvedTextures() {
+    std::unique_lock<std::recursive_mutex> lock(m_mutex);
+    bool dropped = false;
+    const auto drop = [&](ResolvedTex& rt) {
+        rt.state = rt.stateAtFrameStart;
+        if (rt.contentGen != 0 && rt.contentGen <= m_submittedResolveGeneration) return;
+        dropped |= rt.valid;
+        rt.valid = false;
+        rt.contentGen = 0;
+    };
+    for (auto& kv : m_resolved) drop(kv.second);
+    for (auto& kv : m_resolvedAlt) {
+        for (ResolvedTex& rt : kv.second) drop(rt);
+    }
+    for (auto& kv : m_resMips) {
+        ResMipChain& c = kv.second;
+        c.tex.state = c.tex.stateAtFrameStart;
+        c.tex.lastWriteOrder = c.writeOrderAtListStart;
+        if (!c.filledMask) continue;
+        for (uint32_t l = 0; l < c.levels; ++l) {
+            if (!(c.filledMask & (1u << l))) continue;
+            if (c.filledEpoch[l] != 0 && c.filledEpoch[l] <= m_submittedMainSegmentEpoch) continue;
+            c.filledMask &= ~(1u << l);
+            c.filledEpoch[l] = 0;
+            dropped = true;
+        }
+    }
+    if (dropped) AdvanceSrvTableEpoch();
+}
+
 void D3D12Backend::AbandonFrame(const char* owner) {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
     if (!m_inFrame) {
@@ -13904,9 +14320,7 @@ void D3D12Backend::AbandonFrame(const char* owner) {
     }
     if (m_commandList && m_mainListOpen) {
         CloseActiveOcclusionQueriesBeforeClose();
-        // Best-effort. A failure here is recorded and bounded, not fatal: the
-        // latch is still released below, and a list that would not close is a
-        // condition the NEXT BeginFrame's Reset will report by name.
+
         const HRESULT hrClose = m_commandList->Close();
         m_mainListOpen = false;
         if (FAILED(hrClose)) {
@@ -13920,6 +14334,7 @@ void D3D12Backend::AbandonFrame(const char* owner) {
             }
         }
     }
+    if (ReflCensusEnabled() || F9GarageT13Enabled()) ReflCensusInvalidateActive(kReflCensusInvalidAbandon);
     if (m_mtRecorderCount > 1) {
         for (uint32_t r = 0; r < m_mtRecorderCount; ++r) {
             if (m_mtCommandLists[r] && m_mtRecorderState[r].listOpen) {
@@ -13930,10 +14345,11 @@ void D3D12Backend::AbandonFrame(const char* owner) {
             m_mtRecorderState[r].ResetListBindState();
         }
     }
+    InvalidateUnsubmittedResolvedTextures();
     m_activePassTargets = GuestPassTargets{};
     m_inFrame = false;
     m_frameWriter = FrameOwner::None;
-    m_boundTargetsValid = false;  // list closed; see the cache's declaration
+    m_boundTargetsValid = false;
     InvalidateDrawCaches();
     BumpRtPassEpoch();
     for (uint32_t h = 0; h < kSamplerHeapCount; ++h) {
@@ -13942,11 +14358,10 @@ void D3D12Backend::AbandonFrame(const char* owner) {
             if (sb.lastBeginFrame == m_beginFrameBegins) sb.lastBeginFrame = 0;
         }
     }
-    m_samplerBlocks = m_samplerHeaps[0].blocks;
     if (m_drawsThisFrame > m_maxDrawsThisFrame)
         m_maxDrawsThisFrame = m_drawsThisFrame;
     m_drawsThisFrame = 0;
-    // F-900: REVERT THE GUEST-RT STATE LIE. (see header for the full rationale)
+
     {
         static uint32_t s_abandonDiag = 0;
         const uint32_t ad = ++s_abandonDiag;
@@ -13959,11 +14374,6 @@ void D3D12Backend::AbandonFrame(const char* owner) {
     }
     m_guestRtState = m_guestRtStateAtFrameStart;
     for (auto& kv : m_rtCache) kv.second.state = kv.second.stateAtFrameStart;
-    for (auto& kv : m_resolved) kv.second.state = kv.second.stateAtFrameStart;
-    for (auto& kv : m_resMips) kv.second.tex.state = kv.second.tex.stateAtFrameStart;
-    for (auto& kv : m_resolvedAlt) {
-        for (ResolvedTex& r : kv.second) r.state = r.stateAtFrameStart;
-    }
     if (m_activeRt) m_guestRtState = m_activeRt->state;
     const uint64_t n = ++m_framesAbandoned;
     if (ShouldLogRefusal(n)) {
@@ -13980,13 +14390,250 @@ void D3D12Backend::AbandonFrame(const char* owner) {
     }
 }
 
+void D3D12Backend::ProbeDeviceCapabilities() {
+    static const bool s_noCapProbes = MclaEnvFlagOn("MCLA_NO_CAP_PROBES");
+    if (s_noCapProbes || !m_device) return;
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS5 opts5 = {};
+    if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5, &opts5, sizeof(opts5)))) {
+        if (opts5.RaytracingTier == D3D12_RAYTRACING_TIER_1_1) m_caps.dxrTier = 11u;
+        else if (opts5.RaytracingTier == D3D12_RAYTRACING_TIER_1_0) m_caps.dxrTier = 10u;
+        else m_caps.dxrTier = 0u;
+    }
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 opts1 = {};
+    if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &opts1, sizeof(opts1)))) {
+        m_caps.waveOpsSupported = opts1.WaveOps != FALSE;
+        m_caps.waveLaneCountMin = opts1.WaveLaneCountMin;
+    }
+
+    D3D12_FEATURE_DATA_D3D12_OPTIONS4 opts4 = {};
+    if (SUCCEEDED(m_device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS4, &opts4, sizeof(opts4)))) {
+        m_caps.fp16Supported = opts4.Native16BitShaderOpsSupported != FALSE;
+    }
+
+    m_caps.probed = true;
+}
+
+void D3D12Backend::ProbeDisplayCapabilities() {
+    static const bool s_noCapProbes = MclaEnvFlagOn("MCLA_NO_CAP_PROBES");
+    if (s_noCapProbes) return;
+
+    if (m_swapChain) {
+        Microsoft::WRL::ComPtr<IDXGIOutput> output;
+        if (SUCCEEDED(m_swapChain->GetContainingOutput(&output)) && output) {
+            Microsoft::WRL::ComPtr<IDXGIOutput6> output6;
+            if (SUCCEEDED(output.As(&output6)) && output6) {
+                DXGI_OUTPUT_DESC1 od = {};
+                if (SUCCEEDED(output6->GetDesc1(&od))) {
+                    m_caps.hdrDisplayCapable = (od.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020);
+                    m_caps.hdrMaxLuminance = od.MaxLuminance;
+                    m_caps.hdrMinLuminance = od.MinLuminance;
+                    m_caps.hdrMaxFullFrameLuminance = od.MaxFullFrameLuminance;
+                }
+            }
+        }
+        UINT csSupport = 0;
+        if (SUCCEEDED(m_swapChain->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &csSupport))) {
+            m_caps.hdr10SwapChainSupport = (csSupport & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) != 0;
+        }
+    }
+
+    if (m_commandQueue) {
+        UINT64 freq = 0;
+        if (SUCCEEDED(m_commandQueue->GetTimestampFrequency(&freq))) {
+            m_tsFrequency = freq;
+            m_caps.gpuTimestampFrequency = freq;
+        }
+    }
+
+    MCLA_LOG_INFO("P2-CAPABILITIES tearing={} hdrDisplay={} hdr10Swap={} maxNits={:.0f} "
+                  "dxrTier={} shaderModel=0x{:X} waveOps={} lanes={} fp16={} tsFreq={} "
+                  "(off: MCLA_NO_CAP_PROBES=1)",
+                  m_caps.tearingSupported ? 1 : 0,
+                  m_caps.hdrDisplayCapable ? 1 : 0,
+                  m_caps.hdr10SwapChainSupport ? 1 : 0,
+                  m_caps.hdrMaxLuminance,
+                  m_caps.dxrTier,
+                  m_caps.shaderModel,
+                  m_caps.waveOpsSupported ? 1 : 0,
+                  m_caps.waveLaneCountMin,
+                  m_caps.fp16Supported ? 1 : 0,
+                  m_caps.gpuTimestampFrequency);
+}
+
+bool D3D12Backend::EnsureGpuTimestampResources() {
+    if (m_tsInitAttempted) return m_tsEnabled;
+    m_tsInitAttempted = true;
+
+    static const bool s_noGpuTs = MclaEnvFlagOn("MCLA_NO_GPU_TIMESTAMPS");
+    if (s_noGpuTs || !m_device || !m_commandQueue) return false;
+
+    if (m_tsFrequency == 0) {
+        UINT64 freq = 0;
+        if (FAILED(m_commandQueue->GetTimestampFrequency(&freq)) || freq == 0) {
+            return false;
+        }
+        m_tsFrequency = freq;
+        m_caps.gpuTimestampFrequency = freq;
+    }
+
+    D3D12_QUERY_HEAP_DESC qhd = {};
+    qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qhd.Count = kBufferCount * kTsSlotsPerFrame;
+    if (FAILED(m_device->CreateQueryHeap(&qhd, IID_PPV_ARGS(&m_tsQueryHeap))) || !m_tsQueryHeap) {
+        return false;
+    }
+
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC rd = {};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = static_cast<UINT64>(kBufferCount) * static_cast<UINT64>(kTsSlotsPerFrame) * sizeof(uint64_t);
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                 IID_PPV_ARGS(&m_tsReadbackBuf))) || !m_tsReadbackBuf) {
+        m_tsQueryHeap.Reset();
+        return false;
+    }
+
+    void* mapped = nullptr;
+    D3D12_RANGE rr = { 0, static_cast<SIZE_T>(rd.Width) };
+    if (FAILED(m_tsReadbackBuf->Map(0, &rr, &mapped)) || !mapped) {
+        m_tsReadbackBuf.Reset();
+        m_tsQueryHeap.Reset();
+        return false;
+    }
+    m_tsReadbackMap = static_cast<const uint64_t*>(mapped);
+    m_tsEnabled = true;
+    return true;
+}
+
+void D3D12Backend::TransitionGpuPass(TsPassBucket nextBucket) {
+    if (!m_tsEnabled || !m_mainListOpen || !m_tsQueryHeap || m_frameIndex >= kBufferCount ||
+        !m_tsFrameStartRecorded[m_frameIndex]) {
+        return;
+    }
+    if (m_tsActiveBucket[m_frameIndex] == nextBucket) return;
+    const uint32_t cursor = m_tsCursor[m_frameIndex];
+    if (cursor >= kTsSlotsPerFrame - 1u) return;
+    const uint32_t base = m_frameIndex * kTsSlotsPerFrame;
+    m_commandList->EndQuery(m_tsQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + cursor);
+    m_tsSpanBucket[m_frameIndex][cursor] = static_cast<uint8_t>(nextBucket);
+    m_tsCursor[m_frameIndex] = cursor + 1u;
+    m_tsActiveBucket[m_frameIndex] = nextBucket;
+}
+
+CacheHealthSnapshot D3D12Backend::CaptureCacheHealth() const {
+    CacheHealthSnapshot s{};
+    const uint64_t hits = s_texSetHits.load(std::memory_order_relaxed);
+    const uint64_t misses = s_texSetMisses.load(std::memory_order_relaxed);
+    const uint64_t total = hits + misses;
+    s.texBindHitPct = total ? (100.0 * static_cast<double>(hits) / static_cast<double>(total)) : 100.0;
+    const TextureCacheStats tcs = m_textureCache.Stats();
+    s.texCacheEntries = tcs.entries;
+    s.texCacheResMb = tcs.residentBytes >> 20;
+    s.texCacheEvicts = tcs.evictions;
+    s.srvEpochWraps = m_epochs.srvEpochWraps;
+    const renderer::PipelineCacheStats pcs = m_pipelineCache.Stats();
+    s.dxilCacheHits = pcs.hits;
+    s.psoCompiles = pcs.queued;
+    s.resolvedCount = m_resolved.size();
+    return s;
+}
+
+void D3D12Backend::ReadbackGpuFrameTimestamp(uint32_t frameIdx) {
+    if (!m_tsEnabled || frameIdx >= kBufferCount || !m_tsFrameRecorded[frameIdx] || !m_tsReadbackMap || m_tsFrequency == 0) {
+        return;
+    }
+    m_tsFrameRecorded[frameIdx] = false;
+    const uint32_t spanCount = m_tsSpanCount[frameIdx];
+    if (spanCount == 0 || spanCount >= kTsSlotsPerFrame) return;
+    const uint32_t base = frameIdx * kTsSlotsPerFrame;
+    const uint64_t t0 = m_tsReadbackMap[base];
+    const uint64_t t1 = m_tsReadbackMap[base + spanCount];
+    if (t1 <= t0) return;
+
+    const double invFreqMs = 1000.0 / static_cast<double>(m_tsFrequency);
+    uint64_t bucketTicks[kTsBucketCount]{};
+    uint64_t totalValidTicks = 0;
+    for (uint32_t i = 0; i < spanCount; ++i) {
+        const uint64_t a = m_tsReadbackMap[base + i];
+        const uint64_t b = m_tsReadbackMap[base + i + 1u];
+        const uint8_t bkt = m_tsSpanBucket[frameIdx][i];
+        if (b > a && bkt < kTsBucketCount) {
+            const uint64_t dt = (b - a);
+            bucketTicks[bkt] += dt;
+            totalValidTicks += dt;
+        }
+    }
+    const double ms = static_cast<double>(totalValidTicks) * invFreqMs;
+    for (uint32_t b = 0; b < kTsBucketCount; ++b) {
+        const double pms = static_cast<double>(bucketTicks[b]) * invFreqMs;
+        m_avgPassMs[b] = (m_totalGpuSamples == 0) ? pms : (m_avgPassMs[b] * 0.9 + pms * 0.1);
+    }
+    m_lastGpuFrameMs = ms;
+    m_avgGpuFrameMs = (m_totalGpuSamples == 0) ? ms : (m_avgGpuFrameMs * 0.9 + ms * 0.1);
+    if (m_winGpuSamples == 0) {
+        m_winMinGpuMs = ms;
+        m_winMaxGpuMs = ms;
+    } else {
+        if (ms < m_winMinGpuMs) m_winMinGpuMs = ms;
+        if (ms > m_winMaxGpuMs) m_winMaxGpuMs = ms;
+    }
+    ++m_winGpuSamples;
+    ++m_totalGpuSamples;
+    if (m_totalGpuSamples == 1 || (m_totalGpuSamples % 120) == 0) {
+        MCLA_LOG_INFO("P2-GPU-TIME sample={} gpuMs={:.2f} avgMs={:.2f} minMs={:.2f} maxMs={:.2f} "
+                      "passAvg[shadow={:.2f} main3d={:.2f} postfx={:.2f} resolve={:.2f} scanout={:.2f}] "
+                      "(off: MCLA_NO_GPU_TIMESTAMPS=1)",
+                      m_totalGpuSamples, m_lastGpuFrameMs, m_avgGpuFrameMs, m_winMinGpuMs, m_winMaxGpuMs,
+                      m_avgPassMs[0], m_avgPassMs[1], m_avgPassMs[2], m_avgPassMs[3], m_avgPassMs[4]);
+        const CacheHealthSnapshot ch = CaptureCacheHealth();
+        MCLA_LOG_INFO("CACHE-HEALTH texBind={:.2f}% tex[entries={} resMB={} evict={}] "
+                      "srvWraps={} psoHits={} psoCompiles={} resolved={} "
+                      "srvTable[hit={} rebuild={} phit={} pbuild={} pfull={} genStale={}]",
+                      ch.texBindHitPct, ch.texCacheEntries, ch.texCacheResMb, ch.texCacheEvicts,
+                      ch.srvEpochWraps, ch.dxilCacheHits, ch.psoCompiles, ch.resolvedCount,
+                      m_srvTableCacheHits.load(std::memory_order_relaxed),
+                      m_srvTableRebuilds.load(std::memory_order_relaxed),
+                      m_srvPersistHits.load(std::memory_order_relaxed),
+                      m_srvPersistBuilds.load(std::memory_order_relaxed),
+                      m_srvPersistFull.load(std::memory_order_relaxed),
+                      m_srvGenStale.load(std::memory_order_relaxed));
+        m_winGpuSamples = 0;
+    }
+}
+
+void D3D12Backend::ReleaseGpuTimestampResources() {
+    if (m_tsReadbackBuf && m_tsReadbackMap) {
+        D3D12_RANGE wr = { 0, 0 };
+        m_tsReadbackBuf->Unmap(0, &wr);
+        m_tsReadbackMap = nullptr;
+    }
+    m_tsReadbackBuf.Reset();
+    m_tsQueryHeap.Reset();
+    m_tsEnabled = false;
+    m_tsInitAttempted = false;
+    m_tsFrameStartRecorded.fill(false);
+    m_tsFrameRecorded.fill(false);
+    m_tsCursor.fill(0);
+    m_tsSpanCount.fill(0);
+    m_avgPassMs.fill(0.0);
+}
+
 bool D3D12Backend::BeginFrameForDraw() {
    std::lock_guard<std::recursive_mutex> lock(m_mutex);
    if (m_batchDrawFrames && m_inFrame) {
-       static std::atomic<uint64_t> s_batchReuseLog{0};  // MD-32: m_batchDrawFrameReuses resets per frame
+       static std::atomic<uint64_t> s_batchReuseLog{0};
        const uint64_t n = ++m_batchDrawFrameReuses;
        if (ShouldLogRefusal(++s_batchReuseLog)) {
-           MCLA_LOG_WARN(
+           MCLA_LOG_DEBUG(
                "D3D12-DRAW-BATCH-REUSE #{} frameIndex={} presented={} drawn={} "
                "-- continued the open batch command list; the guest swap "
                "closes and presents it",
@@ -13999,19 +14646,7 @@ bool D3D12Backend::BeginFrameForDraw() {
 
 bool D3D12Backend::BeginFrame() {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
-    // 2026-10-02: EVERY exit below names itself. This function used to be
-    // five `return false`s with no log line on any of them, and it is the one
-    // boolean that gates the whole draw path: render_thread.cpp:3598 stores its
-    // result as `beganFrame`, and DRAW-CP-ISSUED then reports beginFrame=0 --
-    // a row that named the outcome and withheld the cause. MEASURED on
-    // build/w698.log (55,892 lines), which carries exactly two DRAW-CP-ISSUED
-    // rows, both beginFrame=0, and zero of every marker downstream of this
-    // gate, so the log could not say which of these five fired.
-    //
-    // The two conditions on the first line are SEPARATE refusals, not one: a
-    // backend that was never initialised and a frame that is already open are
-    // different faults with different fixes, and merging them into one token
-    // would have made the row ambiguous in exactly the case it exists for.
+
     if (!m_initialized) {
         RecordBeginFrameRefusal(BeginFrameGate::kNotInitialized, 0u, 0u);
         return false;
@@ -14023,15 +14658,25 @@ bool D3D12Backend::BeginFrame() {
     }
 
     if (!WaitForCurrentFrameGpuUnlocked()) {
-        // Unreachable from the check above TODAY: WaitForCurrentFrameGpu's only
-        // false path is its own `!m_initialized` (:3349), BeginFrame already
-        // tested the same flag while holding the same recursive mutex, and
-        // m_initialized is written only under that mutex (:525 true, :3875
-        // false). It is named rather than deleted so that if that invariant is
-        // ever broken the log says so instead of going quiet.
+
         RecordBeginFrameRefusal(BeginFrameGate::kFenceGate, m_frameIndex, 0u);
         return false;
     }
+    if (NullSrvTraceOn()) {
+        std::string sites;
+        uint32_t total = 0;
+        for (uint32_t i = 0; i < 2048u; ++i) {
+            const uint32_t c = g_nullSrvSite[i].exchange(0, std::memory_order_relaxed);
+            if (c) { total += c; sites += fmt::format(" L{}:{}", i, c); }
+        }
+        if (m_presentedFrames >= 2000u && m_presentedFrames < 3200u)
+            MCLA_LOG_ERROR("NULL-SRV-FRAME presented={} total={}{}", m_presentedFrames, total, sites);
+    }
+    m_flushMainAllocCursor[m_frameIndex] = 0;
+    for (uint32_t r = 0; r < kMaxMtRecorders; ++r) {
+        m_flushMtAllocCursor[m_frameIndex][r] = 0;
+    }
+    if (m_tsEnabled) ReadbackGpuFrameTimestamp(m_frameIndex);
 
     const uint64_t allocatorTargetFence = m_fenceValues[m_frameIndex];
     const uint64_t allocatorCompletedBefore = m_fence ? m_fence->GetCompletedValue() : 0;
@@ -14042,7 +14687,9 @@ bool D3D12Backend::BeginFrame() {
     if (FAILED(hr)) {
         if (m_commandList && m_mainListOpen) {
             (void)m_commandList->Close();
+            if (ReflCensusEnabled() || F9GarageT13Enabled()) ReflCensusInvalidateActive(kReflCensusInvalidBeginFrame);
             m_mainListOpen = false;
+            InvalidateUnsubmittedResolvedTextures();
             hr = m_commandAllocators[m_frameIndex]->Reset();
             allocatorRetried = true;
         }
@@ -14077,10 +14724,7 @@ bool D3D12Backend::BeginFrame() {
     m_mainBoundSamplerHeap = nullptr;
     hr = m_commandList->Reset(m_commandAllocators[m_frameIndex].Get(), nullptr);
     if (FAILED(hr)) {
-        static const bool s_noCmdlistRecover = [] {
-            const char* e = std::getenv("MCLA_NO_CMDLIST_RECOVER");
-            return e && e[0] == '1';
-        }();
+        static const bool s_noCmdlistRecover = MclaEnvFlagOn("MCLA_NO_CMDLIST_RECOVER");
         bool recovered = false;
         if (!s_noCmdlistRecover && m_device) {
             const HRESULT reason = m_device->GetDeviceRemovedReason();
@@ -14112,10 +14756,32 @@ bool D3D12Backend::BeginFrame() {
         }
     }
     m_mainListOpen = true;
+    ++m_mainSegmentEpoch;
     m_activePassTargets = GuestPassTargets{};
-    // New frame: invalidate SRV table caches so stale ring handles are never reused.
-    ++m_srvTableEpoch;
-    // Reset per-recorder allocators/lists and partitioned regions for this frame slot.
+
+    if (!m_tsInitAttempted) EnsureGpuTimestampResources();
+    if (m_tsEnabled && m_tsQueryHeap && m_commandList) {
+        const uint32_t base = m_frameIndex * kTsSlotsPerFrame;
+        m_commandList->EndQuery(m_tsQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base);
+        m_tsSpanBucket[m_frameIndex][0] = static_cast<uint8_t>(TsPassBucket::PostFx);
+        m_tsCursor[m_frameIndex] = 1u;
+        m_tsActiveBucket[m_frameIndex] = TsPassBucket::PostFx;
+        m_tsFrameStartRecorded[m_frameIndex] = true;
+    }
+
+    AdvanceSrvTableEpoch();
+
+    {
+        static const bool s_diag = std::getenv("MCLA_PRESENT_DIAG") != nullptr;
+        m_diagEnabled = s_diag;
+        if (m_diagEnabled) {
+            m_diagWorldDraws = 0;
+            m_diagLightDraws = 0;
+            m_diagDrawn = 0;
+            m_diagDroppedStart = g_dcDropped.load(std::memory_order_relaxed);
+        }
+    }
+
     if (m_mtRecorderCount > 1) {
         const uint32_t frameSlot = m_frameIndex;
         const uint32_t globalRingCap = SrvRingTablesPerFrame();
@@ -14181,16 +14847,18 @@ bool D3D12Backend::BeginFrame() {
             st.samplerTableGpu = neutralSamplerGpu;
         }
     }
-    // F-XXX: a fresh list has nothing bound. See the cache's declaration.
+
     m_boundTargetsValid = false;
     InvalidateDrawCaches();
 
     RefreshNoLastColour();
-    if (PixProbeEnabled()) {
+    if (PixProbeEnabled() || PixProbeCompareEnabled()) {
         s_pixprobe3d = {};
         s_pixprobe3dRingCount = 0;
         s_pixprobeFrame3dCount = 0;
         s_pixprobe3dRbCapturedThisFrame = false;
+        s_pixprobeCompareMask = 0;
+        s_pixprobeCompareDest = 0;
         for (bool& p : m_pixprobe3dRbPending) p = false;
     }
     if (g_f9State.load(std::memory_order_relaxed) == 1) F9ArmFrame();
@@ -14205,19 +14873,20 @@ bool D3D12Backend::BeginFrame() {
     m_srvRingFrameHadClamp = false;
     m_currentSrvTableGpu = m_srvHeap ? m_srvHeap->GetGPUDescriptorHandleForHeapStart()
                                      : D3D12_GPU_DESCRIPTOR_HANDLE{};
-    // F-900: snapshot the TRACKED guest-RT state before this frame records
-    // anything. If this frame is later abandoned, AbandonFrame restores it --
-    // the discarded recording never executed, so every state change it made to
-    // the flag was a lie about the resource's real state.
+
     m_guestRtStateAtFrameStart = m_guestRtState;
     SyncActiveRtState();
     for (auto& kv : m_rtCache) kv.second.stateAtFrameStart = kv.second.state;
     for (auto& kv : m_resolved) kv.second.stateAtFrameStart = kv.second.state;
-    for (auto& kv : m_resMips) kv.second.tex.stateAtFrameStart = kv.second.tex.state;
+    for (auto& kv : m_resMips) {
+        kv.second.tex.stateAtFrameStart = kv.second.tex.state;
+        kv.second.writeOrderAtListStart = kv.second.tex.lastWriteOrder;
+    }
     for (auto& kv : m_resolvedAlt) {
         for (ResolvedTex& r : kv.second) r.stateAtFrameStart = r.state;
     }
-    ++m_beginFrameBegins;
+    m_beginFrameBegins = m_epochs.BeginFrame();
+    if (g_p0BlackProbe) ++m_bfBegins;
     BumpRtPassEpoch();
     return true;
 }
@@ -14290,48 +14959,6 @@ bool D3D12Backend::EnsureFbTexture(uint32_t width, uint32_t height) {
     return true;
 }
 
-// ===========================================================================
-// F-650: the back-buffer arbiter -- exactly one writer per presented frame.
-//
-// WHICH SURFACE THE CONSOLE RENDERS INTO, and which one this host must
-// present. Measured from the guest's own frame-end path, not assumed. The
-// guest drives the Xenos display engine every frame; the last
-// PRESENT-SURF-AUDIT in build/w662.log (frame=292920, w662.log:797561) reads:
-//
-//   presents=292920 vdSwapCalls=146460 routeRatio=live
-//   vdObj=C6CDA6D0 vdInfo=004E0D30
-//   | resolved=CB17BF80 score=60 | phys=004E0D30 score=1 | kva=C04E0D30 score=0
-//   => resolved-partially-varied
-//
-// `routeRatio=live` is the load-bearing part: the guest really is issuing a
-// display-engine swap (146,460 of them), and that swap resolves to exactly ONE
-// scanout surface, guest VA 0xCB17BF80. Of the three candidates it is the only
-// one with anything in it -- score 60, "partially varied" -- while the swap's
-// own source (phys=004E0D30) and its KVA (C04E0D30) are both flat, score 1 and
-// 0. So on the console there is a single scanout image and this is it.
-//
-// WHY THAT FORCES ARRANGEMENT (a) -- draw into the surface that is presented.
-// 0xCB17BF80 is GUEST memory. The host's draws are not: they go through
-// DrawDynamicMeshWithPipeline into m_renderTargets[m_frameIndex], the D3D12
-// swapchain back buffer. Nothing in this backend writes guest memory, and
-// nothing establishes that 0xCB17BF80's bytes were produced by our draws -- they
-// are whatever the guest's own Xenos emulation left there. The two surfaces
-// cannot be reconciled by pointing them at each other.
-//
-// Arrangement (b) -- offscreen target, blit the guest framebuffer, composite --
-// is therefore not merely more work, it is the current defect in a more
-// expensive form. If the guest framebuffer is presented on top, the frame is
-// 100% blit and 0% draw, so the real geometry stays invisible exactly as it is
-// now and the draws become decoration -- which is the premise (b) requires them
-// to be. That premise is also contradicted by the guest's own behaviour:
-// DRAW-CP-DRAWN #20600 prim=8 vertices=3 indexed=0 is the guest issuing real
-// geometry, and those pixels exist ONLY in the host back buffer.
-//
-// So: the render target and the presented image are the SAME OBJECT. The draw
-// path owns it. The blit and the clear are refused, counted and named, instead
-// of being left to win the frame on a race.
-// ===========================================================================
-
 const char* D3D12Backend::FrameOwnerName(FrameOwner owner) {
     switch (owner) {
         case FrameOwner::Draw:  return "draw";
@@ -14341,40 +14968,6 @@ const char* D3D12Backend::FrameOwnerName(FrameOwner owner) {
     }
     return "none";
 }
-
-// ===========================================================================
-// F-761: THE PER-BUFFER WRITE LEDGER, AND THE REFUSAL IT MAKES POSSIBLE.
-//
-// WHAT QUESTION THIS EXISTS TO ANSWER, AND WHY THE ARBITER ABOVE CANNOT. The
-// arbiter answers "who may write the buffer that is current right now". It
-// cannot answer "has buffer N ever been written", because
-// PresentOwnedFrame advances m_frameIndex to
-// m_swapChain->GetCurrentBackBufferIndex() on EVERY present, so the previous
-// frame's ownership is discarded before anyone can ask about it. kBufferCount is
-// 3 (d3d12_backend.h:34) and the chain rotates through all three, which makes
-// "the buffer the window is showing" a different buffer from "the buffer the
-// last draw wrote" for two presents out of three.
-//
-// THE MEASUREMENT THAT PROVES THE ROTATION IS REAL, from build/w716.log by
-// timestamp. 17:07:53.702 is a ResizeBuffers (D3D12Backend: Resizing swap
-// chain to 1280x720), so all three back buffers are brand-new resources at that
-// instant and none of them holds anything. The first three presents after it
-// carry owner=clear, which reaches ClearRenderTargetView on
-// m_renderTargets[m_frameIndex] and then presents that same index -- so buffers
-// 0, 1 and 2 are each written by present #1, #2 and #3 respectively. Every
-// subsequent present rotates to the next index. That is why the draw-path
-// sample rows at 17:08:05.582 and .604 describe a DIFFERENT buffer from the one
-// the window was showing at 17:10:20.932 (presented=4400).
-//
-// WHY THE REFUSAL IS HERE AND NOT IN THE ARBITER. A clear, a blit and a draw
-// all WRITE; the refusal is about PRESENTING a resource whose contents were
-// never defined, which is a different question and belongs to the present. It
-// is deliberately a refusal and not a fix: charter F-609 forbids inventing a
-// pixel, and an undefined resource has no honest value to substitute -- not
-// black (a black frame is a measurement), not a held copy of the last good
-// frame (that is a cover-up), and not the placeholder constant (that is the
-// synthetic image F-758 deleted).
-// ===========================================================================
 
 void D3D12Backend::ResetBufferLedger(const char* why) {
     for (uint32_t i = 0; i < kBufferCount; ++i) {
@@ -14393,16 +14986,7 @@ void D3D12Backend::NoteBufferWrite(const char* how) {
     if (m_frameIndex >= kBufferCount) return;
     BufferLedger& led = m_ledger[m_frameIndex];
     led.everWritten = 1;
-    // F-763: THE CONTENT VERSION MOVES HERE AND NOWHERE ELSE. One bump per
-    // write, at the single chokepoint every write to this resource passes
-    // through, so contentSeq names a STATE of the resource rather than a moment
-    // on a clock. The four callers are measured: "draw-path-clear" (the draw
-    // path's own placeholder clear), "draw" (the draw call itself), "blit"
-    // (CopyResource from the composited framebuffer) and "clear"
-    // (ClearAndPresent's ClearRenderTargetView). Every other use of
-    // m_renderTargets[m_frameIndex] in this file copies OUT of it for a
-    // readback, reads its descriptor, transitions it, or resets it, and none of
-    // those changes a byte, so none of them may bump this.
+
     ++led.contentSeq;
     if (std::strcmp(how, "draw") == 0) {
         ++led.draws;
@@ -14436,68 +15020,6 @@ bool D3D12Backend::RefuseUnwrittenPresent(const char* ownerName) {
     return true;
 }
 
-// F-763: THE EMPTY BEAT IS HELD, NOT FLIPPED.
-//
-// THE DEFECT THIS REMOVES, MEASURED. build/w718.log, 150 s soak, 50,403 lines,
-// 4,400 flips. PresentOwnedFrame advances m_frameIndex to
-// m_swapChain->GetCurrentBackBufferIndex() on EVERY flip, kBufferCount is 3, and
-// the guest issued 2 draws (DRAW-CP-ISSUED #1 at 19:21:29.255 and #2 at
-// 19:21:29.301) then stopped. Every beat after that reached this file's
-// FrameOwner::None branch -- 4,041 clearRefused by the last FRAME-OWNER row at
-// 19:23:44.659 -- and each one flipped a DIFFERENT buffer into a window whose
-// last real content was the guest's.
-//
-// THE ROTATION IS THE FLASH, AND THE PIXELS PROVE IT. The four
-// LATE-FRAME-PIXEL rows (19:21:29.759 .. .859) sampled three consecutive beats
-// and read three different surfaces out of one window:
-//   #1 buffer=1 rgba=(15,25,56,255) distinctRgba=1  changedPx=0
-//   #2 buffer=2 rgba=(5,8,13,255)  distinctRgba=2  changedPx=230400
-//            changedBox=x0..639 y0..359
-//   #3 buffer=0 rgba=(0,0,0,0)    distinctRgba=1  changedPx=0
-// (15,25,56) is the startup clear's own colour -- render_thread.cpp:134 asks for
-// (0.06f, 0.10f, 0.22f, 1.0f), which is 15.3, 25.5, 56.1 in 8-bit -- and it is
-// the "dark blue" half of the flash the user reported. (0,0,0,0) is the "black"
-// half. Buffer 2 carries the guest's draw and is the only one of the three that
-// is guest content. So the window cycled navy -> guest -> zeros -> navy at the
-// 30 Hz heartbeat cadence, and nothing in the log said so, because every one of
-// those flips was a SUCCESS and reported as one.
-//
-// WHAT "NEW CONTENT" MEANS HERE, AND IT IS NOT A GUESS ABOUT THE GUEST. It is
-// BufferLedger::contentIsNew(): this resource's content version differs from the
-// version this same index last handed the compositor. Both halves are maintained
-// at the only two places that can know them -- NoteBufferWrite bumps contentSeq,
-// PresentOwnedFrame records contentShown -- and both are per-index, so the
-// question asked is "would flipping THIS buffer change the window", which is the
-// question a flip actually answers. Nothing here consults the guest, the clock,
-// or a frame counter.
-//
-// WHY HOLDING IS THE HONEST DISPLAY AND NOT A COVER-UP. The window keeps
-// displaying the guest's own last frame, byte for byte, because nothing has
-// overwritten it and nothing has been substituted into it. That is the same
-// thing a real console does when a title stops submitting frames. The
-// alternatives were measured, not argued: a held SYNTHETIC frame is what F-758
-// deleted and F-609 forbids; presenting an unwritten resource is what
-// RefuseUnwrittenPresent above refuses; and the only remaining option -- keep
-// flipping -- is the defect.
-//
-// WHAT THIS MUST NOT BECOME. F-760 is the defect immediately upstream of this
-// one: it froze displayed= at 360 for 136 s because the clear was refused and
-// the FRAME with it was abandoned, so a frame the guest HAD drawn never reached
-// the screen. The two differ in exactly one measurable way and the next soak
-// separates them. F-760 suppressed flips whose buffer held content the window
-// had not seen; this suppresses only flips whose buffer holds the bytes already
-// on screen. So a guest that draws presents on the draw's own flip -- contentSeq
-// moved, contentIsNew() is true, the flip is not gated -- and only the beats in
-// between are held. If a future soak shows a draw with no flip after it, this
-// has reproduced F-760 and is wrong.
-//
-// THE MARKER IS RATE-LIMITED, because a beat is ~30 Hz and an unbounded
-// per-beat line is how this tree has been burned before (see the 616,824-row
-// note at soak_census.py:65-66). ShouldLogRefusal is the house pattern: the
-// first 8, then every 200th, which is 29 lines across w718's 4,400 beats. Every
-// line carries shownTotal and heldTotal so a reader sees presented= standing
-// still while this counter climbs, which is the whole of the change in two
-// numbers.
 bool D3D12Backend::RefuseUnchangedPresent(const char* ownerName) {
     if (m_frameIndex >= kBufferCount) return false;
     const BufferLedger& led = m_ledger[m_frameIndex];
@@ -14524,44 +15046,18 @@ bool D3D12Backend::RefuseUnchangedPresent(const char* ownerName) {
 }
 
 bool D3D12Backend::MayWriteBackBuffer(FrameOwner owner) {
-    // T43.24 (2026-10-16, audit finding #1): the draw-path latch was
-    // PERMANENT â€” m_drawPathTookBackBuffer was set on the first
-    // PresentOwnedFrame(Draw) and never cleared, killing the guest's
-    // blit-present path (PresentBgra) and ClearAndPresent FOREVER after
-    // 2 draws. The "W6 blit proof" that justified it was for two synthetic
-    // paths that are now deleted (the file's own comment at :5642-5645
-    // says "keeps the W6 PresentBgra pipe proof alive" â€” that proof
-    // served its purpose and is retired).
-    //
-    // FIX: reset the latch when a GUEST PRESENT command arrives â€” a new
-    // guest frame is by definition newer than the last draw, and the
-    // guest's PresentKick path (PRESENT cmd â†’ PresentBgra) is the game's
-    // own mechanism for showing a frame. The draw path re-claims the
-    // buffer on its next PresentOwnedFrame(Draw) as before.
-    //
-    // The pre-draw window (gradient + blit before the first draw) is
-    // preserved: the latch is only set after a draw has ACTUALLY presented,
-    // and it is cleared on the next guest PRESENT, not on a timer.
+
     if (owner == FrameOwner::Blit) {
-        // A guest PRESENT is arriving: release the draw-path latch so
-        // the blit can write. The draw path re-claims on its next present.
+
         if (m_drawPathTookBackBuffer) {
             m_drawPathTookBackBuffer = false;
             MCLA_LOG_INFO("FRAME-OWNER latch released for guest PRESENT "
                           "(draw had claimed the buffer; blit may write now)");
         }
     }
-    // F-879 (2026-10-23, corrected by agent audit): RELEASE the draw-path latch
-    // for Clear, same as Blit. The guest's Clear for the next frame is a
-    // frame-boundary signal. The previous fix (owner==Clear && m_frameWriter==Draw)
-    // FAILED because PresentOwnedFrame:6226 resets m_frameWriter to None after
-    // every present, so by the time the next frame's Clear runs, m_frameWriter
-    // is None, not Draw. The latch (m_drawPathTookBackBuffer) is what blocks
-    // Clear -- release it exactly like the Blit path does above.
+
     if (owner == FrameOwner::Clear) {
-        // Subagent 1 fix: do NOT release m_drawPathTookBackBuffer for Clear once draws
-        // have started; allowing Clear to touch the back buffer destroys the drawn frame.
-        // Disable protection explicitly with MCLA_PROTECT_DRAW_BUFFER=0.
+
         static int s_protectDrawBuffer = -1;
         if (s_protectDrawBuffer < 0) {
             const char* e = std::getenv("MCLA_PROTECT_DRAW_BUFFER");
@@ -14586,9 +15082,7 @@ bool D3D12Backend::MayWriteBackBuffer(FrameOwner owner) {
         m_frameWriter = owner;
         return true;
     }
-    // A non-owner. Counted against the writer that lost, never into a shared
-    // bucket, so "the blit never ran" and "the blit ran and was stopped here"
-    // stay two different facts.
+
     uint64_t& counter = (owner == FrameOwner::Blit) ? m_blitRefused : m_clearRefused;
     const uint64_t n = ++counter;
     if (ShouldLogRefusal(n)) {
@@ -14601,11 +15095,6 @@ bool D3D12Backend::MayWriteBackBuffer(FrameOwner owner) {
     return false;
 }
 
-// F-650: the single sanctioned Present(). Before this, three functions each
-// closed, executed, presented, signalled and advanced m_frameIndex in their own
-// copy of the same eleven lines, so "which writer produced the frame" was not
-// recorded anywhere and could only be inferred from PRESENT-BLIT vs DRAW-CP
-// counts. The FRAME-OWNER row below is that fact, once per presented frame.
 void D3D12Backend::SetBatchDrawFrames(bool on) {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
     m_batchDrawFrames = on;
@@ -14616,40 +15105,10 @@ void D3D12Backend::SetBatchDrawFrames(bool on) {
                   on ? 1 : 0);
 }
 
-// F-899: THE FRAME END THE HOST NEVER HAD.
-//
-// Called from render_thread.cpp's `case RenderCommand::PRESENT` when the guest
-// really swaps. PresentOwnedFrame(FrameOwner::Draw) is what closes that list,
-// resolves the guest render target into the scan-out surface and presents --
-// i.e. the same tail one draw used to own, now owned by the frame instead of by
-// whichever draw happened to be first.
-void D3D12Backend::SrvRingPeakAndClamps(uint32_t& peak, uint32_t& clampPasses) {
-    std::unique_lock<std::recursive_mutex> lock(m_mutex);
-    peak = m_srvRingPassesFrame;
-    clampPasses = m_srvRingClampPassesFrame;
-}
-
 bool D3D12Backend::FlushDrawFrame() {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
     if (!m_initialized || !m_inFrame) return false;
-    // TEMP F-900 FLUSH-PROBE (env-gated, remove after execution is settled):
-    // stamp the guest RT RED immediately before the readback copy. If the
-    // readback then shows RED, the open batch list executes and the copy
-    // works, so all-black samples mean the guest draws really output black.
-    // If it still shows BLACK/ZERO, the executed list is empty (or the copy
-    // reads the wrong surface) and no draw-content theory can explain it.
-    {
-        static int s_probeRed = -1;
-        if (s_probeRed < 0) {
-            const char* e = std::getenv("MCLA_PROBE_FLUSH_RED");
-            s_probeRed = (e && e[0] == '1') ? 1 : 0;
-        }
-        if (s_probeRed == 1 && m_drawsIntoGuestRt && m_guestRt) {
-            const float red[4] = {1.0f, 0.0f, 0.0f, 1.0f};
-            m_commandList->ClearRenderTargetView(m_guestRtv, red, 0, nullptr);
-            MCLA_LOG_WARN("FLUSH-PROBE-RED stamped guest RT red before readback");
-        }
-    }
+
     static uint64_t s_lastReadbackPresent = 0;
     const bool readbackDue =
         m_drawReadbackAttempts == 0 ||
@@ -14663,32 +15122,183 @@ bool D3D12Backend::FlushDrawFrame() {
     const bool presented = PresentOwnedFrame(FrameOwner::Draw);
     ReportResolveReadback();
     if (rbRecorded) {
-        // Safe only after PresentOwnedFrame executed and signalled the list the
-        // copy was recorded into (ReportDrawReadback waits on that fence).
+
         ReportDrawReadback();
     }
     return presented;
 }
 
-bool D3D12Backend::PresentOwnedFrame(FrameOwner owner) {
-    if (m_isMinimized) {
+void D3D12Backend::QueuePresentBmpCapture() {
+    static const bool s_bmp = MclaEnvFlagOn("MCLA_BMP_DUMP");
+    if (!s_bmp || RenderScale() <= 1) return;
+    if (!m_commandList || !m_device) return;
+    if (m_frameIndex >= kBufferCount || !m_renderTargets[m_frameIndex]) return;
+    if (m_bmpCapturePending) return;
+    if (!IsBmpDumpDue(m_presentedFrames, false)) return;
+    s_lastBmpFrame = m_presentedFrames;
+    s_lastBmpTime = std::chrono::steady_clock::now();
+    ID3D12Resource* src = m_renderTargets[m_frameIndex].Get();
+    D3D12_RESOURCE_DESC sd = src->GetDesc();
+    UINT rows = 0;
+    UINT64 rowSize = 0, total = 0;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
+    m_device->GetCopyableFootprints(&sd, 0, 1, 0, &fp, &rows, &rowSize, &total);
+    if (total == 0) return;
+    if (!m_bmpCaptureRb || m_bmpCaptureSize < total) {
+        m_bmpCaptureRb.Reset();
+        D3D12_HEAP_PROPERTIES hp = {};
+        hp.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC bd = {};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = total;
+        bd.Height = 1;
+        bd.DepthOrArraySize = 1;
+        bd.MipLevels = 1;
+        bd.SampleDesc.Count = 1;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                     IID_PPV_ARGS(&m_bmpCaptureRb))))
+            return;
+        m_bmpCaptureSize = total;
+    }
+    const D3D12_RESOURCE_STATES st = m_batchDrawFrames ? D3D12_RESOURCE_STATE_PRESENT
+                                                      : D3D12_RESOURCE_STATE_RENDER_TARGET;
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = src;
+    b.Transition.StateBefore = st;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    (++g_dcBarriers, m_commandList)->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dst = {};
+    dst.pResource = m_bmpCaptureRb.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dst.PlacedFootprint = fp;
+    D3D12_TEXTURE_COPY_LOCATION copySrc = {};
+    copySrc.pResource = src;
+    copySrc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    copySrc.SubresourceIndex = 0;
+    m_commandList->CopyTextureRegion(&dst, 0, 0, 0, &copySrc, nullptr);
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b.Transition.StateAfter = st;
+    (++g_dcBarriers, m_commandList)->ResourceBarrier(1, &b);
+    m_bmpCaptureFp = fp;
+    m_bmpCaptureSeq = s_bmpSavedFs++;
+    m_bmpCaptureFence = m_currentFenceValue + 1;
+    m_bmpCapturePending = true;
+    if (std::FILE* sf = std::fopen("bmp_sidecar.csv", "a")) {
+        const auto nowT = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::fprintf(sf, "bmp=%u,present=%llu,ms=%llu\n", m_bmpCaptureSeq,
+                     (unsigned long long)(m_presentedFrames + 1), (unsigned long long)nowT);
+        std::fclose(sf);
+    }
+}
+
+void D3D12Backend::CompletePresentBmpCapture() {
+    if (!m_bmpCapturePending || !m_bmpCaptureRb || !m_fence) return;
+    if (m_fence->GetCompletedValue() < m_bmpCaptureFence) return;
+    D3D12_RANGE range = { 0, static_cast<SIZE_T>(m_bmpCaptureSize) };
+    void* base = nullptr;
+    if (FAILED(m_bmpCaptureRb->Map(0, &range, &base)) || !base) {
+        m_bmpCapturePending = false;
+        return;
+    }
+    const uint32_t w = m_bmpCaptureFp.Footprint.Width;
+    const uint32_t h = m_bmpCaptureFp.Footprint.Height;
+    const uint32_t pitch = m_bmpCaptureFp.Footprint.RowPitch;
+    uint64_t nonBlack = 0, totalPx = 0, lumaSum = 0;
+    for (uint32_t row = 0; row < h; row += 4) {
+        const uint8_t* r = static_cast<const uint8_t*>(base) + static_cast<size_t>(row) * pitch;
+        for (uint32_t col = 0; col < w; col += 4) {
+            const uint8_t* p = r + static_cast<size_t>(col) * 4u;
+            if (p[0] | p[1] | p[2]) ++nonBlack;
+            lumaSum += static_cast<uint64_t>(p[0]) + p[1] + p[2];
+            ++totalPx;
+        }
+    }
+    {
+        auto armF9Once = [&]() {
+            static uint64_t s_lastArm = 0;
+            if (m_presentedFrames < s_lastArm + 60ull) return;
+            s_lastArm = m_presentedFrames;
+            F9RequestCapture(0.5f, 0.5f);
+        };
+        static uint64_t s_prevLuma = 0;
+        const uint64_t lumaNow = totalPx ? lumaSum / totalPx : 0;
+        if (m_presentedFrames >= 2500u && s_prevLuma >= 24u && lumaNow * 3ull < s_prevLuma) {
+            static std::atomic<uint32_t> s_dimFrames{0};
+            const uint32_t dn = s_dimFrames.fetch_add(1) + 1;
+            if (dn <= 8u)
+                MCLA_LOG_WARN("P0-DIM-FRAME #{} presented={} luma={} prev={} ratio={:.3f} -- arming F9",
+                              dn, m_presentedFrames, lumaNow, s_prevLuma,
+                              static_cast<double>(lumaNow) / static_cast<double>(s_prevLuma));
+            if (dn <= 8u) armF9Once();
+        }
+        s_prevLuma = lumaNow;
+        if (m_presentedFrames >= 2500u && totalPx != 0 && nonBlack * 100ull < totalPx * 25ull) {
+            static std::atomic<uint32_t> s_bmpBlack{0};
+            const uint32_t bn = s_bmpBlack.fetch_add(1) + 1;
+            if (bn <= 8u)
+                MCLA_LOG_WARN("P0-BMP-BLACK #{} presented={} nonBlack={}/{} -- arming F9",
+                              bn, m_presentedFrames, nonBlack, totalPx);
+            armF9Once();
+        }
+    }
+    char name[64];
+    std::snprintf(name, sizeof(name), "d3d12_frame_%04u.bmp", m_bmpCaptureSeq);
+    if (FILE* f = std::fopen(name, "wb")) {
+#pragma pack(push, 1)
+        struct {
+            uint16_t bfType = 0x4D42;
+            uint32_t bfSize = 0;
+            uint16_t bfReserved1 = 0;
+            uint16_t bfReserved2 = 0;
+            uint32_t bfOffBits = 54;
+            uint32_t biSize = 40;
+            int32_t biWidth = 0;
+            int32_t biHeight = 0;
+            uint16_t biPlanes = 1;
+            uint16_t biBitCount = 32;
+            uint32_t biCompression = 0;
+            uint32_t biSizeImage = 0;
+            int32_t biXPelsPerMeter = 0;
+            int32_t biYPelsPerMeter = 0;
+            uint32_t biClrUsed = 0;
+            uint32_t biClrImportant = 0;
+        } hdr;
+#pragma pack(pop)
+        hdr.biWidth = static_cast<int32_t>(w);
+        hdr.biHeight = -static_cast<int32_t>(h);
+        hdr.bfSize = 54 + w * h * 4;
+        std::fwrite(&hdr, 1, sizeof(hdr), f);
+        std::vector<uint8_t> rowBuf(w * 4);
+        for (uint32_t row = 0; row < h; ++row) {
+            const uint8_t* srcRow = static_cast<const uint8_t*>(base) + static_cast<size_t>(row) * pitch;
+            for (uint32_t col = 0; col < w; ++col) {
+                rowBuf[col * 4 + 0] = srcRow[col * 4 + 2];
+                rowBuf[col * 4 + 1] = srcRow[col * 4 + 1];
+                rowBuf[col * 4 + 2] = srcRow[col * 4 + 0];
+                rowBuf[col * 4 + 3] = srcRow[col * 4 + 3];
+            }
+            std::fwrite(rowBuf.data(), 1, static_cast<size_t>(w) * 4u, f);
+        }
+        std::fclose(f);
+    }
+    D3D12_RANGE none = { 0, 0 };
+    m_bmpCaptureRb->Unmap(0, &none);
+    m_bmpCapturePending = false;
+}
+
+bool D3D12Backend::PresentOwnedFrame(FrameOwner owner) {    if (m_isMinimized) {
         AbandonFrame("minimized");
         return false;
     }
 
-    // F-XXX: THE RESOLVE, BEFORE THE LIST IS CLOSED. The guest's render
-    // target is copied into the scan-out surface HERE, on the same command
-    // list as the draws, so the copy sees the draws' output and the window
-    // shows the guest's render target rather than whatever the back buffer
-    // happened to hold. This is the console's EDRAM -> scanout copy (the
-    // guest's own copy registers are read and named by the resolve's row).
-    //
-    // IT RUNS ONLY FOR THE DRAW PATH. The clear path owns the back buffer
-    // itself (it clears it), and the blit path overwrites it wholesale, so
-    // neither may have the guest's render target copied over it.
     bool f9Resolved = false;
     if (owner == FrameOwner::Draw && m_drawsIntoGuestRt && !m_hadBackBufferDraw) {
-        // TEMP-PRESENT-ACT (pause black): 2 = log, 1 = also present the busiest RT when the selected one got < 8 draws.
+
         static const int s_pba = [] { const char* e = std::getenv("MCLA_TEMP_PRESENT_BY_ACTIVITY"); return e ? std::atoi(e) : 0; }();
         if (s_pba) {
             GuestRtEntry* best = nullptr; uint64_t bestKey = 0, bestD = 0;
@@ -14708,7 +15318,7 @@ bool D3D12Backend::PresentOwnedFrame(FrameOwner owner) {
             for (auto& kv : m_rtCache) kv.second.drawsAtPresent = kv.second.draws;
         }
         if (m_presentRt && m_presentRt->res) {
-            // RT-CACHE: present what the guest's last full-frame Resolve copied from.
+
             ActivateGuestRt(*m_presentRt);
             if (m_guestRtState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
                 D3D12_RESOURCE_BARRIER pb = {};
@@ -14722,17 +15332,83 @@ bool D3D12Backend::PresentOwnedFrame(FrameOwner owner) {
             }
             m_guestRtDrawn = true;
         }
+        if (g_p0BlackProbe) {
+            const uint64_t rectDirty = g_p0BlackRectDirty.load(std::memory_order_relaxed);
+            const uint64_t snapSkip = g_p0BlackSnapSkip.load(std::memory_order_relaxed);
+            const uint64_t snapChg = g_p0BlackSnapChg.load(std::memory_order_relaxed);
+            const uint64_t folded = g_p0BlackFolded.load(std::memory_order_relaxed);
+            const uint64_t s1Skip = g_p0BlackStage1Skip.load(std::memory_order_relaxed);
+            const uint64_t geoDrop = g_p0BlackGeoDrop.load(std::memory_order_relaxed);
+            const uint64_t dRectDirty = rectDirty - m_bfSeenRectDirty;
+            const uint64_t dSnapSkip = snapSkip - m_bfSeenSnapSkip;
+            const uint64_t dSnapChg = snapChg - m_bfSeenSnapChg;
+            const uint64_t dFolded = folded - m_bfSeenFolded;
+            const uint64_t dS1Skip = s1Skip - m_bfSeenStage1Skip;
+            const uint64_t dGeoDrop = geoDrop - m_bfSeenGeoDrop;
+            const bool compBad = m_bfQuadBase == 0x2D0u && (m_bfQuadDegen == 1u || m_bfQuadDegen == 2u);
+            const bool suspect =
+                m_bfBegins > 1 || m_bfRefusedQuad != 0 || m_bfWipeAfterDraw != 0 || compBad ||
+                (m_bfGuestRtDraws != 0 && m_bfQuadDraws == 0);
+            if (suspect || g_p0BlackProbeAll) {
+                const float* qpos = m_bfQuadPos;
+                MCLA_LOG_ERROR(
+                    "P0-BF present={} list={} begins={} owner={} draws={} quad={} composite={} compSeq={} "
+                    "compTgt={:03X} compGeom={} compPos=({},{}) ({},{}) ({},{}) refused={} refusedQuad={} "
+                    "why={:X} wipeAfterDraw={} rectDirty={} rectSeq={} rectWhy={} snapSkip={} snapChg={} "
+                    "folded={} s1Skip={} geoDrop={}",
+                    m_presentedFrames, m_beginFrameBegins, m_bfBegins, FrameOwnerName(owner),
+                    m_bfGuestRtDraws, m_bfQuadDraws, m_bfComposite, m_bfQuadSeq, m_bfQuadBase,
+                    m_bfQuadDegen, qpos[0], qpos[1], qpos[2], qpos[3], qpos[4], qpos[5],
+                    m_bfRefused, m_bfRefusedQuad, m_bfRefuseWhy, m_bfWipeAfterDraw, dRectDirty,
+                    g_p0BlackRectSeq.load(std::memory_order_relaxed),
+                    g_p0BlackRectWhy.load(std::memory_order_relaxed), dSnapSkip, dSnapChg,
+                    dFolded, dS1Skip, dGeoDrop);
+            }
+            m_bfSeenRectDirty = rectDirty;
+            m_bfSeenSnapSkip = snapSkip;
+            m_bfSeenSnapChg = snapChg;
+            m_bfSeenFolded = folded;
+            m_bfSeenStage1Skip = s1Skip;
+            m_bfSeenGeoDrop = geoDrop;
+            m_bfBegins = 0;
+            m_bfGuestRtDraws = 0;
+            m_bfQuadDraws = 0;
+            m_bfComposite = 0;
+            m_bfRefused = 0;
+            m_bfRefusedQuad = 0;
+            m_bfRefuseWhy = 0;
+            m_bfWipeAfterDraw = 0;
+            m_bfQuadBase = 0;
+            m_bfQuadDegen = 3;
+            m_bfQuadSeq = 0;
+            std::fill(std::begin(m_bfQuadPos), std::end(m_bfQuadPos), 0.0f);
+        }
+        TransitionGpuPass(TsPassBucket::Scanout);
         f9Resolved = ResolveGuestRenderTarget();
     }
-    // Close main list and any active MT recorder lists, then execute [main, mt...].
+
     std::vector<ID3D12CommandList*> execLists;
     execLists.reserve(1 + kMaxMtRecorders);
-    if (f9Resolved && m_mainListOpen && g_f9State.load(std::memory_order_relaxed) == 2) F9CopyBackBuffer();  // back buffer is PRESENT here
+    if (f9Resolved && m_mainListOpen && g_f9State.load(std::memory_order_relaxed) == 2) F9CopyBackBuffer();
+    if (m_tsEnabled && m_mainListOpen && m_tsFrameStartRecorded[m_frameIndex] && m_tsQueryHeap && m_tsReadbackBuf) {
+        const uint32_t base = m_frameIndex * kTsSlotsPerFrame;
+        const uint32_t cursor = std::min<uint32_t>(m_tsCursor[m_frameIndex], kTsSlotsPerFrame - 1u);
+        m_commandList->EndQuery(m_tsQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, base + cursor);
+        m_commandList->ResolveQueryData(m_tsQueryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+                                        base, cursor + 1u, m_tsReadbackBuf.Get(),
+                                        static_cast<UINT64>(base) * sizeof(uint64_t));
+        m_tsSpanCount[m_frameIndex] = cursor;
+        m_tsFrameRecorded[m_frameIndex] = true;
+        m_tsFrameStartRecorded[m_frameIndex] = false;
+    }
+    if (m_bmpCapturePending) CompletePresentBmpCapture();
+    QueuePresentBmpCapture();
     CloseActiveOcclusionQueriesBeforeClose();
     HRESULT hr = m_mainListOpen ? m_commandList->Close() : E_FAIL;
     m_mainListOpen = false;
     if (FAILED(hr)) {
         ++m_presentCloseFailures;
+        if (ReflCensusEnabled() || F9GarageT13Enabled()) ReflCensusInvalidateActive(kReflCensusInvalidPresentClose);
         const uint64_t cn = m_presentCloseFailures;
         if (ShouldLogRefusal(cn)) {
             MCLA_LOG_ERROR("PRESENT-CLOSE-FAILED #{} owner={} hr=0x{:08X} -- the "
@@ -14756,6 +15432,7 @@ bool D3D12Backend::PresentOwnedFrame(FrameOwner owner) {
         m_frameWriter = FrameOwner::None;
         m_boundTargetsValid = false;
         InvalidateDrawCaches();
+        InvalidateUnsubmittedResolvedTextures();
         if (m_drawsThisFrame > m_maxDrawsThisFrame)
             m_maxDrawsThisFrame = m_drawsThisFrame;
         m_drawsThisFrame = 0;
@@ -14781,22 +15458,23 @@ bool D3D12Backend::PresentOwnedFrame(FrameOwner owner) {
     m_activePassTargets = GuestPassTargets{};
 
     TEMP_RMCHK("pre-execute");
+    const bool traceSubmit = TempPerfStagesEnabled();
+    const int64_t executeStart = traceSubmit ? DcNowNs() : 0;
     m_commandQueue->ExecuteCommandLists(static_cast<UINT>(execLists.size()), execLists.data());
+    m_submittedResolveGeneration = m_resolveGeneration;
+    m_submittedMainSegmentEpoch = m_mainSegmentEpoch;
+    const int64_t executeUs = traceSubmit ? (DcNowNs() - executeStart) / 1000 : -1;
     TEMP_RMCHK("post-execute");
 
     const UINT syncInterval = m_graphicsSettings.vsync ? 1 : 0;
-    hr = m_swapChain->Present(syncInterval, (syncInterval == 0 && m_tearingSupported) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    BOOL exclusiveFs = FALSE;
+    if (syncInterval == 0 && m_tearingSupported) (void)m_swapChain->GetFullscreenState(&exclusiveFs, nullptr);
+    const int64_t presentStart = traceSubmit ? DcNowNs() : 0;
+    hr = m_swapChain->Present(syncInterval, (syncInterval == 0 && m_tearingSupported && !exclusiveFs) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    const int64_t presentUs = traceSubmit ? (DcNowNs() - presentStart) / 1000 : -1;
     m_lastPresentHr = hr;
-    if (TempPerfStagesEnabled() || PerfFramesOnly()) PerfOnPresent();
-    // F-XXX: A FAILED Present WAS INVISIBLE AT THE DEFAULT LOG LEVEL. The only
-    // row that ever printed m_lastPresentHr is FRAME-OWNER, which is INFO, and
-    // src/app.cpp:55 defaults the level to Error -- so a device removal at
-    // Present would leave no line at all in a soak. (Measured on w10/w11:
-    // zero [info] rows, so no FRAME-OWNER row exists in either log.) This row
-    // carries GetDeviceRemovedReason(), which is the one value that separates
-    // "this frame could not be shown" from "every later D3D12 call is
-    // undefined". DXGI_STATUS_OCCLUDED (0x087A0001) SUCCEEDS and does not
-    // reach here.
+    if (hr == S_OK && (traceSubmit || PerfFramesOnly())) PerfOnPresent(executeUs, presentUs);
+
     if (FAILED(hr)) {
         static uint64_t s_presentFailedRows = 0;
         const uint64_t pn = ++s_presentFailedRows;
@@ -14804,34 +15482,31 @@ bool D3D12Backend::PresentOwnedFrame(FrameOwner owner) {
             const HRESULT removed =
                 m_device ? m_device->GetDeviceRemovedReason() : E_FAIL;
             MCLA_LOG_ERROR(
-                "PRESENT-FAILED #{} hr=0x{:08X} syncInterval={} "
+                "PRESENT-FAILED #{} hr=0x{:08X} syncInterval={} exclusiveFs={} tearing={} "
                 "deviceRemoved=0x{:08X} frameIndex={} presented={} drawn={} "
                 "-- a failed Present is not just a dropped frame: if "
                 "deviceRemoved is non-zero, every later command-list call is "
                 "undefined",
-                pn, static_cast<uint32_t>(hr), syncInterval,
+                pn, static_cast<uint32_t>(hr), syncInterval, exclusiveFs ? 1 : 0, m_tearingSupported ? 1 : 0,
                 static_cast<uint32_t>(removed), m_frameIndex,
                 m_presentedFrames, m_drawOwnedFrames);
         }
     }
 
     m_currentFenceValue++;
-    // F-728: record the value on the SAME Signal, before m_frameIndex moves.
-    // The readback's wait has to name the list it is waiting for, and this is
-    // the only line that knows which value that is. Signalling is unchanged and
-    // unconditional; only the result is now inspected.
+
     const HRESULT signalHr = m_commandQueue->Signal(m_fence.Get(), m_currentFenceValue);
     const uint64_t f9Fence = m_currentFenceValue;
     if (SUCCEEDED(signalHr)) {
         s_lastSignalledFenceValue = m_currentFenceValue;
+        for (uint32_t table : m_srvPersistPending) {
+            m_srvPersist[table].lastUseFence = m_currentFenceValue;
+        }
+        m_srvPersistPending.clear();
     } else {
-        // F-900: a FAILED Signal leaves s_lastSignalledFenceValue stale, so the
-        // next readback's fenceTarget is an older value and the wait is skipped
-        // (fenceCompleted >= staleTarget) -- Map then returns whatever the
-        // previous completed copy left in the readback buffer, printed as a
-        // fresh sample. Previously this branch was an empty if with no else and
-        // no log, i.e. the same silent class as the Close() failure above.
+
         ++m_signalFailures;
+        if (ReflCensusEnabled() || F9GarageT13Enabled()) ReflCensusInvalidateActive(kReflCensusInvalidSignal);
         if (ShouldLogRefusal(m_signalFailures)) {
             MCLA_LOG_ERROR("PRESENT-SIGNAL-FAILED #{} value={} hr=0x{:08X} -- "
                            "Signal on m_fence failed; s_lastSignalledFenceValue "
@@ -14844,6 +15519,36 @@ bool D3D12Backend::PresentOwnedFrame(FrameOwner owner) {
         }
     }
     m_fenceValues[m_frameIndex] = m_currentFenceValue;
+    if (m_diagEnabled) {
+        const uint32_t dropped = g_dcDropped.load(std::memory_order_relaxed) - m_diagDroppedStart;
+        if (FILE* df = std::fopen("present_diag.csv", "a")) {
+            std::fprintf(df, "%llu,%llu,%u,%u,%u,%u\n",
+                         static_cast<unsigned long long>(m_presentedFrames),
+                         static_cast<unsigned long long>(m_beginFrameBegins),
+                         m_diagWorldDraws, m_diagLightDraws, m_diagDrawn, dropped);
+            std::fclose(df);
+        }
+        if ((m_presentedFrames % 30u) == 0u || (m_diagWorldDraws > 0u && m_diagLightDraws == 0u))
+            MCLA_LOG_WARN("PRESENT-DIAG presented={} frame={} worldDraws={} lightDraws={} attempts={} dropped={} "
+                          "(accepted draw attempts that write RT0 colour into base 0x400 / 0x1A0; not pixels changed)",
+                          m_presentedFrames, m_beginFrameBegins, m_diagWorldDraws, m_diagLightDraws,
+                          m_diagDrawn, dropped);
+        if (m_diagLightDraws == 0u && m_diagWorldDraws >= 100u) ++m_diagZeroStreak;
+        else if (m_diagWorldDraws >= 100u) m_diagZeroStreak = 0;
+        if (m_presentedFrames >= 2500u && m_diagZeroStreak >= 3u) {
+            static uint64_t s_lastMark = 0;
+            if (s_lastMark == 0u || m_presentedFrames > s_lastMark + 30u) {
+                s_lastMark = m_presentedFrames;
+                if (FILE* mf = std::fopen("light_pass_missing.txt", "w")) {
+                    std::fprintf(mf, "note=marker-only-no-arming presented=%llu frame=%llu worldDraws=%u lightDraws=0 attempts=%u dropped=%u\n",
+                                 static_cast<unsigned long long>(m_presentedFrames),
+                                 static_cast<unsigned long long>(m_beginFrameBegins),
+                                 m_diagWorldDraws, m_diagDrawn, dropped);
+                    std::fclose(mf);
+                }
+            }
+        }
+    }
     if (SUCCEEDED(signalHr)) {
         for (auto& r : m_retiredTargets)
             if (r.first == UINT64_MAX) r.first = m_currentFenceValue;
@@ -14866,34 +15571,25 @@ bool D3D12Backend::PresentOwnedFrame(FrameOwner owner) {
                 if (sb.fenceValue == UINT64_MAX) sb.fenceValue = m_currentFenceValue;
             }
         }
-        m_samplerBlocks = m_samplerHeaps[0].blocks;
     }
     PruneRetiredTargets();
-    // F-761: counted against the index that was just presented, BEFORE the
-    // advance below, so "how many times was this buffer shown" and "how many
-    // presents have there been" are two numbers a reader can divide.
+
     if (m_frameIndex < kBufferCount) {
         ++m_ledger[m_frameIndex].presents;
-        // F-763: and the CONTENT VERSION this flip showed. This is the only
-        // line that can say "the window is now displaying this resource's
-        // contentSeq", and it is placed before the m_frameIndex advance below
-        // for the same reason the presents++ above is: after the advance it
-        // names the wrong buffer. Every flip goes through here, so the
-        // bookkeeping cannot be forgotten on one path and remembered on three.
-        // The draw path's own flip lands here too, which is what makes
-        // "the guest drew again" a content change rather than a repeat.
+
         m_ledger[m_frameIndex].contentShown = m_ledger[m_frameIndex].contentSeq;
     }
     m_frameIndex = m_swapChain->GetCurrentBackBufferIndex();
     m_inFrame = false;
-    m_boundTargetsValid = false;  // list closed; see the cache's declaration
+    CompletePresentBmpCapture();
+    m_boundTargetsValid = false;
     if (SUCCEEDED(signalHr) && g_f9State.load(std::memory_order_relaxed) == 2) F9Finalize(f9Fence);
     InvalidateDrawCaches();
     BumpRtPassEpoch();
     if (m_drawsThisFrame > m_maxDrawsThisFrame)
         m_maxDrawsThisFrame = m_drawsThisFrame;
     m_drawsThisFrame = 0;
-    m_uploadOffset = 0; ++m_uploadEpoch;  // reset arena for the next frame (batch mode reuses the same region)
+    m_uploadOffset = 0; ++m_uploadEpoch;
 
     if (owner == FrameOwner::Draw) {
         m_drawPathTookBackBuffer = true;
@@ -14901,10 +15597,7 @@ bool D3D12Backend::PresentOwnedFrame(FrameOwner owner) {
     }
     m_frameWriter = FrameOwner::None;
 
-    // The one line a soak reads to answer "who painted this frame". Bounded by
-    // the house pattern: a per-present marker is exactly the kind that becomes
-    // 66% of a log if it is not.
-    {   // MEM-CACHES: once per second (time-gated, uncapped by count) -- AUDIT_MEMORY section 6
+    {
         static const bool s_memDiag = [] { const char* e = std::getenv("MCLA_LOG_LEVEL"); return e && e[0] != '6'; }();
         static int64_t s_memLastNs = 0;
         const int64_t memNow = s_memDiag ? std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() : 0;
@@ -14913,29 +15606,33 @@ bool D3D12Backend::PresentOwnedFrame(FrameOwner owner) {
             PROCESS_MEMORY_COUNTERS_EX pmc{}; pmc.cb = sizeof pmc;
             GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof pmc);
             uint64_t vramMb = 0;
+            uint64_t vramBudgetMb = 0;
             Microsoft::WRL::ComPtr<IDXGIAdapter3> a3;
             if (m_factory && m_device && SUCCEEDED(m_factory->EnumAdapterByLuid(m_device->GetAdapterLuid(), IID_PPV_ARGS(&a3)))) {
                 DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
-                if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) vramMb = vmi.CurrentUsage >> 20;
+                if (SUCCEEDED(a3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
+                    vramMb = vmi.CurrentUsage >> 20;
+                    vramBudgetMb = vmi.Budget >> 20;
+                }
             }
             const auto ts = m_textureCache.Stats();
             static size_t s_upPeakAll = 0; s_upPeakAll = std::max(s_upPeakAll, s_uploadPeakBytes);
             static uint64_t s_texPeakAll = 0; s_texPeakAll = std::max<uint64_t>(s_texPeakAll, ts.residentBytes);
-            MCLA_LOG_WARN("MEM-CACHES rss_mb={} commit_mb={} vram_mb={} rt={} ds={} resolved={} resStates={} texPool={} texCacheEntries={} texCacheMB={} texCachePeakMB={} psoCache={} untileMB={} vsCache={} psCache={} uploadPeakMB={} uploadPeakAllMB={} uploadRegionMB={} presented={}",
+            if (traceSubmit) {
+                MCLA_LOG_ERROR("PERF-VIDEO-MEM presented={} vramMiB={} budgetMiB={} uploadPeakMiB={} textureCacheMiB={}",
+                               m_presentedFrames, vramMb, vramBudgetMb, s_uploadPeakBytes >> 20, ts.residentBytes >> 20);
+            }
+            MCLA_LOG_WARN("MEM-CACHES rss_mb={} commit_mb={} vram_mb={} rt={} ds={} resolved={} resStates={} texPool={} texCacheEntries={} texCacheMB={} texCachePeakMB={} psoCache={} untileMB={} vsCache={} psCache={} uploadPeakMB={} uploadPeakAllMB={} uploadRegionMB={} presented={} vram_budget_mb={}",
                           pmc.WorkingSetSize >> 20, pmc.PrivateUsage >> 20, vramMb, m_rtCache.size(), m_dsCache.size(), m_resolved.size(),
                           m_resourceStates.size(), m_texturePoolSlots.size(), ts.entries, ts.residentBytes >> 20, s_texPeakAll >> 20,
                           m_pipelineCache.Size(), mcla::native::g_memUntileBytes.load() >> 20, mcla::native::g_memVsCache.load(),
-                          mcla::native::g_memPsCache.load(), s_uploadPeakBytes >> 20, s_upPeakAll >> 20, m_uploadRegionSize >> 20, m_presentedFrames);
+                          mcla::native::g_memPsCache.load(), s_uploadPeakBytes >> 20, s_upPeakAll >> 20, m_uploadRegionSize >> 20, m_presentedFrames, vramBudgetMb);
             s_uploadPeakBytes = 0;
         }
     }
     const uint64_t p = ++m_presentedFrames;
     if (ShouldLogRefusal(p)) {
-        // F-872 (F-864's S8): the Present HRESULT was bookkept in
-        // m_lastPresentHr but never printed, so "the frame reached the
-        // window" was unmeasurable from the log. 0x00000000 (or 0x087A0001
-        // OCCLUSION_MODE_1 for a minimized window) on every row is the
-        // positive control that the presents themselves are healthy.
+
         MCLA_LOG_INFO("FRAME-OWNER #{} owner={} presented={} drawn={} blitRefused={} "
                       "clearRefused={} conflicts={} presentHr={:08X}",
                       p, FrameOwnerName(owner), p, m_drawOwnedFrames, m_blitRefused,
@@ -14949,15 +15646,6 @@ bool D3D12Backend::PresentBgra(uint32_t width, uint32_t height, const uint8_t* p
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
     if (!m_initialized || m_isMinimized || !m_device || !pixels || width == 0 || height == 0) return false;
 
-    // F-650: this function is the SECOND writer to the back buffer, and the
-    // heavier of the two -- it ends in CopyResource(back, m_fbTexture), which
-    // overwrites every pixel the draw path produced. The refusal is taken HERE,
-    // before the staging Map and before the scale loop, because a blit that
-    // copies and then declines has already destroyed the frame it declined to
-    // own. Returning false is the whole contract: the caller (render_thread.cpp
-    // :971) turns a false into PRESENT-BLIT fail and then falls through to its
-    // clear-only fallback, which the arbiter will also refuse, so a frame the
-    // draw path owns is not repainted by anything on the way out.
     if (!MayWriteBackBuffer(FrameOwner::Blit)) return false;
 
     const uint32_t dstW = m_width;
@@ -14972,8 +15660,7 @@ bool D3D12Backend::PresentBgra(uint32_t width, uint32_t height, const uint8_t* p
     if (width == dstW && height == dstH) {
         std::memcpy(m_fbHost.data(), pixels, dstBytes);
     } else {
-        // Nearest-neighbor scale into the backbuffer-sized host buffer so a
-        // downsampled guest read still covers the full viewport.
+
         for (uint32_t y = 0; y < dstH; ++y) {
             const uint32_t sy = static_cast<uint32_t>(
                 (static_cast<uint64_t>(y) * height) / dstH);
@@ -14994,7 +15681,6 @@ bool D3D12Backend::PresentBgra(uint32_t width, uint32_t height, const uint8_t* p
     }
     if (!EnsureFbTexture(dstW, dstH)) return false;
 
-    // Fill the upload staging with the properly pitched rows.
     {
         void* mapped = nullptr;
         D3D12_RANGE readRange = {0, 0};
@@ -15020,17 +15706,11 @@ bool D3D12Backend::PresentBgra(uint32_t width, uint32_t height, const uint8_t* p
 
     ID3D12Resource* back = m_renderTargets[m_frameIndex].Get();
     if (!back) {
-        // 2026-10-02: this used to clear `m_inFrame` inline. It already
-        // released the latch, so it was never a wedge -- but it released HALF
-        // the state AbandonFrame clears (not m_frameWriter), and it was the one
-        // release in this file that produced no count, so "how many frames were
-        // dropped" had two different answers depending on which door dropped
-        // them. Routed through the same helper; the refusal is unchanged.
+
         AbandonFrame("blit:no-back-buffer");
         return false;
     }
 
-    // staging -> DEFAULT texture
     D3D12_TEXTURE_COPY_LOCATION dstLoc = {};
     dstLoc.pResource = m_fbTexture.Get();
     dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -15065,7 +15745,6 @@ bool D3D12Backend::PresentBgra(uint32_t width, uint32_t height, const uint8_t* p
 
     m_commandList->CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
 
-    // texture: COPY_DEST -> COPY_SOURCE; backbuffer: COPY_DEST -> PRESENT
     barrierCount = 0;
     {
         auto& b = barriers[barrierCount++];
@@ -15078,7 +15757,7 @@ bool D3D12Backend::PresentBgra(uint32_t width, uint32_t height, const uint8_t* p
     }
     (++g_dcBarriers, m_commandList)->ResourceBarrier(barrierCount, barriers);
     m_commandList->CopyResource(back, m_fbTexture.Get());
-    // F-761: the blit is a full-surface write to this buffer, counted as one.
+
     NoteBufferWrite("blit");
     barrierCount = 0;
     {
@@ -15091,9 +15770,6 @@ bool D3D12Backend::PresentBgra(uint32_t width, uint32_t height, const uint8_t* p
     }
     (++g_dcBarriers, m_commandList)->ResourceBarrier(barrierCount, barriers);
 
-    // F-650: the one sanctioned Present(). The Close/Execute/Present/Signal/
-    // frameIndex block this used to own verbatim is now shared, so the blit
-    // cannot present a frame the draw path also presented.
     m_stats.uploadsBytes += dstBytes;
     return PresentOwnedFrame(FrameOwner::Blit);
 }
@@ -15102,115 +15778,24 @@ bool D3D12Backend::ClearAndPresent(float r, float g, float b, float a) {
     std::unique_lock<std::recursive_mutex> lock(m_mutex);
     if (!m_initialized || m_isMinimized) return false;
 
-    // F-650: the third writer. ClearRenderTargetView is not a neutral no-op --
-    // it is a full-surface overwrite, so a clear-only present arriving after a
-    // drawn frame erases exactly the pixels the draw path just produced. This is
-    // the same last-writer-wins defect as the blit, one call earlier in the
-    // fallback chain, so it goes through the same arbiter and is refused the
-    // same way. Before any draw has presented it is still allowed: it is what
-    // keeps the window valid on the heartbeat presents that carry no geometry.
-    // F-760: THE CLEAR IS REFUSED, BUT THE FRAME IS NOT. This line used to be
-  // `if (!MayWriteBackBuffer(FrameOwner::Clear)) return false;` and that
-  // single `return false` is what froze the display.
-  //
-  // WHAT THE LATCH WAS FOR, AND WHY IT IS STILL ARMED. m_drawPathTookBackBuffer
-  // is set at :5157 on the first draw-owned present and is NEVER cleared. Its
-  // own comment at :5092-5096 said what it protects: "the W6 PresentBgra
-  // pipe proof (render_thread.cpp:152) and the pre-guest-content gradient
-  // (render_thread.cpp:1039) ... before any guest geometry arrives". BOTH
-  // of those are SYNTHETIC and both are now DELETED (F-758). The latch's
-  // stated justification no longer exists, but the flag survives and still
-  // disarms this path.
-  //
-  // MEASURED IN build/w715.log, 150 s soak. presented= is FROZEN at 360 for
-  // the whole run, and it reconciles with no slack:
-  //   1 startup clear + 355 heartbeat PRESENT + 2 blits + 2 draw presents
-  //   = 360
-  // Present command #358 is the first refusal, 472 ms after the second draw:
-  //   FRAME-OWNER REFUSED #1: writer=clear may not touch the back buffer;
-  //   owner=draw presented=360 drawn=2 blitRefused=0 clearRefused=1
-  // and FRAME-OWNER REFUSED then runs to #4000. So the guest's triangle WAS
-  // on screen for 19 ms (54.795 -> 54.814) and every frame after that was
-  // never presented at all. The window the user was looking at was 136 s
-  // stale, showing one all-black frame.
-  //
-  // WHY NOT SIMPLY ALLOW THE CLEAR. F-650's protection is sound and is KEPT:
-  // ClearRenderTargetView is a full-surface overwrite, so clearing here would
-  // erase the guest's pixels. The bug was never the refusal -- it was
-  // refusing the CLEAR and then abandoning the FRAME, which throws away the
-  // very content the refusal was protecting.
-  //
-  // SO: skip the clear, present the back buffer unmodified. Nothing is
-  // synthesised - whatever is in the buffer is what is shown, and
-  // FrameOwner::None says on the FRAME-OWNER row that no writer touched it.
-  //
-  // F-761: AND ONLY IF THAT BUFFER HAS BEEN WRITTEN. "Whatever is in the buffer"
-  // is only honest for a buffer something put something in. The chain rotates
-  // (PresentOwnedFrame advances m_frameIndex to
-  // m_swapChain->GetCurrentBackBufferIndex() on every present, and kBufferCount
-  // is 3), so this branch will eventually be asked to present an index that no
-  // clear, no blit and no draw ever touched, and presenting that shows
-  // uninitialised resource memory. Measured, not assumed, in build/w716.log:
-  // FRAME-OWNER #200 at 17:08:00.354 reads owner=clear drawn=0 clearRefused=0
-  // blitRefused=0, and clearRefused only starts incrementing once the draw path
-  // owns the back buffer, i.e. after the first DRAW present. So every one of
-  // presents #1 through #200 was an owner=clear present, and each of those
-  // recorded a ClearRenderTargetView on its own m_frameIndex before presenting
-  // that same index. With kBufferCount=3 that is >= 66 writes per index before
-  // the guest's first draw at 17:08:05.586, so all three indices were written.
-  // That is a fact about THAT run and not a guarantee -- a run that reached its
-  // first present without a clear would rotate onto an unwritten buffer on
-  // present #1. So the ledger decides, per buffer, and the refusal names the
-  // buffer rather than substituting a colour for it.
   if (!MayWriteBackBuffer(FrameOwner::Clear)) {
     if (!m_inFrame) {
       if (!BeginFrame()) return false;
     }
     if (RefuseUnwrittenPresent("none")) {
-      // Nothing was recorded into this frame, so it is closed unreferenced
-      // rather than executed. The window keeps whatever it was already showing,
-      // which is the honest state: this backend has no guest frame to put there.
+
       AbandonFrame("clear-refused-unwritten-back-buffer");
       return false;
     }
-    // F-763: AND NOW THE OTHER HALF OF "NOTHING TO SHOW". The buffer above was
-    // written by SOMETHING, at some point in the past -- which is a different
-    // question from whether it holds anything the window has not already been
-    // showing. This is the narrowest possible place for the hold: it is inside
-    // the branch whose ONLY act is to flip a buffer that no writer touched this
-    // beat, so the draw path (PresentOwnedFrame(FrameOwner::Draw), reached from
-    // DrawDynamicMeshWithPipeline), the blit (FrameOwner::Blit) and the
-    // allowed clear (FrameOwner::Clear) are all upstream of here and none of
-    // them can be reached by this gate.
-    //
-    // ORDER MATTERS AND IS THE POINT. This test sits BEFORE
-    // RecordLateFrameReadback, so a beat that changes nothing spends no
-    // GPU->CPU fence wait to re-measure bytes it already measured. That also
-    // means LATE-FRAME-PIXEL now samples only beats that CHANGED something --
-    // which is the honest population for a row whose stated subject is "which
-    // buffer the window was showing", since an unchanged window has one answer
-    // and the ledger below carries which buffer it was.
+
     if (RefuseUnchangedPresent("none")) {
-      // Same shape as the refusal above and for the same measured reason: this
-      // branch has recorded nothing into the list, so AbandonFrame closes it
-      // unreferenced and releases m_inFrame. AbandonFrame here is not a
-      // workaround and not a second gate -- it is the release, and the gate is
-      // RefuseUnchangedPresent.
+
       AbandonFrame("clear-refused-no-new-content");
       return false;
     }
-    // F-761: the sample of the frame the window is ACTUALLY showing. Recorded
-    // before the present, reported after it, so the fence discipline below is
-    // the one the draw path uses. It is the only pixel census in this file that
-    // can fire on a frame with no draw on it.
+
     const bool rbRecorded = RecordLateFrameReadback();
-    // No ClearRenderTargetView is recorded: the back buffer keeps the
-    // guest's pixels, and the frame is presented as it stands. The
-    // transition is already PRESENT because a preceding
-    // PresentOwnedFrame left it there, and BeginFrame() re-armed the
-    // frame if one was not open. If the readback above recorded a copy it
-    // also recorded the PRESENT transition the copy needs, so the state
-    // named here is the state that is there either way (the F-725 lesson).
+
     const bool presented = PresentOwnedFrame(FrameOwner::None);
     if (rbRecorded) {
       ReportLateFrameReadback();
@@ -15222,7 +15807,6 @@ bool D3D12Backend::ClearAndPresent(float r, float g, float b, float a) {
         if (!BeginFrame()) return false;
     }
 
-    // Transition render target buffer from PRESENT to RENDER_TARGET
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition.pResource = m_renderTargets[m_frameIndex].Get();
@@ -15237,66 +15821,15 @@ bool D3D12Backend::ClearAndPresent(float r, float g, float b, float a) {
 
     const float clearColor[4] = { r, g, b, a };
     m_commandList->ClearRenderTargetView(rtvHandle, clearColor, 0, nullptr);
-    // F-761: this clear is a write to the buffer that is about to be presented.
+
     NoteBufferWrite("clear");
 
-    // Transition render target back to PRESENT
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
 
     (++g_dcBarriers, m_commandList)->ResourceBarrier(1, &barrier);
 
-    // F-650: one sanctioned Present(). Note this copy of the block was also the
-    // only one of the three that never set m_lastPresentHr, so the last present
-    // status the backend reported was whichever of the other two ran last --
-    // another fact the triplication was hiding.
     return PresentOwnedFrame(FrameOwner::Clear);
-}
-
-// F-610: PresentDirect is DELETED, not fixed. It had zero callers
-// (grep over src/: the only two hits were this definition and the
-// d3d12_backend.h:53 declaration), and it is unsound as written: it
-// signalled a fence and advanced m_frameIndex WITHOUT executing a command
-// list, so the fence it waited on implied GPU work that never happened and
-// the next frame's back buffer index was chosen by a present with no
-// submission behind it. Every live present path in this backend
-// (DrawDynamicMeshWithPipeline :1487-1504, ClearAndPresent :1912-1932,
-// PresentBgra) closes + executes + presents atomically under m_mutex;
-// there is no caller that has already drawn to the back buffer and wants
-// only the flip, because those callers ARE the drawing. Wiring it would
-// require a real EndFrame split (see :1953) to know which draws to flush,
-// which is a backend restructure, not a fix to a dead function. Its
-// removal trigger was zero call sites; it is gone, and the honest
-// equivalent of "present what is already there" is the existing
-// ClearAndPresent, which submits its own clear rather than an empty list.
-
-void D3D12Backend::EndFrame() {
-    if (m_commandList && m_mainListOpen) {
-        CloseActiveOcclusionQueriesBeforeClose();
-        (void)m_commandList->Close();
-        m_mainListOpen = false;
-    }
-    if (m_mtRecorderCount > 1) {
-        for (uint32_t r = 0; r < m_mtRecorderCount; ++r) {
-            if (m_mtCommandLists[r] && m_mtRecorderState[r].listOpen) {
-                (void)m_mtCommandLists[r]->Close();
-                m_mtRecorderState[r].listOpen = false;
-            }
-            m_mtRecorderState[r].ResetFrameAccumulators();
-            m_mtRecorderState[r].ResetListBindState();
-        }
-    }
-    m_activePassTargets = GuestPassTargets{};
-    m_inFrame = false;
-    BumpRtPassEpoch();
-    // F-639: the texture cache's notion of "in flight" is a frame boundary, so
-    // this is where a resident texture stops being pinned. Nothing is FREED here
-    // -- eviction is the TextureCache's job and it skips in-flight entries
-    // (resource_cache.h:128-130) -- this only tells it which serial the GPU has
-    // passed, so an entry bound this frame is not the next eviction candidate
-    // while the copy is still in the queue.
-    ++m_frameSerial;
-    m_textureCache.NotifySubmitted(m_frameSerial);
 }
 
 void D3D12Backend::Shutdown() {
@@ -15305,8 +15838,8 @@ void D3D12Backend::Shutdown() {
 
     p0_audit::Global().Shutdown();
     WaitForGpu();
+    ReleaseGpuTimestampResources();
 
-    // Stop pipeline cache worker thread
     m_pipelineCache.StopWorker();
 
     if (m_fenceEvent) {
@@ -15314,13 +15847,7 @@ void D3D12Backend::Shutdown() {
         m_fenceEvent = nullptr;
     }
 
-    if (m_copyFenceEvent) {
-        CloseHandle(m_copyFenceEvent);
-        m_copyFenceEvent = nullptr;
-    }
-
     m_fence.Reset();
-    m_copyFence.Reset();
     for (uint32_t i = 0; i < kBufferCount; ++i) {
         m_renderTargets[i].Reset();
         m_commandAllocators[i].Reset();
@@ -15335,9 +15862,6 @@ void D3D12Backend::Shutdown() {
     m_copyQueue.Reset();
     m_swapChain.Reset();
 
-    // Phase 3 draw-path resources: clear the persistent upload mapping and
-    // release the cached resources so a Shutdown() -> Initialize() recovery
-    // path (device-lost) cannot touch a dangling m_uploadMap.
     if (m_uploadHeap) {
         m_uploadHeap->Unmap(0, nullptr);
         m_uploadHeap.Reset();
@@ -15360,11 +15884,18 @@ void D3D12Backend::Shutdown() {
     m_fbHost.shrink_to_fit();
     m_srvHeap.Reset();
     m_srvStagingHeap.Reset();
+    m_mirrorSrvHeap.Reset();
+    m_mirrorSrvCursor = 0;
+    m_mirrorRootSig.Reset();
+    for (auto& p : m_mirrorPsoModes) p.Reset();
+    m_mirrorRtvHeap.Reset();
     m_srvStagingFree.clear();
-    m_srvStagingNext = 1;
-    ++m_srvTableEpoch;
+    m_deferredStagingSrvFree.clear();
+    m_srvStagingNext = 2;
+    AdvanceSrvTableEpoch();
     m_mainSrvTableCache.Clear();
     for (auto& c : m_mtSrvTableCaches) c.Clear();
+    SrvPersistClear();
     s_frameSrvRingCursor.store(0, std::memory_order_relaxed);
     m_srvRingOffset = 0;
     m_currentSrvTableGpu = {};
@@ -15373,10 +15904,6 @@ void D3D12Backend::Shutdown() {
     m_rootSignature.Reset();
     m_resourceCache.Clear();
 
-    // F-639: resident textures and the samplers interned from them go with the
-    // device. The pool is cleared rather than left holding ComPtrs into a
-    // released device, which is what a Shutdown()->Initialize() recovery path
-    // would otherwise trip over.
     for (ResidentTexture& rt : m_texturePoolSlots) {
         rt.texture.Reset();
         rt.upload.Reset();
@@ -15391,7 +15918,10 @@ void D3D12Backend::Shutdown() {
     m_textureCache.Clear();
     m_retiredTargets.clear();
     m_retiredPlacedRanges.clear();
+    m_pendingTextureHeap = {};
     m_textureHeaps.clear();
+    m_textureUploadLayouts = {};
+    m_geoHeaps.clear();
     for (auto& chunk : m_texUploadChunks) {
         if (chunk.buffer && chunk.mapped) {
             chunk.buffer->Unmap(0, nullptr);
@@ -15401,7 +15931,6 @@ void D3D12Backend::Shutdown() {
     m_texUploadChunks.clear();
     BumpRtPassEpoch();
     m_guestSamplerIndex.clear();
-    m_guestSamplerBlockIndex.clear();
     for (auto& sh : m_samplerHeaps) {
         sh.heap.Reset();
         sh.blockIndex.clear();
@@ -15410,7 +15939,6 @@ void D3D12Backend::Shutdown() {
     }
     m_activeSamplerHeapIdx = 0;
     m_samplerHeapSwitched = false;
-    m_samplerBlocks.fill({});
     m_samplerHeap.Reset();
     m_guestRtvHeap.Reset();
     for (auto& h : m_guestNullRtvs) h = {};
@@ -15427,6 +15955,14 @@ void D3D12Backend::Shutdown() {
     for (uint32_t i = 0; i < kBufferCount; ++i) {
         m_pixprobe3dRb[i].Reset();
         m_pixprobe3dRbPending[i] = false;
+    }
+    for (uint32_t f = 0; f < kBufferCount; ++f) {
+        m_flushMainAllocPool[f].clear();
+        m_flushMainAllocCursor[f] = 0;
+        for (uint32_t r = 0; r < kMaxMtRecorders; ++r) {
+            m_flushMtAllocPool[f][r].clear();
+            m_flushMtAllocCursor[f][r] = 0;
+        }
     }
     for (uint32_t r = 0; r < kMaxMtRecorders; ++r) {
         m_mtCommandLists[r].Reset();
@@ -15471,35 +16007,6 @@ void D3D12Backend::Shutdown() {
     MCLA_LOG_INFO("D3D12Backend: Shutdown complete");
 }
 
-// Phase 4: Sampler state management (static samplers for root signature)
-uint32_t D3D12Backend::GetOrCreateStaticSampler(const D3D12_SAMPLER_DESC& desc) {
-    SamplerCacheKey key{ desc };
-    auto it = m_samplerCache.find(key);
-    if (it != m_samplerCache.end()) {
-        for (uint32_t i = 0; i < m_staticSamplerArray.size(); ++i) {
-            if (memcmp(&m_staticSamplerArray[i].Filter, &desc.Filter, sizeof(D3D12_SAMPLER_DESC)) == 0) return i;
-        }
-    }
-    D3D12_STATIC_SAMPLER_DESC staticDesc = {};
-    staticDesc.Filter = desc.Filter;
-    staticDesc.AddressU = desc.AddressU;
-    staticDesc.AddressV = desc.AddressV;
-    staticDesc.AddressW = desc.AddressW;
-    staticDesc.MipLODBias = desc.MipLODBias;
-    staticDesc.MaxAnisotropy = desc.MaxAnisotropy;
-    staticDesc.ComparisonFunc = desc.ComparisonFunc;
-    staticDesc.BorderColor = D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK;
-    staticDesc.MinLOD = desc.MinLOD;
-    staticDesc.MaxLOD = desc.MaxLOD;
-    staticDesc.ShaderRegister = 0;
-    staticDesc.RegisterSpace = 0;
-    staticDesc.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-    uint32_t index = static_cast<uint32_t>(m_staticSamplerArray.size());
-    m_staticSamplerArray.push_back(staticDesc);
-    m_samplerCache.emplace(SamplerCacheKey{ desc }, desc);
-    return index;
-}
-
 bool D3D12Backend::CreateRenderTargetView(ID3D12Resource* texture, DXGI_FORMAT format,
                                           D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle) {
     if (!texture || !m_device) return false;
@@ -15536,13 +16043,7 @@ bool D3D12Backend::ResolveRenderTarget(ID3D12Resource* srcRt, ID3D12Resource* ds
         }
         return false;
     }
-    // F-640: the prior states are the TRACKED ones, not the asserted
-    // RENDER_TARGET/COMMON the old code hardcoded. That assertion held only for
-    // the first resolve of a given resource; on the second pass D3D12 was told
-    // the source was in RENDER_TARGET when it was in RESOLVE_SOURCE from the
-    // previous call's tail transition, which is a barrier-state mismatch and a
-    // debug-layer error. TransitionResource with the right subresource is the
-    // single place that knows the tracked state, so the resolve goes through it.
+
     D3D12_RESOURCE_BARRIER in[2] = {};
     in[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     in[0].Transition.pResource = srcRt;
@@ -15559,11 +16060,6 @@ bool D3D12Backend::ResolveRenderTarget(ID3D12Resource* srcRt, ID3D12Resource* ds
 
     m_commandList->ResolveSubresource(dstTexture, 0, srcRt, 0, format);
 
-    // The tail states are recorded on the tracker so the NEXT resolve of the same
-    // resources starts from the truth. Note the source goes back to
-    // RENDER_TARGET because the source of an EDRAM resolve is a colour RT that
-    // the next pass keeps rendering into; the destination ends as a shader
-    // resource, which is what the following sampling pass needs.
     in[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
     in[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
     in[1].Transition.StateBefore = D3D12_RESOURCE_STATE_RESOLVE_DEST;
@@ -15576,133 +16072,6 @@ bool D3D12Backend::ResolveRenderTarget(ID3D12Resource* srcRt, ID3D12Resource* ds
     return true;
 }
 
-// F-640: the EDRAM-resolve entry point. Everything BuildResolveDesc decides is
-// honoured or refused -- see the header for the per-field list. The point of
-// routing through BuildResolveDesc (rather than trusting a caller-supplied DXGI
-// format) is that the resolve's legality is a property of the GUEST format: the
-// format table's isResolvable column, cross-checked against Xenia's ColorFormat
-// set at init, is the authority, and a host format alone cannot answer it.
-bool D3D12Backend::ResolveGuestSurface(uint32_t xenosFormat, uint32_t width, uint32_t height,
-                                      uint32_t sampleSelect, bool endianSwap, bool swapRedBlue,
-                                      bool clearSource, uint32_t extentX, uint32_t extentY,
-                                      uint32_t copyDestPitch, uint32_t copyDestHeight,
-                                      uint32_t guestBaseAddress, ID3D12Resource* srcRt,
-                                      ID3D12Resource* dstTexture) {
-    const native::TextureResolveDesc rd = native::BuildResolveDesc(
-        xenosFormat, width, height, sampleSelect, endianSwap, swapRedBlue, clearSource,
-        extentX, extentY, copyDestPitch, copyDestHeight, guestBaseAddress);
-
-    auto refuse = [&](const char* why) {
-        const uint64_t n = ++g_resolveRefusals;
-        if (ShouldLogRefusal(n)) {
-            MCLA_LOG_ERROR("D3D12Backend: EDRAM resolve refused #{}: {} (xenosFmt={} {} "
-                           "{}x{} sampleSelect={} endianSwap={} swapRB={} clearSrc={} "
-                           "extent={}x{} copyDest={}x{})",
-                           n, why, rd.xenosFormat, rd.formatName, rd.width, rd.height,
-                           rd.sampleSelect, rd.endianSwap ? 1 : 0, rd.swapRedBlue ? 1 : 0,
-                           rd.clearSource ? 1 : 0, rd.extent[0], rd.extent[1],
-                           rd.copyDestPitch, rd.copyDestHeight);
-        }
-        return false;
-    };
-
-    if (!rd.valid) {
-        return refuse(rd.refusal ? rd.refusal : "BuildResolveDesc-refused");
-    }
-    if (rd.isDepthResolve) {
-        return refuse("depth-resolve-needs-own-path");
-    }
-    if (rd.hostDxgiFormat == 0) {
-        return refuse("no-host-resolve-format");
-    }
-    if (rd.endianSwap || rd.swapRedBlue) {
-        // ResolveSubresource performs no channel swizzle and no byte swap, so
-        // honouring this would mean shipping an un-swizzled image.
-        return refuse("resolve-needs-swizzle-D3D12-ResolveSubresource-has-none");
-    }
-    if (rd.clearSource) {
-        // D3D12 has no copy-and-clear on a resource that is simultaneously the
-        // resolve source; the caller would have to issue a separate clear, which
-        // is a different command stream, not a flag on this one.
-        return refuse("resolve-clearSource-unsupported");
-    }
-    if (!srcRt || !dstTexture) {
-        return refuse(srcRt == nullptr ? "absent-resolve-source" : "absent-resolve-target");
-    }
-    // The destination's real format must be the one the resolve plan names, or
-    // ResolveSubresource would write bytes the destination cannot represent.
-    {
-        const DXGI_FORMAT dstFormat = dstTexture->GetDesc().Format;
-        if (dstFormat != static_cast<DXGI_FORMAT>(rd.hostDxgiFormat)) {
-            const uint64_t n = ++g_resolveRefusals;
-            if (ShouldLogRefusal(n)) {
-                MCLA_LOG_ERROR("D3D12Backend: EDRAM resolve refused #{}: destination format {} "
-                               "!= plan hostDxgiFormat {} (xenosFmt={} {})",
-                               n, static_cast<uint32_t>(dstFormat), rd.hostDxgiFormat,
-                               rd.xenosFormat, rd.formatName);
-            }
-            return false;
-        }
-        const D3D12_RESOURCE_DESC sd = srcRt->GetDesc();
-        if (sd.SampleDesc.Count <= 1) {
-            return refuse("resolve-source-is-not-MSAA");
-        }
-    }
-
-    // MSAA -> single-sample is exactly what ResolveSubresource does, so the guest
-    // sampleSelect (Sample0/Avg01/AvgAll/...) is NOT applied here. D3D12 always
-    // box-resolves. For AvgAll and the single-sample selects the result is the
-    // average, which differs from the guest's answer for a 2x/4x MSAA surface --
-    // that is a real, counted, named divergence rather than a silent one, and
-    // Sample0 is additionally a genuine semantic loss (the guest picked one
-    // sample, D3D12 averaged all of them).
-    if (rd.sampleSelect != static_cast<uint32_t>(native::GuestCopySampleSelect::AvgAll)) {
-        const uint64_t n = ++g_resolveRefusals;
-        if (ShouldLogRefusal(n)) {
-            MCLA_LOG_WARN("D3D12Backend: EDRAM resolve #{} is an APPROXIMATION: guest "
-                          "sampleSelect={} (xenosFmt={} {}), D3D12 ResolveSubresource always "
-                          "box-averages all samples",
-                          n, rd.sampleSelect, rd.xenosFormat, rd.formatName);
-        }
-    }
-
-    return ResolveRenderTarget(srcRt, dstTexture,
-                               static_cast<DXGI_FORMAT>(rd.hostDxgiFormat));
-}
-
-const D3D12_BLEND_DESC* D3D12Backend::GetOrCreateBlendState(const D3D12_BLEND_DESC& desc) {
-    BlendStateCacheKey key{ desc };
-    auto it = m_blendStateCache.find(key);
-    if (it != m_blendStateCache.end()) return &it->second;
-    auto [it2, inserted] = m_blendStateCache.emplace(BlendStateCacheKey{ desc }, desc);
-    return &it2->second;
-}
-
-const D3D12_DEPTH_STENCIL_DESC* D3D12Backend::GetOrCreateDepthStencilState(const D3D12_DEPTH_STENCIL_DESC& desc) {
-    DepthStencilStateCacheKey key{ desc };
-    auto it = m_depthStencilStateCache.find(key);
-    if (it != m_depthStencilStateCache.end()) return &it->second;
-    auto [it2, inserted] = m_depthStencilStateCache.emplace(DepthStencilStateCacheKey{ desc }, desc);
-    return &it2->second;
-}
-
-const D3D12_RASTERIZER_DESC* D3D12Backend::GetOrCreateRasterizerState(const D3D12_RASTERIZER_DESC& desc) {
-    RasterizerStateCacheKey key{ desc };
-    auto it = m_rasterizerStateCache.find(key);
-    if (it != m_rasterizerStateCache.end()) return &it->second;
-    auto [it2, inserted] = m_rasterizerStateCache.emplace(RasterizerStateCacheKey{ desc }, desc);
-    return &it2->second;
-}
-
-// F-641: genuinely per-subresource tracking. The previous version kept ONE state
-// and ONE subresource index per resource, which cannot describe a mip chain: it
-// could not say "mip 0 is PIXEL_SHADER_RESOURCE while mip 1 is COPY_DEST", and
-// it emitted the barrier on the remembered subresource rather than the requested
-// one, so the mipgen loop transitioned a resource it was not transitioning. The
-// `stateBefore` argument is now ADVISORY: the emitted barrier always names the
-// tracked state, because that is the only one D3D12 can verify. A caller whose
-// `stateBefore` disagrees with the tracker has a real bug, so that disagreement
-// is counted rather than silently obeyed.
 D3D12_RESOURCE_STATES D3D12Backend::TrackedState(ID3D12Resource* resource,
                                                 UINT subresource) const {
     if (!resource) return D3D12_RESOURCE_STATE_COMMON;
@@ -15745,7 +16114,7 @@ bool D3D12Backend::TransitionResource(ID3D12Resource* resource,
     if (subresource != D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES && tracked != stateBefore) {
         ++m_trackedStateDisagreements;
     }
-    if (tracked == stateAfter) return false;  // already there: no barrier
+    if (tracked == stateAfter) return false;
 
     D3D12_RESOURCE_BARRIER barrier = {};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -15758,106 +16127,17 @@ bool D3D12Backend::TransitionResource(ID3D12Resource* resource,
     return true;
 }
 
-bool D3D12Backend::BeginRenderPass(const D3D12Backend::RenderPassDesc& desc) {
-    if (!m_commandList || desc.rtvs.empty()) return false;
-    std::vector<D3D12_CPU_DESCRIPTOR_HANDLE> rtvHandles;
-    for (const auto& rtv : desc.rtvs) rtvHandles.push_back(rtv.cpuHandle);
-    D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle = {};
-    bool hasDsv = desc.dsv.has_value();
-    if (hasDsv) dsvHandle = desc.dsv->cpuHandle;
-    // F-XXX: guarded bind (same reason as the blit site above).
-    unsigned long passOmsetCode = 0;
-    if (!TryOMSetRenderTargets(m_commandList.Get(),
-                               static_cast<UINT>(rtvHandles.size()),
-                               rtvHandles.data(), FALSE,
-                               hasDsv ? &dsvHandle : nullptr, &passOmsetCode)) {
-        static std::atomic<uint32_t> s_passOmsetFaults{0};
-        const uint32_t fn =
-            s_passOmsetFaults.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (fn <= 8 || (fn % 200) == 0) {
-            MCLA_LOG_ERROR(
-                "PASS-OMSET-FAULT #{} code=0x{:08X} rtvs={} hasDsv={}",
-                fn, static_cast<unsigned>(passOmsetCode), rtvHandles.size(),
-                hasDsv ? 1 : 0);
-        }
-        return false;
-    }
-    m_boundTargetsValid = false;  // targets changed; see cache decl
-    InvalidateDrawCaches();
-    for (const auto& rtv : desc.rtvs) {
-        if (rtv.clear) {
-            m_commandList->ClearRenderTargetView(rtv.cpuHandle, rtv.clearColor, 0, nullptr);
-        }
-    }
-    if (hasDsv && (desc.dsv->clearDepth || desc.dsv->clearStencil)) {
-        D3D12_CLEAR_FLAGS flags = static_cast<D3D12_CLEAR_FLAGS>(0);
-        if (desc.dsv->clearDepth) flags |= D3D12_CLEAR_FLAG_DEPTH;
-        if (desc.dsv->clearStencil) flags |= D3D12_CLEAR_FLAG_STENCIL;
-        m_commandList->ClearDepthStencilView(dsvHandle, flags,
-                                             desc.dsv->depthClear, desc.dsv->stencilClear,
-                                             0, nullptr);
-    }
-    if (desc.viewport.Width > 0 && desc.viewport.Height > 0) {
-        m_commandList->RSSetViewports(1, &desc.viewport);
-    }
-    if (desc.scissor.right > desc.scissor.left && desc.scissor.bottom > desc.scissor.top) {
-        m_commandList->RSSetScissorRects(1, &desc.scissor);
-    }
-    m_activeRenderPass = desc;
-    return true;
 }
-
-void D3D12Backend::EndRenderPass() {
-    if (!m_activeRenderPass.has_value() || !m_commandList) return;
-    m_activeRenderPass.reset();
-}
-
-} // namespace mcla::native
-
-// =============================================================================
-// Phase 5: Captured DrawPacket Native Draw Implementation
-// =============================================================================
 
 namespace mcla::native {
 
-// F-645: THIN FORWARDER. The 100-line hand-rolled builder that used to live
-// here is deleted; the authoritative one is renderer::BuildGrcFvfInputLayout
-// (pipeline_cache.h:307-320), which is what the render thread's HashInputLayout
-// and the pipeline worker's CreateGraphicsPipelineState layout hash go through.
-//
-// Why the old body had to go rather than be kept as a fallback:
-//   * it used LANE-INDEX semantics (lane 5 -> TEXCOORD0, lane 13 -> TANGENT0)
-//     where grc_fvf_decode.h uses the architected lane->semantic map (4/5 =
-//     Colour0/1, 6-13 = TexCoord0-7, 14/15 = Tangent, 16/17 = Binormal), so a VS
-//     expecting COLOR0 could be fed lane 5 as TEXCOORD0;
-//   * it accepted all 16 type codes, including the ones grc_fvf_decode refuses
-//     (2/4/11-15 and any bound lane >= 16) as "unverified";
-//   * it DROPPED lanes 16-17 (loop bounded at 16) even though they decode;
-//   * it set D3D12_APPEND_ALIGNED_ELEMENT for every element instead of ordering
-//     by byteOffset, so the layout's offsets were implicit while the render
-//     thread's hash was over the decoded declaration -- two descriptions of one
-//     vertex stream that could and did disagree, which is the invariant
-//     PipelineKey::inputLayoutHash exists to prevent (pipeline_cache.h:24-28).
-//
-// The member stays because src/render_thread.cpp:498 calls it and that file is
-// owned by another agent; the declaration in d3d12_backend.h is unchanged, so
-// that call site keeps compiling with no edit on their side. When the render
-// thread's owner updates it, this can be deleted and the free function called
-// directly (pipeline_cache.h:316 already provides the same overload).
 std::vector<D3D12_INPUT_ELEMENT_DESC>
 D3D12Backend::BuildInputLayoutFromGrcFvf(const native::GrcFvfDesc& grcFvf)
 {
     std::vector<D3D12_INPUT_ELEMENT_DESC> layout;
-    // outDeclHash is passed as nullptr on purpose: this function's callers want
-    // the LAYOUT, and the render thread computes its own declaration hash from
-    // the same GrcFvfDesc (render_thread.cpp:500) -- asking for it here would
-    // publish a second hash of the same declaration and invite the two to drift.
+
     if (!renderer::BuildGrcFvfInputLayout(grcFvf, layout, nullptr)) {
-        // BuildGrcFvfInputLayout refuses rather than degrading: an invalid
-        // declaration, an unknown channel, or a declared fvfSize that disagrees
-        // with the computed stride. That is the right answer here, because
-        // kRefuseEmptyInputLayout is what stops a real PSO being built against a
-        // layout that does not describe the stream.
+
         const uint64_t n = ++g_layoutRefusals;
         if (ShouldLogRefusal(n)) {
             MCLA_LOG_WARN("BuildInputLayoutFromGrcFvf refused #{}: grc_fvf_decode says this "
@@ -15867,32 +16147,7 @@ D3D12Backend::BuildInputLayoutFromGrcFvf(const native::GrcFvfDesc& grcFvf)
         layout.clear();
         return layout;
     }
-    // 2026-10-04: EVERY ELEMENT, EVERY FIELD, appended at the END of this row.
-    //
-    // WHY THIS IS THE ONLY INPUT-LAYOUT DUMP IN THIS FILE. A
-    // D3D12_INPUT_ELEMENT_DESC is never converted into an ID3D12InputLayout
-    // anywhere in src/ -- CreateInputLayout has zero occurrences across the tree
-    // -- because the descriptors are handed straight to
-    // CreateGraphicsPipelineState as psoDesc.InputLayout
-    // (renderer/pipeline_cache.cpp:1910-1911) and are then unreachable: a
-    // D3D12 pipeline state reports none of its own fields. The live draw path
-    // therefore builds its layout in render_thread.cpp, from the guest vertex
-    // shader's own element table, and does not carry it into this layer at all
-    // (DynamicMeshDesc has no layout member, d3d12_backend.h:68-104).
-    //
-    // MEASURED, so the row is not mistaken for a live one: this function's
-    // literal occurs 0 times in build/w709.log, while the live layout is
-    // reported by render_thread's own row (w709.log:7497, `DRAW-CP-LAYOUT #1
-    // draw=1 elements=2`). So a zero of the row appended here is a tautology
-    // about THIS function, never a verdict on the layout the draw used. The
-    // dump is kept because this is the only site in this file that materialises
-    // descriptors at all, and it is the site that would carry the moment the
-    // declaration reaches the live path.
-    //
-    // FIELD ORDER IS WRITTEN OUT, never brace-initialised: the struct is
-    // (SemanticName, SemanticIndex, Format, InputSlot, AlignedByteOffset,
-    // InputSlotClass, InstanceDataStepRate). Assigning positionally into a
-    // braced list is how an offset silently becomes a format.
+
     {
         std::string dump;
         dump.reserve(layout.size() * 128u + 32u);
@@ -15901,8 +16156,7 @@ D3D12Backend::BuildInputLayoutFromGrcFvf(const native::GrcFvfDesc& grcFvf)
         std::snprintf(word, sizeof(word), "%u", static_cast<unsigned>(layout.size()));
         dump += word;
         for (size_t i = 0; i < layout.size(); ++i) {
-            // Field-by-field, into named locals first. The names are the struct's
-            // own, so a reader can check the assignment without the struct.
+
             const char* const semanticName = layout[i].SemanticName;
             const UINT semanticIndex = layout[i].SemanticIndex;
             const DXGI_FORMAT format = layout[i].Format;
@@ -15952,38 +16206,6 @@ D3D12Backend::BuildInputLayoutFromGrcFvf(const native::GrcFvfDesc& grcFvf)
     }
 }
 
-renderer::PipelineState D3D12Backend::BuildPipelineStateFromPacket(const native::DrawPacket& packet)
-{
-    renderer::PipelineState state = {};
-
-    // Target formats - default to R8G8B8A8_UNORM
-    state.targetFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    state.depthStencilFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
-
-    // Blend state hash - extract from paClipCntl / other registers
-    state.blendState = packet.paClipCntl ^ 0x12345678;
-
-    // Raster state hash - extract cull mode, fill mode from paClipCntl / paSuScModeCntl
-    state.rasterState = packet.paClipCntl ^ packet.paSuScModeCntl;
-
-    // Depth-stencil state hash
-    state.depthStencilState = packet.paClVteCntl ^ 0xABCDEF00;
-
-    // Primitive topology
-    switch (packet.primType) {
-        case 0: state.topology = 0; break; // Triangle
-        case 1: state.topology = 0; break; // Triangle strip
-        case 2: state.topology = 1; break; // Line
-        case 3: state.topology = 1; break; // Line strip
-        case 4: state.topology = 2; break; // Point
-        default: state.topology = 0; break;
-    }
-
-    state.sampleCount = 1;
-
-    return state;
-}
-
 bool D3D12Backend::UploadPacketGeometry(const native::DrawPacket& packet,
                                         D3D12_GPU_VIRTUAL_ADDRESS& vbGpu,
                                         D3D12_GPU_VIRTUAL_ADDRESS& ibGpu,
@@ -15992,16 +16214,14 @@ bool D3D12Backend::UploadPacketGeometry(const native::DrawPacket& packet,
                                         uint32_t& indexCount,
                                         DXGI_FORMAT& indexFormat)
 {
-    // Get active guest memory view
+
     auto& memView = mcla::native::GetActiveGuestMemoryView();
 
-    // Upload vertex buffer
     if (packet.vertexStreamCount == 0) {
         MCLA_LOG_WARN("UploadPacketGeometry: no vertex streams in packet");
         return false;
     }
 
-    // For now, use first vertex stream
     const auto& stream = packet.vertexStreams[0];
     if (!stream.guestAddress || stream.stride == 0) {
         MCLA_LOG_WARN("UploadPacketGeometry: invalid vertex stream 0 (addr=0x%08X stride=%u)",
@@ -16009,14 +16229,12 @@ bool D3D12Backend::UploadPacketGeometry(const native::DrawPacket& packet,
         return false;
     }
 
-    // Read vertex data from guest memory
     if (!memView.IsValidRange(stream.guestAddress, stream.stride * packet.indexCount)) {
         MCLA_LOG_WARN("UploadPacketGeometry: vertex stream out of bounds (addr=0x%08X stride=%u count=%u)",
                       stream.guestAddress, stream.stride, packet.indexCount);
         return false;
     }
 
-    // For now, use the test vertex stride (28 bytes) since our test PSO expects that
     vertexStride = 28;
     vertexCount = packet.indexCount;
 
@@ -16026,13 +16244,11 @@ bool D3D12Backend::UploadPacketGeometry(const native::DrawPacket& packet,
         return false;
     }
 
-    // Upload vertex buffer
     vbGpu = 0;
     uint8_t* vbDst = MapUpload(vertexData.size(), D3D12_TEXTURE_DATA_PITCH_ALIGNMENT, vbGpu);
     if (!vbDst) return false;
     std::memcpy(vbDst, vertexData.data(), vertexData.size());
 
-    // Upload index buffer
     if (packet.indexType == 1) {
         indexFormat = DXGI_FORMAT_R32_UINT;
     } else {
@@ -16040,14 +16256,13 @@ bool D3D12Backend::UploadPacketGeometry(const native::DrawPacket& packet,
     }
     indexCount = packet.indexCount;
 
-    // Check if we have a cached index buffer for this packet's index data
     ResourceKey ibKey = { ResourceKind::Buffer, packet.indexBufferAddress, packet.indexBufferSize, 0, 0 };
     ResourceEntry ibEntry;
     if (m_resourceCache.Find(ibKey, ibEntry)) {
         ibGpu = ibEntry.handle;
         MCLA_LOG_INFO("UploadPacketGeometry: using cached index buffer 0x%llx", ibGpu);
     } else {
-        // Upload index buffer data
+
         if (!memView.IsValidRange(packet.indexBufferAddress, packet.indexBufferSize)) {
             MCLA_LOG_WARN("UploadPacketGeometry: index buffer out of bounds (addr=0x%08X size=%u)",
                           packet.indexBufferAddress, packet.indexBufferSize);
@@ -16065,7 +16280,6 @@ bool D3D12Backend::UploadPacketGeometry(const native::DrawPacket& packet,
         if (!ibDst) return false;
         std::memcpy(ibDst, indexData.data(), indexData.size());
 
-        // Cache the index buffer for future frames
         ResourceEntry entry = { ibGpu, 0, false };
         m_resourceCache.Insert(ibKey, entry);
         MCLA_LOG_INFO("UploadPacketGeometry: cached new index buffer 0x%llx", ibGpu);
@@ -16074,37 +16288,6 @@ bool D3D12Backend::UploadPacketGeometry(const native::DrawPacket& packet,
     return true;
 }
 
-// F-610: DrawCapturedPacket is DELETED, not fixed. Its call count was zero
-// (grep over src/ found only this definition and the d3d12_backend.h
-// declaration), and it could not have worked if it had been called:
-//
-//  1. It built DynamicMeshDesc with vertexBytes=nullptr / vertexBytesSize=0
-//     on the "already uploaded" assumption, but DrawDynamicMeshWithPipeline
-//     guards exactly that at :1366 (!vertexBytes || vertexBytesSize == 0 ||
-//     vertexCount == 0 -> return false). Every call returned false silently,
-//     with no log and no stat, so nothing would have noticed.
-//  2. It hardcoded vertexStride=28 while vertexCount came from the real
-//     packet, so even past the guard the stride and the count disagreed with
-//     the packet's own layout.
-//  3. It called GetOrCompile with empty VS/PS HLSL (old :2464-2466), which
-//     the pipeline cache worker drops on sight
-//     (src/renderer/pipeline_cache.cpp:244-249, "missing device or empty
-//     HLSL"), so the only PSO it could ever get was the test PSO it then
-//     fell back to anyway.
-//
-// Fixing it properly means giving DrawDynamicMesh a real pre-uploaded-vertex
-// path (a cachedVertexGpu on DynamicMeshDesc alongside cachedIndexGpu) and a
-// real shader source, i.e. new backend surface for a feature with no caller
-// and no guest capture behind it. That is speculative, not a fix, so the
-// function is gone and BuildPipelineStateFromPacket / UploadPacketGeometry
-// (its only two helpers) go with it rather than sit here as unreferenced
-// code with no honest caller. The live equivalent is the DRAW_CAPTURED
-// command path in src/render_thread.cpp, which does route real guest
-// geometry through the staging-upload path via DrawDynamicMesh and is where
-// a revived capture belongs. DELETION TRIGGER: zero call sites.
-
-
-// Phase 3 MT: recorder-aware overloads.
 uint32_t D3D12Backend::BindGuestTextures(const GuestTextureEntry* entries, uint32_t count) {
     return BindGuestTextures(entries, count, nullptr);
 }
@@ -16120,9 +16303,6 @@ bool D3D12Backend::DrawDynamicMeshWithPipeline(const DynamicMeshDesc& desc, ID3D
     return DrawDynamicMeshWithPipeline(desc, pipeline, &rec);
 }
 
-// ---------------------------------------------------------------------------
-// F9 OWNER PIXEL PROBE -- see g_f9State. Output: owner_reports/f9_<stamp>.{png,txt} + _ps_<hash>.hlsl.
-// ---------------------------------------------------------------------------
 void D3D12Backend::F9RequestCapture(float u01, float v01) {
     int idle = 0;
     g_f9ReqU.store(u01); g_f9ReqV.store(v01);
@@ -16133,14 +16313,395 @@ bool D3D12Backend::F9Active() {
     const int s = g_f9State.load(std::memory_order_relaxed);
     return s == 1 || s == 2;
 }
-void D3D12Backend::F9NotePsHlsl(uint64_t psHash, const std::string& hlsl) {
+uint32_t D3D12Backend::F9NotePsHlsl(uint64_t psHash, const std::string& hlsl) {
+    if (!psHash || hlsl.empty()) return 0;
     std::lock_guard<std::mutex> lk(g_f9HlslMu);
-    if (g_f9Hlsl.size() < 4096u) g_f9Hlsl.emplace(psHash, hlsl);
+    const auto found = g_f9Hlsl.find(psHash);
+    if (found != g_f9Hlsl.end()) {
+        const auto& variants = found->second;
+        for (uint32_t i = 0; i < variants.size(); ++i)
+            if (variants[i] == hlsl) return i + 1;
+    }
+    if (g_f9SourceCount >= 4096u) return 0;
+    auto& variants = g_f9Hlsl[psHash];
+    variants.push_back(hlsl);
+    ++g_f9SourceCount;
+    return static_cast<uint32_t>(variants.size());
+}
+
+void D3D12Backend::ReflCensusNoteMiss(uint32_t gb, uint64_t psProgramHash, uint32_t shaderSlot,
+                                      uint32_t reason, const char* status) {
+    const uint64_t key = ReflCensusMissKey(gb, psProgramHash, shaderSlot, reason);
+    if (std::find(m_reflCensusMissTuples.begin(), m_reflCensusMissTuples.end(), key) !=
+        m_reflCensusMissTuples.end()) return;
+    if (m_reflCensusMissTuples.size() >= kReflCensusMissLogCap) return;
+    m_reflCensusMissTuples.push_back(key);
+    MCLA_LOG_WARN("REFL-CENSUS-TUPLE base={:08X} ps={:016X} slot={} status={} mode=targeted readback=skipped",
+                  gb, psProgramHash, shaderSlot, status);
+}
+
+bool D3D12Backend::ReflCensusEnsureReadback() {
+    if (m_reflCensus.rb) return true;
+    if (!m_device) return false;
+    const uint32_t slots = kReflCensusMaxRecs + (ReflShadowEnabled() ? 1u : 0u) +
+                           (F9GarageT13Enabled() ? D3D12Backend::kF9GarageMaxSamples : 0u);
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC bd = {};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = uint64_t(slots) * kReflCensusRecBytes;
+    bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(m_device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                 IID_PPV_ARGS(&m_reflCensus.rb)))) {
+        m_reflCensus.rb.Reset();
+        return false;
+    }
+    return true;
+}
+
+void D3D12Backend::ReflCensusCapture(uint32_t gb, uint32_t resolveKey, ResolvedTex& tex,
+                                     const D3D12_SHADER_RESOURCE_VIEW_DESC& srv,
+                                     uint32_t shaderSlot, uint32_t stagingSlot, uint64_t drawOrder,
+                                     uint64_t commandOrder, const char* priority, const char* source,
+                                     bool fromMipChain, uint64_t psProgramHash,
+                                     ID3D12GraphicsCommandList* cl) {
+    uint32_t expectW = 0, expectH = 0;
+    if (gb == 0x1C774000u) { expectW = 256u; expectH = 256u; }
+    else if (gb == 0x1F2A0000u) { expectW = 64u; expectH = 32u; }
+    else return;
+    ++m_reflCensusSeen;
+    if (m_reflCensus.invalid != 0) { ++m_reflCensusSkipped; return; }
+    const bool targeted = ReflCensusTargeted();
+    if (targeted && !ReflCensusTupleVerified(gb, psProgramHash, shaderSlot)) {
+        if (psProgramHash == 0) {
+            ++m_reflCensusPsUnknown;
+            ReflCensusNoteMiss(gb, psProgramHash, shaderSlot, kReflCensusMissPsUnknown, "ps-unknown");
+        } else {
+            ++m_reflCensusTupleMiss;
+            ReflCensusNoteMiss(gb, psProgramHash, shaderSlot, kReflCensusMissTuple, "tuple-not-verified");
+        }
+        return;
+    }
+    if (!cl || !tex.res || !m_device) {
+        if (targeted) {
+            ++m_reflCensusResReject;
+            ReflCensusNoteMiss(gb, psProgramHash, shaderSlot, kReflCensusMissResource,
+                               !cl ? "no-command-list"
+                                   : (!tex.res ? "no-actual-srv-resource" : "no-device"));
+        }
+        return;
+    }
+    uint32_t sameBase = 0;
+    for (const ReflCensusRec& r : m_reflCensus.recs) {
+        if (r.guestBase != gb) continue;
+        if (targeted) {
+            if (r.res.Get() == tex.res.Get() && r.psProgramHash == psProgramHash &&
+                r.shaderSlot == shaderSlot && r.resolveKey == resolveKey &&
+                r.fromMipChain == (fromMipChain ? 1u : 0u) && r.contentGen == tex.contentGen &&
+                r.lastWriteOrder == tex.lastWriteOrder && r.resolves == tex.resolves &&
+                r.hasPageEpoch == (tex.hasGuestPageEpoch ? 1u : 0u) &&
+                (r.hasPageEpoch == 0 || r.pageEpoch == tex.guestPageEpoch) &&
+                r.viewFmt == srv.Format && r.srvMap == srv.Shader4ComponentMapping &&
+                srv.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D && srv.Texture2D.PlaneSlice == 0u &&
+                r.viewMip == srv.Texture2D.MostDetailedMip && r.viewMips == srv.Texture2D.MipLevels) {
+                ++m_reflCensusDedup;
+                return;
+            }
+        } else if (r.res.Get() == tex.res.Get()) {
+            return;
+        }
+        ++sameBase;
+    }
+    if (sameBase >= kReflCensusPerBase || m_reflCensus.recs.size() >= kReflCensusMaxRecs) {
+        ++m_reflCensusSkipped;
+        if (targeted) ReflCensusNoteMiss(gb, psProgramHash, shaderSlot, kReflCensusMissCap, "cap");
+        return;
+    }
+    const auto rejectResource = [&](const char* why) {
+        ++m_reflCensusSkipped;
+        if (!targeted) return;
+        ++m_reflCensusResReject;
+        ReflCensusNoteMiss(gb, psProgramHash, shaderSlot, kReflCensusMissResource, why);
+    };
+    if (tex.isDepth || tex.w != expectW || tex.h != expectH ||
+        tex.fmt != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        srv.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+        srv.Texture2D.MostDetailedMip != 0u || srv.Texture2D.MipLevels == 0u ||
+        srv.Texture2D.PlaneSlice != 0u ||
+        (tex.state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE &&
+         tex.state != D3D12_RESOURCE_STATE_COMMON)) {
+        rejectResource("view-not-rgba16f-2d-base-mip");
+        return;
+    }
+    const D3D12_RESOURCE_DESC rd = tex.res->GetDesc();
+    const UINT rs = RenderScale();
+    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        rd.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || rd.SampleDesc.Count != 1u ||
+        rd.DepthOrArraySize != 1u || rd.Width != uint64_t(expectW) * rs ||
+        rd.Height != expectH * rs || rd.MipLevels <= srv.Texture2D.MostDetailedMip) {
+        rejectResource("resource-desc-mismatch");
+        return;
+    }
+    if (!m_reflCensus.rb) {
+        if (!ReflCensusEnsureReadback()) {
+            rejectResource("readback-buffer-create-failed");
+            return;
+        }
+    }
+    ReflCensusRec rec;
+    rec.res = tex.res;
+    rec.guestBase = gb;
+    rec.resolveKey = resolveKey;
+    rec.psProgramHash = psProgramHash;
+    rec.shaderSlot = shaderSlot;
+    rec.stagingSlot = stagingSlot;
+    rec.viewMip = srv.Texture2D.MostDetailedMip;
+    rec.viewMips = srv.Texture2D.MipLevels;
+    rec.srvMap = srv.Shader4ComponentMapping;
+    rec.subresource = static_cast<uint32_t>(srv.Texture2D.MostDetailedMip);
+    rec.resMips = rd.MipLevels;
+    rec.resW = static_cast<uint32_t>(rd.Width);
+    rec.resH = static_cast<uint32_t>(rd.Height);
+    rec.viewFmt = srv.Format;
+    rec.stateBefore = tex.state;
+    rec.present = m_presentedFrames;
+    rec.drawOrder = drawOrder;
+    rec.commandOrder = commandOrder;
+    rec.lastWriteOrder = tex.lastWriteOrder;
+    rec.contentGen = tex.contentGen;
+    rec.resolves = tex.resolves;
+    rec.pageEpoch = tex.guestPageEpoch;
+    rec.hasPageEpoch = tex.hasGuestPageEpoch ? 1u : 0u;
+    rec.fromMipChain = fromMipChain ? 1u : 0u;
+    rec.identity = sameBase + 1u;
+    rec.ordinal = static_cast<uint32_t>(m_reflCensus.recs.size()) + 1u;
+    rec.rbOffset = static_cast<uint32_t>(m_reflCensus.recs.size()) * kReflCensusRecBytes;
+    rec.priority = priority;
+    rec.source = source;
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = tex.res.Get();
+    b.Transition.Subresource = rec.subresource;
+    b.Transition.StateBefore = rec.stateBefore;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    cl->ResourceBarrier(1, &b);
+    for (uint32_t t = 0; t < kReflCensusTexels; ++t) {
+        const uint32_t px = std::min<uint32_t>(rec.resW - 1u,
+            static_cast<uint32_t>(kReflCensusUV[t][0] * static_cast<float>(rec.resW)));
+        const uint32_t py = std::min<uint32_t>(rec.resH - 1u,
+            static_cast<uint32_t>(kReflCensusUV[t][1] * static_cast<float>(rec.resH)));
+        D3D12_TEXTURE_COPY_LOCATION dst = {};
+        dst.pResource = m_reflCensus.rb.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Offset = rec.rbOffset + uint64_t(t) * kReflCensusTexelStride;
+        dst.PlacedFootprint.Footprint.Format = rd.Format;
+        dst.PlacedFootprint.Footprint.Width = 1;
+        dst.PlacedFootprint.Footprint.Height = 1;
+        dst.PlacedFootprint.Footprint.Depth = 1;
+        dst.PlacedFootprint.Footprint.RowPitch = kReflCensusTexelStride;
+        D3D12_TEXTURE_COPY_LOCATION src = {};
+        src.pResource = tex.res.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.SubresourceIndex = rec.subresource;
+        const D3D12_BOX box = {px, py, 0u, px + 1u, py + 1u, 1u};
+        cl->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+    }
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    cl->ResourceBarrier(1, &b);
+    MCLA_LOG_WARN("REFL-CENSUS-BIND base={:08X} ps={:016X} key={:08X} res={} {}x{} dxgi={} mip={}/{} map={:08X} gen={} sub={} resMips={} "
+                  "mipsrc={} ident={} seq={} slot={} staged={} state={} prio={} src={} present={} draw={} cmd={} "
+                  "lastWrite={} resolves={} epoch={}/{}",
+                  gb, psProgramHash, resolveKey, static_cast<const void*>(tex.res.Get()), rec.resW, rec.resH,
+                  static_cast<uint32_t>(rec.viewFmt), rec.viewMip, rec.viewMips, rec.srvMap, rec.contentGen,
+                  rec.subresource, rec.resMips,
+                  fromMipChain ? "chain" : "base", rec.identity, rec.ordinal, shaderSlot, stagingSlot,
+                  static_cast<uint32_t>(rec.stateBefore), rec.priority, rec.source, rec.present, drawOrder,
+                  commandOrder, rec.lastWriteOrder, rec.resolves, rec.pageEpoch, rec.hasPageEpoch);
+    m_reflCensus.recs.push_back(std::move(rec));
+}
+
+void D3D12Backend::ReflCensusCaptureShadow(uint32_t gb, uint32_t resolveKey, ResolvedTex& tex,
+                                           const D3D12_SHADER_RESOURCE_VIEW_DESC& srv,
+                                           uint32_t shaderSlot, uint32_t stagingSlot, uint64_t drawOrder,
+                                           uint64_t commandOrder, const char* priority, const char* source,
+                                           bool fromMipChain, uint64_t psProgramHash,
+                                           ID3D12GraphicsCommandList* cl) {
+    if (psProgramHash != kReflShadowPs || shaderSlot != kReflShadowSlot) return;
+    ++m_reflShadowSeen;
+    if (m_reflCensus.invalid != 0) { ++m_reflShadowRejected; return; }
+    if (m_reflCensus.hasShadow != 0) { ++m_reflShadowDedup; return; }
+    const auto reject = [&](uint32_t why) {
+        ++m_reflShadowRejected;
+        if (std::find(m_reflShadowReasons.begin(), m_reflShadowReasons.end(), why) ==
+            m_reflShadowReasons.end() && m_reflShadowReasons.size() < 8u)
+            m_reflShadowReasons.push_back(why);
+    };
+    if (!cl || !tex.res || !m_device) { reject(kReflShadowRejectNoResource); return; }
+    if (!tex.isDepth) { reject(kReflShadowRejectNotDepth); return; }
+    if (tex.w != kReflShadowLogicalW || tex.h != kReflShadowLogicalH) {
+        reject(kReflShadowRejectLogicalDims);
+        return;
+    }
+    if (tex.fmt != DXGI_FORMAT_R32_FLOAT || srv.Format != DXGI_FORMAT_R32_FLOAT) {
+        reject(kReflShadowRejectFormat);
+        return;
+    }
+    if (srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+        srv.Texture2D.MostDetailedMip != 0u || srv.Texture2D.MipLevels == 0u) {
+        reject(kReflShadowRejectView);
+        return;
+    }
+    if (srv.Texture2D.PlaneSlice != 0u) { reject(kReflShadowRejectPlane); return; }
+    const D3D12_RESOURCE_DESC rd = tex.res->GetDesc();
+    if (rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        rd.Format != DXGI_FORMAT_R32_FLOAT ||
+        rd.MipLevels != 1u || rd.MipLevels <= srv.Texture2D.MostDetailedMip) {
+        reject(kReflShadowRejectResDesc);
+        return;
+    }
+    if ((rd.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) == 0) {
+        reject(kReflShadowRejectResRT);
+        return;
+    }
+    if ((rd.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) != 0) {
+        reject(kReflShadowRejectResFlags);
+        return;
+    }
+    if (rd.SampleDesc.Count != 1u || rd.DepthOrArraySize != 1u) {
+        reject(kReflShadowRejectResSample);
+        return;
+    }
+    const UINT rs = RenderScale();
+    if (rd.Width != uint64_t(kReflShadowLogicalW) * rs || rd.Height != kReflShadowLogicalH * rs) {
+        reject(kReflShadowRejectScaledDims);
+        return;
+    }
+    if (fromMipChain) { reject(kReflShadowRejectMipChain); return; }
+    if (tex.state != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE &&
+        tex.state != D3D12_RESOURCE_STATE_COMMON) {
+        reject(kReflShadowRejectState);
+        return;
+    }
+    if (!ReflCensusEnsureReadback()) { reject(kReflShadowRejectReadback); return; }
+    ReflCensusRec& rec = m_reflCensus.shadow;
+    rec = ReflCensusRec{};
+    rec.res = tex.res;
+    rec.guestBase = gb;
+    rec.resolveKey = resolveKey;
+    rec.psProgramHash = psProgramHash;
+    rec.shaderSlot = shaderSlot;
+    rec.stagingSlot = stagingSlot;
+    rec.viewMip = srv.Texture2D.MostDetailedMip;
+    rec.viewMips = srv.Texture2D.MipLevels;
+    rec.subresource = static_cast<uint32_t>(srv.Texture2D.MostDetailedMip);
+    rec.resMips = rd.MipLevels;
+    rec.resW = static_cast<uint32_t>(rd.Width);
+    rec.resH = static_cast<uint32_t>(rd.Height);
+    rec.logicalW = tex.w;
+    rec.logicalH = tex.h;
+    rec.viewFmt = srv.Format;
+    rec.stateBefore = tex.state;
+    rec.present = m_presentedFrames;
+    rec.drawOrder = drawOrder;
+    rec.commandOrder = commandOrder;
+    rec.lastWriteOrder = tex.lastWriteOrder;
+    rec.resolves = tex.resolves;
+    rec.pageEpoch = tex.guestPageEpoch;
+    rec.hasPageEpoch = tex.hasGuestPageEpoch ? 1u : 0u;
+    rec.fromMipChain = 0;
+    rec.identity = 1;
+    rec.ordinal = 1;
+    rec.rbOffset = kReflCensusMaxRecs * kReflCensusRecBytes;
+    rec.priority = priority;
+    rec.source = source;
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = tex.res.Get();
+    b.Transition.Subresource = rec.subresource;
+    b.Transition.StateBefore = rec.stateBefore;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    cl->ResourceBarrier(1, &b);
+    for (uint32_t t = 0; t < kReflCensusTexels; ++t) {
+        const uint32_t px = std::min<uint32_t>(rec.resW - 1u,
+            static_cast<uint32_t>(kReflCensusUV[t][0] * static_cast<float>(rec.resW)));
+        const uint32_t py = std::min<uint32_t>(rec.resH - 1u,
+            static_cast<uint32_t>(kReflCensusUV[t][1] * static_cast<float>(rec.resH)));
+        D3D12_TEXTURE_COPY_LOCATION dst = {};
+        dst.pResource = m_reflCensus.rb.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Offset = rec.rbOffset + uint64_t(t) * kReflCensusTexelStride;
+        dst.PlacedFootprint.Footprint.Format = rd.Format;
+        dst.PlacedFootprint.Footprint.Width = 1;
+        dst.PlacedFootprint.Footprint.Height = 1;
+        dst.PlacedFootprint.Footprint.Depth = 1;
+        dst.PlacedFootprint.Footprint.RowPitch = kReflCensusTexelStride;
+        D3D12_TEXTURE_COPY_LOCATION src = {};
+        src.pResource = tex.res.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.SubresourceIndex = rec.subresource;
+        const D3D12_BOX box = {px, py, 0u, px + 1u, py + 1u, 1u};
+        cl->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+    }
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    cl->ResourceBarrier(1, &b);
+    m_reflCensus.hasShadow = 1;
+    ++m_reflShadowEligible;
+    MCLA_LOG_WARN("REFL-CENSUS-SHADOW-BIND kind=shadow-depth base={:08X} ps={:016X} key={:08X} res={} "
+                  "logical={}x{} scaled={}x{} dxgi={} mip={}/{} sub={} slot={} staged={} state={} prio={} "
+                  "src={} present={} draw={} cmd={} lastWrite={} resolves={} epoch={}/{} uv=not-proven",
+                  gb, psProgramHash, resolveKey, static_cast<const void*>(tex.res.Get()),
+                  rec.logicalW, rec.logicalH, rec.resW, rec.resH, static_cast<uint32_t>(rec.viewFmt),
+                  rec.viewMip, rec.viewMips, rec.subresource, shaderSlot, stagingSlot,
+                  static_cast<uint32_t>(rec.stateBefore), rec.priority, rec.source, rec.present,
+                  drawOrder, commandOrder, rec.lastWriteOrder, rec.resolves, rec.pageEpoch,
+                  rec.hasPageEpoch);
+}
+
+void D3D12Backend::ReflCensusPollRetained() {
+    if (m_reflCensusRetained.empty()) return;
+    const uint64_t done = m_fence ? m_fence->GetCompletedValue() : UINT64_MAX;
+    if (done == UINT64_MAX) return;
+    std::erase_if(m_reflCensusRetained, [done](const ReflCensusBatch& b) {
+        return b.fence != 0 && done >= b.fence;
+    });
+}
+
+void D3D12Backend::ReflCensusRetainActive(uint64_t fallbackFence) {
+    if (m_reflCensus.recs.empty() && m_reflCensus.garage.empty() && !m_reflCensus.rb) return;
+    if (m_reflCensus.fence == 0) m_reflCensus.fence = fallbackFence;
+    m_reflCensusRetained.push_back(std::move(m_reflCensus));
+    m_reflCensus = ReflCensusBatch{};
+}
+
+void D3D12Backend::ReflCensusInvalidateActive(uint32_t reason) {
+    if (m_reflCensus.recs.empty() && m_reflCensus.hasShadow == 0 && m_reflCensus.garage.empty()) return;
+    if (m_reflCensus.invalid == 0) m_reflCensus.invalid = reason;
 }
 
 void D3D12Backend::F9ArmFrame() {
     g_f9Draws.clear();
+    g_f9ClearNoteCount = 0;
+    g_f9ClearNoteDropped = 0;
+    g_f9PsConstCount = 0;
+    g_f9PsConstOmitted = 0;
     g_f9RbUsed = 0;
+    ReflCensusPollRetained();
+    ReflCensusRetainActive(m_currentFenceValue);
+    m_reflCensusSkipped = 0;
+    m_reflCensusSeen = 0;
+    m_reflCensusTupleMiss = 0;
+    m_reflCensusPsUnknown = 0;
+    m_reflCensusResReject = 0;
+    m_reflCensusDedup = 0;
+    m_reflCensusMissTuples.clear();
+    m_reflShadowSeen = 0;
+    m_reflShadowEligible = 0;
+    m_reflShadowRejected = 0;
+    m_reflShadowDedup = 0;
+    m_reflShadowReasons.clear();
     m_f9FrameRb.Reset();
     if (!m_f9PixRb && m_device) {
         D3D12_HEAP_PROPERTIES hp = {}; hp.Type = D3D12_HEAP_TYPE_READBACK;
@@ -16152,12 +16713,12 @@ void D3D12Backend::F9ArmFrame() {
                                                      nullptr, IID_PPV_ARGS(&m_f9PixRb))))
             MCLA_LOG_ERROR("F9-PROBE pixel readback buffer creation failed; before/after values will be absent");
     }
-    if (!m_f9PixRb) g_f9RbUsed = kF9RbSlots;  // no buffer: record draws without pixel values
-    // Window -> back buffer -> the guest picture inside it (same viewport the scan-out blit uses).
+    if (!m_f9PixRb) g_f9RbUsed = kF9RbSlots;
+
     const float bw = static_cast<float>(m_swapW), bh = static_cast<float>(m_swapH);
     g_f9BbX = g_f9ReqU.load() * bw; g_f9BbY = g_f9ReqV.load() * bh;
     const D3D12_VIEWPORT vp = (m_graphicsSettings.aspectCorrection && m_guestRtW && m_guestRtH)
-        ? GetAspectCorrectViewport(static_cast<float>(m_guestRtW) / static_cast<float>(m_guestRtH))
+        ? GetAspectCorrectViewport(ScanAspectOr(static_cast<float>(m_guestRtW) / static_cast<float>(m_guestRtH)))
         : D3D12_VIEWPORT{0.0f, 0.0f, bw, bh, 0.0f, 1.0f};
     g_f9U = vp.Width > 0 ? (g_f9BbX - vp.TopLeftX) / vp.Width : -1.0f;
     g_f9V = vp.Height > 0 ? (g_f9BbY - vp.TopLeftY) / vp.Height : -1.0f;
@@ -16179,7 +16740,7 @@ void D3D12Backend::F9RecordPixel(ID3D12GraphicsCommandList* cl, ID3D12Resource* 
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = rt;
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;  // the draw binds it as RTV
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     cl->ResourceBarrier(1, &b);
     const D3D12_BOX box = {x, y, 0, x + 1, y + 1, 1};
@@ -16204,7 +16765,7 @@ void D3D12Backend::F9CopyBackBuffer() {
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = back;
     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;  // ResolveGuestRenderTarget leaves it PRESENT
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
     b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     m_commandList->ResourceBarrier(1, &b);
     D3D12_TEXTURE_COPY_LOCATION dst = {};
@@ -16243,7 +16804,6 @@ static std::string F9PixStr(DXGI_FORMAT f, const uint8_t* p) {
     return buf;
 }
 
-// Minimal PNG (stored deflate; the tree has no compression library): 8-bit RGB.
 static bool F9WritePng(const std::string& path, uint32_t w, uint32_t h, const std::vector<uint8_t>& rgb) {
     uint32_t crcTab[256];
     for (uint32_t n = 0; n < 256; ++n) {
@@ -16292,12 +16852,621 @@ static bool F9WritePng(const std::string& path, uint32_t w, uint32_t h, const st
     return std::fclose(f) == 0;
 }
 
+static std::vector<uint64_t> F9ParsePsHashes() {
+    std::vector<uint64_t> out;
+    const char* raw = std::getenv("MCLA_F9_PS_HASHES");
+    if (!raw || !*raw) return out;
+    const std::string env(raw);
+    const auto ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f'; };
+    for (size_t pos = 0; pos <= env.size() && out.size() < 8u;) {
+        size_t end = env.find(',', pos);
+        if (end == std::string::npos) end = env.size();
+        size_t b = pos, e = end;
+        pos = end + 1;
+        while (b < e && ws(env[b])) ++b;
+        while (e > b && ws(env[e - 1])) --e;
+        if (e - b >= 2u && env[b] == '0' && (env[b + 1] == 'x' || env[b + 1] == 'X')) b += 2;
+        if (b >= e || e - b > 16u) continue;
+        uint64_t v = 0;
+        bool ok = true;
+        for (size_t i = b; i < e; ++i) {
+            const char c = env[i];
+            uint64_t d = 0;
+            if (c >= '0' && c <= '9') d = static_cast<uint64_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') d = static_cast<uint64_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = static_cast<uint64_t>(c - 'A' + 10);
+            else { ok = false; break; }
+            v = (v << 4) | d;
+        }
+        if (!ok || v == 0) continue;
+        if (std::find(out.begin(), out.end(), v) != out.end()) continue;
+        out.push_back(v);
+    }
+    return out;
+}
+
+static bool F9PsConstantsEnabled() {
+    static const bool s_on = MclaEnvFlagOn("MCLA_F9_PS_CONSTANTS");
+    return s_on;
+}
+
+static const std::vector<uint64_t>& F9PsTargetList() {
+    static const std::vector<uint64_t> s_list = F9ParsePsHashes();
+    return s_list;
+}
+
+static bool F9PsSelected(uint64_t psProg) {
+    if (psProg == 0) return false;
+    const std::vector<uint64_t>& t = F9PsTargetList();
+    return std::find(t.begin(), t.end(), psProg) != t.end();
+}
+
+static void F9PsBeFloat4(const uint8_t* be, float out[4]) {
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint8_t* p = be + c * 4;
+        const uint32_t b = (static_cast<uint32_t>(p[0]) << 24) | (static_cast<uint32_t>(p[1]) << 16) |
+                           (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
+        uint32_t le;
+        std::memcpy(&le, &b, sizeof(le));
+        std::memcpy(&out[c], &le, sizeof(out[c]));
+    }
+}
+
+static int32_t F9PsConstCapture(const void* bank, uint32_t bankSize, uint64_t psProg, uint64_t psBank,
+                                uint64_t seq, uint64_t cmd) {
+    const uint8_t* be = static_cast<const uint8_t*>(bank);
+    const size_t avail = (be && bankSize) ? std::min<size_t>(bankSize, renderer::kShaderConstantBankBytes) : 0u;
+    float f[kF9PsConstRegs][4] = {};
+    for (uint32_t r = 0; r < kF9PsConstRegs; ++r) {
+        const size_t off = static_cast<size_t>(kF9PsConstReg[r]) * 16u;
+        if (off + 16u <= avail) F9PsBeFloat4(be + off, f[r]);
+    }
+    const bool bankNull = (be == nullptr || bankSize == 0u);
+    for (uint32_t i = 0; i < g_f9PsConstCount; ++i) {
+        F9PsConst& e = g_f9PsConst[i];
+        if (e.psProg != psProg || e.psBank != psBank || e.bankBytes != bankSize || e.bankNull != bankNull) continue;
+        if (std::memcmp(e.f, f, sizeof(f)) != 0) continue;
+        ++e.draws;
+        e.lastSeq = seq;
+        e.lastCmd = cmd;
+        return static_cast<int32_t>(i);
+    }
+    if (g_f9PsConstCount >= kF9PsConstSnapCap) { ++g_f9PsConstOmitted; return -2; }
+    F9PsConst& e = g_f9PsConst[g_f9PsConstCount];
+    e = F9PsConst{};
+    e.psProg = psProg;
+    e.psBank = psBank;
+    e.bankBytes = bankSize;
+    e.bankNull = bankNull;
+    e.truncated = static_cast<size_t>(bankSize) > renderer::kShaderConstantBankBytes;
+    e.usableRegs = static_cast<uint32_t>(avail / 16u);
+    e.draws = 1;
+    e.firstSeq = e.lastSeq = seq;
+    e.firstCmd = e.lastCmd = cmd;
+    std::memcpy(e.f, f, sizeof(f));
+    return static_cast<int32_t>(g_f9PsConstCount++);
+}
+
+static void F9UvDiagNote(F9Draw& d, const void* vsBank, uint32_t bankSize, uint64_t vsProg, uint64_t psProg,
+                         const D3D12_VIEWPORT& vp) {
+    d.uvC255Y = 0.0f;
+    d.uvC255Bits = 0;
+    d.uvFlags = 0;
+    if (!F9PsConstantsEnabled() && !F9GarageT13Enabled()) return;
+    if (vsProg != kF9UvDiagVs || psProg != kF9UvDiagPs) return;
+    if ((!F9PsSelected(psProg) && !F9GarageT13Enabled()) || d.rtBase != 0x400u || d.samples != 1u) return;
+    if (!(vp.Width > 0.0f) || !(vp.Height > 0.0f)) return;
+    const uint8_t* be = static_cast<const uint8_t*>(vsBank);
+    const size_t avail = (be && bankSize) ? std::min<size_t>(bankSize, renderer::kShaderConstantBankBytes) : 0u;
+    const size_t off = static_cast<size_t>(kF9UvDiagReg) * 16u;
+    uint32_t flags = kF9UvEligible;
+    if (be == nullptr || bankSize == 0u) flags |= kF9UvBankNull;
+    if (static_cast<size_t>(bankSize) > renderer::kShaderConstantBankBytes) flags |= kF9UvTruncated;
+    if (off + 16u <= avail) {
+        float f4[4];
+        F9PsBeFloat4(be + off, f4);
+        d.uvC255Y = f4[1];
+        std::memcpy(&d.uvC255Bits, &d.uvC255Y, sizeof(d.uvC255Bits));
+        if (std::isfinite(f4[1])) flags |= kF9UvYFinite;
+    } else {
+        flags |= kF9UvZeroFill;
+    }
+    d.uvFlags = static_cast<uint8_t>(flags);
+}
+
+static void F9T13ConstNote(F9Draw& d, const void* psBank, uint32_t bankSize, uint64_t vsProg, uint64_t psProg) {
+    d.t13C63Z = 0.0f;
+    d.t13C253Y = 0.0f;
+    d.t13C253Z = 0.0f;
+    d.t13Flags = 0;
+    if (!F9GarageT13Enabled()) return;
+    if (vsProg != kF9UvDiagVs || psProg != kF9UvDiagPs) return;
+    if (d.rtBase != 0x400u || d.samples != 1u) return;
+    uint8_t flags = kF9T13Pair;
+    const uint8_t* be = static_cast<const uint8_t*>(psBank);
+    if (be == nullptr || bankSize == 0u) {
+        d.t13Flags = flags;
+        return;
+    }
+    const size_t avail = std::min<size_t>(bankSize, renderer::kShaderConstantBankBytes);
+    const size_t off63 = static_cast<size_t>(63u) * 16u;
+    const size_t off253 = static_cast<size_t>(253u) * 16u;
+    if (off63 + 16u > avail || off253 + 16u > avail) {
+        d.t13Flags = flags;
+        return;
+    }
+    float f63[4];
+    float f253[4];
+    F9PsBeFloat4(be + off63, f63);
+    F9PsBeFloat4(be + off253, f253);
+    d.t13C63Z = f63[2];
+    d.t13C253Y = f253[1];
+    d.t13C253Z = f253[2];
+    flags |= static_cast<uint8_t>(kF9T13C63 | kF9T13C253);
+    if (std::isfinite(d.t13C63Z) && std::isfinite(d.t13C253Y) && std::isfinite(d.t13C253Z))
+        flags = static_cast<uint8_t>(flags | kF9T13Finite);
+    d.t13Flags = flags;
+}
+
+static bool F9UvProject(const F9Draw& d, double& ndcX, double& ndcY, double& u, double& v,
+                        uint32_t dimW, uint32_t dimH) {
+    ndcX = ndcY = u = v = 0.0;
+    if ((d.uvFlags & (kF9UvEligible | kF9UvYFinite)) != (kF9UvEligible | kF9UvYFinite)) return false;
+    if ((d.uvFlags & (kF9UvBankNull | kF9UvZeroFill)) != 0u) return false;
+    if (!(d.vp.Width > 0.0f) || !(d.vp.Height > 0.0f)) return false;
+    const double w = static_cast<double>(d.vp.Width), h = static_cast<double>(d.vp.Height);
+    const double cx = static_cast<double>(d.hx) + 0.5, cy = static_cast<double>(d.hy) + 0.5;
+    ndcX = 2.0 * ((cx - static_cast<double>(d.vp.TopLeftX)) / w) - 1.0;
+    ndcY = 1.0 - 2.0 * ((cy - static_cast<double>(d.vp.TopLeftY)) / h);
+    const double s = static_cast<double>(d.uvC255Y);
+    u = s * (ndcX + 1.0);
+    v = s * (1.0 - ndcY);
+    if (dimW != 0u && dimH != 0u) {
+        constexpr double kF9GarageBias = 0.50146484375;
+        u += kF9GarageBias / static_cast<double>(dimW);
+        v += kF9GarageBias / static_cast<double>(dimH);
+    }
+    return std::isfinite(ndcX) && std::isfinite(ndcY) && std::isfinite(u) && std::isfinite(v);
+}
+
+void D3D12Backend::F9GarageT13Capture(ID3D12GraphicsCommandList* cl, F9Draw& d, const F9T13Bind& bind,
+                                      ID3D12Resource* activeRt) {
+    if (!F9GarageT13Enabled()) return;
+    if (d.rtBase != 0x400u || d.samples != 1u) return;
+    if ((d.uvFlags & (kF9UvEligible | kF9UvYFinite)) != (kF9UvEligible | kF9UvYFinite)) return;
+    ++m_reflCensus.garageEligible;
+    if (m_reflCensus.invalid != 0) return;
+    const auto miss = [&](uint32_t status) { d.garageStatus = status; };
+    d.garageStatus = 0;
+
+    if (!cl || cl != m_commandList.Get() || !m_mainListOpen) {
+        ++m_reflCensus.garageRejected;
+        miss(kF9GarageStatusRejected);
+        return;
+    }
+    if (!bind.present) {
+        ++m_reflCensus.garageMissing;
+        miss(kF9GarageStatusMissing);
+        return;
+    }
+    if (bind.overwritten) {
+        ++m_reflCensus.garageDuplicate;
+        miss(kF9GarageStatusDuplicateT13);
+        return;
+    }
+    if (bind.memoHit && !bind.res) {
+        ++m_reflCensus.garageMemo;
+        miss(kF9GarageStatusMemo);
+        return;
+    }
+    if (!bind.resolved || !bind.res) {
+        ++m_reflCensus.garageUnresolved;
+        miss(kF9GarageStatusUnresolved);
+        return;
+    }
+    if (!bind.tableCommitted || bind.tableClamped || bind.usedFallback ||
+        bind.stagedSlot == UINT32_MAX) {
+        ++m_reflCensus.garageNoTable;
+        miss(kF9GarageStatusNoTable);
+        return;
+    }
+    if ((activeRt && bind.res.Get() == activeRt) ||
+        (m_activeRt && m_activeRt->res.Get() == bind.res.Get())) {
+        ++m_reflCensus.garageHazard;
+        miss(kF9GarageStatusHazard);
+        return;
+    }
+    const auto reject = [&]() {
+        ++m_reflCensus.garageRejected;
+        miss(kF9GarageStatusRejected);
+    };
+    if (!m_device) { reject(); return; }
+    const D3D12_RESOURCE_DESC rd = bind.res->GetDesc();
+    const UINT rs = RenderScale();
+    if (bind.isDepth || rd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        rd.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        rd.SampleDesc.Count != 1u || rd.DepthOrArraySize != 1u ||
+        bind.logicalW != 1280u || bind.logicalH != 720u ||
+        rd.Width != uint64_t(1280u) * rs || rd.Height != uint64_t(720u) * rs ||
+        rd.MipLevels == 0u ||
+        (rd.Flags & (D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
+                     D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) != 0) {
+        reject();
+        return;
+    }
+    if (bind.srv.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+        bind.srv.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        bind.srv.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING ||
+        bind.srv.Texture2D.MostDetailedMip != 0u ||
+        bind.srv.Texture2D.MipLevels != 1u ||
+        bind.srv.Texture2D.PlaneSlice != 0u || bind.mipChain) {
+        reject();
+        return;
+    }
+    if (bind.stateBefore != D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE &&
+        bind.stateBefore != D3D12_RESOURCE_STATE_COMMON) {
+        reject();
+        return;
+    }
+
+    const uint32_t W = static_cast<uint32_t>(rd.Width);
+    const uint32_t H = static_cast<uint32_t>(rd.Height);
+    double ndcX = 0.0, ndcY = 0.0, u = 0.0, v = 0.0;
+    if (!F9UvProject(d, ndcX, ndcY, u, v, W, H)) { reject(); return; }
+    const double pxd = u * static_cast<double>(W) - 0.5;
+    const double pyd = v * static_cast<double>(H) - 0.5;
+    const bool inBounds = pxd >= 0.0 && pyd >= 0.0 &&
+                          pxd < static_cast<double>(W) - 1.0 &&
+                          pyd < static_cast<double>(H) - 1.0;
+    if (!inBounds) {
+        ++m_reflCensus.garageOob;
+        miss(kF9GarageStatusOob);
+        return;
+    }
+    const uint32_t x0 = static_cast<uint32_t>(pxd);
+    const uint32_t y0 = static_cast<uint32_t>(pyd);
+
+    for (F9GarageRec& r : m_reflCensus.garage) {
+        if (!r.res || r.res.Get() != bind.res.Get() || r.writeOrder != bind.writeOrder ||
+            r.resW != W || r.resH != H || r.px != x0 ||
+            r.py != y0 || r.srvMap != bind.srv.Shader4ComponentMapping ||
+            r.viewFmt != bind.srv.Format ||
+            r.subresource != bind.srv.Texture2D.MostDetailedMip) continue;
+        ++r.refs;
+        r.lastDraw = d.seq;
+        r.lastCommand = d.commandOrder;
+        ++m_reflCensus.garageReused;
+        ++m_reflCensus.garageDedup;
+        d.garageSample = static_cast<int32_t>(&r - m_reflCensus.garage.data());
+        miss(kF9GarageStatusDedup);
+        return;
+    }
+
+    if (m_reflCensus.garage.size() >= kF9GarageMaxSamples) {
+        ++m_reflCensus.garageCapped;
+        miss(kF9GarageStatusCapped);
+        return;
+    }
+    if (!ReflCensusEnsureReadback()) {
+        ++m_reflCensus.garageReadbackFail;
+        miss(kF9GarageStatusReadbackFail);
+        return;
+    }
+
+    F9GarageRec r;
+    r.status = kF9GarageStatusSampled;
+    r.resolveKey = bind.resolveKey;
+    r.writeOrder = bind.writeOrder;
+    r.logicalW = bind.logicalW;
+    r.logicalH = bind.logicalH;
+    r.fromMipChain = bind.mipChain ? 1u : 0u;
+    r.t13Entries = bind.entries;
+    r.t13Overwritten = bind.overwritten ? 1u : 0u;
+    r.present = m_presentedFrames;
+    r.firstDraw = r.lastDraw = d.seq;
+    r.firstCommand = r.lastCommand = d.commandOrder;
+    r.refs = 1;
+    r.res = bind.res.Get();
+    r.srv = bind.srv;
+    r.srvMap = bind.srv.Shader4ComponentMapping;
+    r.resW = W;
+    r.resH = H;
+    r.resMips = rd.MipLevels;
+    r.samples = rd.SampleDesc.Count;
+    r.depthOrArray = rd.DepthOrArraySize;
+    r.resFmt = rd.Format;
+    r.viewFmt = bind.srv.Format;
+    r.u = u;
+    r.v = v;
+    r.px = x0;
+    r.py = y0;
+    r.fracX = pxd - static_cast<double>(x0);
+    r.fracY = pyd - static_cast<double>(y0);
+    r.inBounds = 1;
+    r.subresource = bind.srv.Texture2D.MostDetailedMip;
+    r.stateBefore = bind.stateBefore;
+    r.rbOffset = (F9GarageBaseSlot() + static_cast<uint32_t>(m_reflCensus.garage.size())) *
+                 kReflCensusRecBytes;
+
+    D3D12_RESOURCE_BARRIER b = {};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = bind.res.Get();
+    b.Transition.Subresource = r.subresource;
+    b.Transition.StateBefore = r.stateBefore;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    cl->ResourceBarrier(1, &b);
+    for (uint32_t t = 0; t < 4u; ++t) {
+        D3D12_TEXTURE_COPY_LOCATION dst = {};
+        dst.pResource = m_reflCensus.rb.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Offset = r.rbOffset + uint64_t(t) * kReflCensusTexelStride;
+        dst.PlacedFootprint.Footprint.Format = rd.Format;
+        dst.PlacedFootprint.Footprint.Width = 1;
+        dst.PlacedFootprint.Footprint.Height = 1;
+        dst.PlacedFootprint.Footprint.Depth = 1;
+        dst.PlacedFootprint.Footprint.RowPitch = kReflCensusTexelStride;
+        D3D12_TEXTURE_COPY_LOCATION src = {};
+        src.pResource = bind.res.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.SubresourceIndex = r.subresource;
+        const uint32_t sx = r.px + (t & 1u);
+        const uint32_t sy = r.py + (t >> 1);
+        const D3D12_BOX box = {sx, sy, 0u, sx + 1u, sy + 1u, 1u};
+        cl->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+    }
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    cl->ResourceBarrier(1, &b);
+    d.garageSample = static_cast<int32_t>(m_reflCensus.garage.size());
+    m_reflCensus.garage.push_back(std::move(r));
+    ++m_reflCensus.garageSampled;
+    miss(kF9GarageStatusSampled);
+}
+
 void D3D12Backend::F9Finalize(uint64_t fenceValue) {
-    g_f9State.store(3);  // stop recording; the next frame's draws are not part of this capture
+    g_f9State.store(3);
     if (m_fence && m_fence->GetCompletedValue() < fenceValue) {
         HANDLE ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
         if (ev && SUCCEEDED(m_fence->SetEventOnCompletion(fenceValue, ev))) WaitForSingleObject(ev, 10000);
         if (ev) CloseHandle(ev);
+    }
+    std::vector<std::string> reflLines;
+    std::string reflStatus;
+    std::vector<std::string> shadowLines;
+    std::vector<std::string> garageLines;
+    std::string garageStatus;
+    std::string shadowStatus;
+    if (ReflCensusEnabled()) {
+        ReflCensusPollRetained();
+        const uint64_t completed = m_fence ? m_fence->GetCompletedValue() : UINT64_MAX;
+        const bool fenceValid = m_fence && completed != UINT64_MAX && completed >= fenceValue;
+        const size_t recCount = m_reflCensus.recs.size();
+        const uint32_t invalid = m_reflCensus.invalid;
+        const bool targeted = ReflCensusTargeted();
+        if (recCount != 0 && invalid != 0) {
+            reflStatus = fmt::format("status=inconclusive reason={} records={} mapped=0",
+                                     ReflCensusInvalidName(invalid), recCount);
+        } else if (recCount == 0) {
+            const char* why = m_reflCensusSeen == 0 ? "target-base-never-reached-a-main-list-resolved-bind"
+                                                    : "all-target-binds-rejected-by-validation";
+            if (targeted) {
+                if (m_reflCensusSeen == 0) {
+                    why = "target-base-never-reached-a-main-list-resolved-bind";
+                } else if (m_reflCensusResReject == 0 && m_reflCensusTupleMiss == 0 &&
+                           m_reflCensusPsUnknown != 0) {
+                    why = "target-base-binds-had-unknown-ps-program-hash";
+                } else if (m_reflCensusResReject == 0) {
+                    why = "target-base-binds-matched-no-verified-tuple";
+                } else {
+                    why = "verified-tuple-binds-rejected-by-resource-validation";
+                }
+            }
+            reflStatus = fmt::format("status=no-records seen={} skipped={} retained={} flag=1 f9=armed reason={}",
+                                     m_reflCensusSeen, m_reflCensusSkipped, m_reflCensusRetained.size(), why);
+        } else if (!fenceValid) {
+            reflStatus = fmt::format("status=inconclusive reason={} completed={} target={} records={} mapped=0",
+                                     !m_fence ? "no-fence"
+                                              : (completed == UINT64_MAX ? "device-removed" : "fence-incomplete"),
+                                     completed, fenceValue, recCount);
+        } else {
+            void* rmap = nullptr;
+            if (!m_reflCensus.rb || FAILED(m_reflCensus.rb->Map(0, nullptr, &rmap)) || !rmap) {
+                reflStatus = fmt::format("status=inconclusive reason=map-failed completed={} records={} mapped=0",
+                                         completed, recCount);
+            } else {
+                const uint8_t* base = static_cast<const uint8_t*>(rmap);
+                for (const ReflCensusRec& r : m_reflCensus.recs) {
+                    std::string vals;
+                    for (uint32_t t = 0; t < kReflCensusTexels; ++t) {
+                        if (!vals.empty()) vals += ' ';
+                        vals += F9PixStr(r.viewFmt, base + r.rbOffset +
+                                         static_cast<size_t>(t) * kReflCensusTexelStride);
+                    }
+                    reflLines.push_back(fmt::format(
+                        "REFL-CENSUS base={:08X} ps={:016X} key={:08X} res={} {}x{} dxgi={} viewMip={} viewMips={} "
+                        "map={:08X} gen={} sub={} resMips={} mipsrc={} ident={} seq={} slot={} staged={} state={} prio={} src={} "
+                        "present={} draw={} cmd={} lastWrite={} resolves={} epoch={}/{} tuple={} texels=[{}]",
+                        r.guestBase, r.psProgramHash, r.resolveKey, static_cast<const void*>(r.res.Get()), r.resW, r.resH,
+                        static_cast<uint32_t>(r.viewFmt), r.viewMip, r.viewMips, r.srvMap, r.contentGen,
+                        r.subresource, r.resMips,
+                        r.fromMipChain ? "chain" : "base", r.identity, r.ordinal, r.shaderSlot, r.stagingSlot,
+                        static_cast<uint32_t>(r.stateBefore), r.priority, r.source, r.present, r.drawOrder,
+                        r.commandOrder, r.lastWriteOrder, r.resolves, r.pageEpoch, r.hasPageEpoch,
+                        targeted ? "verified" : "unfiltered", vals));
+                }
+                const D3D12_RANGE wr = {0, 0};
+                m_reflCensus.rb->Unmap(0, &wr);
+                reflStatus = fmt::format("status=ok completed={} target={} records={} mapped=1 retained={}",
+                                         completed, fenceValue, recCount, m_reflCensusRetained.size());
+            }
+        }
+        if (ReflShadowEnabled()) {
+            const bool hasShadow = m_reflCensus.hasShadow != 0;
+            if (invalid != 0) {
+                shadowStatus = fmt::format("status=inconclusive reason={} kind=shadow-depth records={} mapped=0",
+                                           ReflCensusInvalidName(invalid), hasShadow ? 1 : 0);
+            } else if (!hasShadow) {
+                std::string reasons;
+                for (uint32_t rr : m_reflShadowReasons) {
+                    if (!reasons.empty()) reasons += ',';
+                    reasons += ReflShadowRejectName(rr);
+                }
+                const char* why = m_reflShadowSeen == 0
+                    ? "ps-slot-bind-never-reached-a-main-list-resolved-bind"
+                    : "all-ps-slot-binds-rejected-by-resource-validation";
+                shadowStatus = fmt::format(
+                    "status=no-records kind=shadow-depth ps={:016X} slot={} seen={} eligible=0 rejected={} "
+                    "dedup={} mapped=0 reason={} rejects={}",
+                    kReflShadowPs, kReflShadowSlot, m_reflShadowSeen, m_reflShadowRejected,
+                    m_reflShadowDedup, why, reasons.empty() ? std::string("none") : reasons);
+            } else if (!fenceValid) {
+                shadowStatus = fmt::format("status=inconclusive reason={} kind=shadow-depth records=1 mapped=0",
+                                           !m_fence ? "no-fence"
+                                                    : (completed == UINT64_MAX ? "device-removed" : "fence-incomplete"));
+            } else {
+                void* smap = nullptr;
+                if (!m_reflCensus.rb || FAILED(m_reflCensus.rb->Map(0, nullptr, &smap)) || !smap) {
+                    shadowStatus = fmt::format(
+                        "status=inconclusive reason=map-failed kind=shadow-depth records=1 mapped=0");
+                } else {
+                    const ReflCensusRec& r = m_reflCensus.shadow;
+                    const uint8_t* b8 = static_cast<const uint8_t*>(smap);
+                    std::string vals;
+                    for (uint32_t t = 0; t < kReflCensusTexels; ++t) {
+                        if (!vals.empty()) vals += ' ';
+                        vals += F9PixStr(r.viewFmt, b8 + r.rbOffset +
+                                         static_cast<size_t>(t) * kReflCensusTexelStride);
+                    }
+                    shadowLines.push_back(fmt::format(
+                        "REFL-CENSUS-SHADOW kind=shadow-depth base={:08X} ps={:016X} key={:08X} res={} "
+                        "logical={}x{} scaled={}x{} dxgi={} viewMip={} viewMips={} sub={} resMips={} slot={} "
+                        "staged={} state={} prio={} src={} present={} draw={} cmd={} lastWrite={} resolves={} "
+                        "epoch={}/{} texels=[{}]",
+                        r.guestBase, r.psProgramHash, r.resolveKey, static_cast<const void*>(r.res.Get()),
+                        r.logicalW, r.logicalH, r.resW, r.resH, static_cast<uint32_t>(r.viewFmt),
+                        r.viewMip, r.viewMips, r.subresource, r.resMips, r.shaderSlot, r.stagingSlot,
+                        static_cast<uint32_t>(r.stateBefore), r.priority, r.source, r.present, r.drawOrder,
+                        r.commandOrder, r.lastWriteOrder, r.resolves, r.pageEpoch, r.hasPageEpoch, vals));
+                    const D3D12_RANGE wr = {0, 0};
+                    m_reflCensus.rb->Unmap(0, &wr);
+                    shadowStatus = fmt::format(
+                        "status=ok kind=shadow-depth completed={} target={} records=1 eligible=1 rejected={} mapped=1",
+                        completed, fenceValue, m_reflShadowRejected);
+                }
+            }
+        }
+        for (const std::string& line : reflLines) MCLA_LOG_ERROR("{}", line);
+        for (const std::string& line : shadowLines) MCLA_LOG_ERROR("{}", line);
+        if (!shadowStatus.empty())
+            MCLA_LOG_WARN("REFL-CENSUS-SHADOW-SUMMARY present={} ps={:016X} slot={} seen={} eligible={} "
+                          "rejected={} dedup={} evidence=prepared-eligible-bind-not-pixel-execution uv=not-proven {}",
+                          m_presentedFrames, kReflShadowPs, kReflShadowSlot, m_reflShadowSeen,
+                          m_reflShadowEligible, m_reflShadowRejected, m_reflShadowDedup, shadowStatus);
+        if (targeted) {
+            MCLA_LOG_ERROR("REFL-CENSUS-SUMMARY present={} mode=targeted tuples_verified={} binds_seen={} "
+                           "tuple_miss={} ps_unknown={} res_reject={} dedup={} skipped={} "
+                           "evidence=prepared-eligible-bind-not-pixel-execution uv=not-proven "
+                           "cached_draw_paths=may-be-missed {}",
+                           m_presentedFrames, kReflCensusTupleCount, m_reflCensusSeen,
+                           m_reflCensusTupleMiss, m_reflCensusPsUnknown, m_reflCensusResReject,
+                           m_reflCensusDedup, m_reflCensusSkipped, reflStatus);
+        } else {
+            MCLA_LOG_ERROR("REFL-CENSUS-SUMMARY present={} mode=default {}", m_presentedFrames, reflStatus);
+        }
+    }
+    if (F9GarageT13Enabled()) {
+        ReflCensusPollRetained();
+        const uint64_t completed = m_fence ? m_fence->GetCompletedValue() : UINT64_MAX;
+        const bool fenceValid = m_fence && completed != UINT64_MAX && completed >= fenceValue;
+        const size_t gc = m_reflCensus.garage.size();
+        std::string& status = garageStatus;
+        if (m_reflCensus.invalid != 0) {
+            status = fmt::format("status=inconclusive reason={} sampleRecords={} mapped=0",
+                                 ReflCensusInvalidName(m_reflCensus.invalid), gc);
+        } else if (gc == 0) {
+            status = fmt::format("status=no-samples eligible={} reason={}",
+                                 m_reflCensus.garageEligible,
+                                 m_reflCensus.garageEligible == 0
+                                     ? "pair-rt0x400-samples1-finite-c255y-never-coincided"
+                                     : "eligible-draws-produced-no-copied-sample-see-draw-garageT13-status");
+        } else if (!fenceValid) {
+            status = fmt::format("status=inconclusive reason={} completed={} target={} sampleRecords={} mapped=0",
+                                 !m_fence ? "no-fence"
+                                          : (completed == UINT64_MAX ? "device-removed" : "fence-incomplete"),
+                                 completed, fenceValue, gc);
+        } else {
+            void* gmap = nullptr;
+            bool mapped = false;
+            if (m_reflCensus.rb && SUCCEEDED(m_reflCensus.rb->Map(0, nullptr, &gmap)) && gmap) mapped = true;
+            const uint8_t* gbase = mapped ? static_cast<const uint8_t*>(gmap) : nullptr;
+            uint32_t texelRows = 0;
+            for (const F9GarageRec& r : m_reflCensus.garage) {
+                const uint32_t mapc[4] = {
+                    static_cast<uint32_t>((r.srvMap >> 0) & 7u), static_cast<uint32_t>((r.srvMap >> 3) & 7u),
+                    static_cast<uint32_t>((r.srvMap >> 6) & 7u), static_cast<uint32_t>((r.srvMap >> 9) & 7u)};
+                std::string texels;
+                if (mapped && r.status == kF9GarageStatusSampled && r.rbOffset != 0) {
+                    for (uint32_t t = 0; t < 4u; ++t) {
+                        if (!texels.empty()) texels += ' ';
+                        texels += F9PixStr(r.viewFmt, gbase + r.rbOffset +
+                                           static_cast<size_t>(t) * kReflCensusTexelStride);
+                    }
+                    ++texelRows;
+                }
+                const double pxd = r.u * static_cast<double>(r.resW) - 0.5;
+                const double pyd = r.v * static_cast<double>(r.resH) - 0.5;
+                const long long gx = static_cast<long long>(std::floor(pxd));
+                const long long gy = static_cast<long long>(std::floor(pyd));
+                const double w00 = r.inBounds != 0 ? (1.0 - r.fracX) * (1.0 - r.fracY) : 0.0;
+                const double w10 = r.inBounds != 0 ? r.fracX * (1.0 - r.fracY) : 0.0;
+                const double w01 = r.inBounds != 0 ? (1.0 - r.fracX) * r.fracY : 0.0;
+                const double w11 = r.inBounds != 0 ? r.fracX * r.fracY : 0.0;
+                garageLines.push_back(fmt::format("F9-GARAGE-T13 sample={} status={} t13entries={} overwritten={} res={} key={:08X} "
+                               "write={} logical={}x{} res={}x{} dxgi={} viewFmt={} srvMap={:03X} srvC=({},{},{},{}) "
+                               "mip0 chain={} state={} present={} firstDraw={} lastDraw={} refs={} "
+                               "grid=({},{}) topLeft=({},{}) u={:.17g} v={:.17g} frac=({:.9g},{:.9g}) "
+                               "weights=({:.9g},{:.9g},{:.9g},{:.9g}) samplePx=({:.9g},{:.9g}) texels=[{}]",
+                               garageLines.size(), F9GarageStatusName(r.status), r.t13Entries, r.t13Overwritten,
+                               static_cast<const void*>(r.res.Get()), r.resolveKey, r.writeOrder,
+                               r.logicalW, r.logicalH, r.resW, r.resH, static_cast<uint32_t>(r.resFmt),
+                               static_cast<uint32_t>(r.viewFmt), r.srvMap, mapc[0], mapc[1], mapc[2], mapc[3],
+                               r.fromMipChain, static_cast<uint32_t>(r.stateBefore), r.present,
+                               r.firstDraw, r.lastDraw, r.refs, gx, gy, r.px, r.py, r.u, r.v,
+                               r.fracX, r.fracY, w00, w10, w01, w11, pxd, pyd, texels));
+            }
+            if (mapped) {
+                const D3D12_RANGE wr = {0, 0};
+                m_reflCensus.rb->Unmap(0, &wr);
+            }
+            const bool complete = mapped && texelRows == gc;
+            status = fmt::format("status={} completed={} target={} sampleRecords={} mappedRows={} bufferMapped={} "
+                                 "eligible={} memo={} missing={} duplicate={} unresolved={} noTable={} "
+                                 "hazard={} rejected={} oob={} readbackFail={} dedup={} reused={} capped={}",
+                                 complete ? "ok" : "inconclusive", completed, fenceValue, gc, texelRows,
+                                 mapped ? 1u : 0u, m_reflCensus.garageEligible, m_reflCensus.garageMemo,
+                                 m_reflCensus.garageMissing, m_reflCensus.garageDuplicate,
+                                 m_reflCensus.garageUnresolved, m_reflCensus.garageNoTable,
+                                 m_reflCensus.garageHazard, m_reflCensus.garageRejected,
+                                 m_reflCensus.garageOob, m_reflCensus.garageReadbackFail,
+                                 m_reflCensus.garageDedup, m_reflCensus.garageReused,
+                                 m_reflCensus.garageCapped);
+        }
+        for (const std::string& line : garageLines) MCLA_LOG_ERROR("{}", line);
+        MCLA_LOG_WARN("F9-GARAGE-T13-SUMMARY present={} vs={:016X} ps={:016X} t13={} cap={} "
+                      "evidence=prepared-resolved-srv-not-gpu-filtering-or-execution uvOffsetApplied=1 "
+                      "gpuFilterOrLodProven=0 {}",
+                      m_presentedFrames, kF9UvDiagVs, kF9UvDiagPs, 13u, kF9GarageMaxSamples, status);
+    }
+    if (ReflCensusEnabled() || F9GarageT13Enabled()) {
+        const uint64_t completed = m_fence ? m_fence->GetCompletedValue() : UINT64_MAX;
+        const bool fenceValid = m_fence && completed != UINT64_MAX && completed >= fenceValue;
+        const bool any = !m_reflCensus.recs.empty() || m_reflCensus.hasShadow != 0 ||
+                         !m_reflCensus.garage.empty();
+        if (fenceValid && (m_reflCensus.garage.empty() || m_reflCensus.invalid == 0)) {
+            m_reflCensus = ReflCensusBatch{};
+        } else if (any) {
+            m_reflCensus.fence = fenceValue;
+            ReflCensusRetainActive(fenceValue);
+        }
     }
     char stamp[64];
     {
@@ -16310,7 +17479,6 @@ void D3D12Backend::F9Finalize(uint64_t fenceValue) {
     std::filesystem::create_directories("owner_reports", ec);
     const std::string stem = std::string("owner_reports/") + stamp;
 
-    // Full frame with a magenta crosshair at the cursor (centre 5x5 left untouched).
     std::string pngNote = "not written: this frame had no guest-RT scan-out resolve (movie/clear/back-buffer frame)";
     if (m_f9FrameRb) {
         void* map = nullptr;
@@ -16344,7 +17512,6 @@ void D3D12Backend::F9Finalize(uint64_t fenceValue) {
         m_f9FrameRb.Reset();
     }
 
-    // Per-draw RT0 texel before/after.
     const uint8_t* pix = nullptr;
     void* pmap = nullptr;
     if (m_f9PixRb && g_f9RbUsed && SUCCEEDED(m_f9PixRb->Map(0, nullptr, &pmap))) pix = static_cast<const uint8_t*>(pmap);
@@ -16370,7 +17537,6 @@ void D3D12Backend::F9Finalize(uint64_t fenceValue) {
     }
     if (pmap) { const D3D12_RANGE wr = {0, 0}; m_f9PixRb->Unmap(0, &wr); }
 
-    // Top 3 = the last three distinct PS among draws that changed the pixel (newest first), else any listed draw.
     std::vector<uint64_t> top;
     for (int pass = 0; pass < 2 && top.size() < 3; ++pass)
         for (size_t i = g_f9Draws.size(); i-- > 0 && top.size() < 3;) {
@@ -16379,8 +17545,50 @@ void D3D12Backend::F9Finalize(uint64_t fenceValue) {
             top.push_back(ph);
         }
 
+    const char* f9PsEnv = std::getenv("MCLA_F9_PS_HASHES");
+    const std::vector<uint64_t> psTargets = (f9PsEnv && *f9PsEnv) ? F9ParsePsHashes() : std::vector<uint64_t>();
+    std::vector<uint64_t> psWanted = top;
+    for (uint64_t ph : psTargets)
+        if (std::find(psWanted.begin(), psWanted.end(), ph) == psWanted.end()) psWanted.push_back(ph);
+    std::unordered_map<uint64_t, std::string> psStatus;
+    uint32_t hlslWritten = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_f9HlslMu);
+        for (uint64_t ph : psWanted) {
+            const auto it = g_f9Hlsl.find(ph);
+            if (it == g_f9Hlsl.end()) { psStatus[ph] = "absent (no HLSL captured for this hash)"; continue; }
+            uint32_t source = 0;
+            for (const auto& text : it->second) {
+                ++source;
+                const auto fn = source == 1 ? fmt::format("{}_ps_{:016X}.hlsl", stem, ph)
+                                            : fmt::format("{}_ps_{:016X}_v{}.hlsl", stem, ph, source);
+                std::FILE* hf = std::fopen(fn.c_str(), "wb");
+                bool ok = false;
+                if (hf) {
+                    const bool wrote = std::fwrite(text.data(), 1, text.size(), hf) == text.size();
+                    ok = std::fclose(hf) == 0 && wrote;
+                }
+                if (ok) ++hlslWritten;
+                psStatus[ph] += fmt::format(" psSource={} {} {}", source, ok ? "dumped" : "write FAILED", fn);
+            }
+        }
+        g_f9Hlsl.clear();
+        g_f9SourceCount = 0;
+    }
+
     if (std::FILE* f = std::fopen((stem + ".txt").c_str(), "wb")) {
-        // Xenos blend factor / op / compare enums (xenos.h; layout cited at renderer/pipeline_cache.cpp decodeGuestRtBlend).
+        std::vector<size_t> uvRows;
+        size_t uvEligible = 0;
+        if (F9PsConstantsEnabled()) {
+            for (size_t i = 0; i < g_f9Draws.size(); ++i) {
+                if (!(g_f9Draws[i].uvFlags & kF9UvEligible)) continue;
+                ++uvEligible;
+                if (chg[i] && uvRows.size() < kF9UvDiagReportCap) uvRows.push_back(i);
+            }
+            for (size_t i = g_f9Draws.size(); i-- > 0 && uvRows.size() < kF9UvDiagReportCap;)
+                if ((g_f9Draws[i].uvFlags & kF9UvEligible) && !chg[i]) uvRows.push_back(i);
+        }
+
         static const char* kFac[17] = {"ZERO", "ONE", "?2", "?3", "SRC_COLOR", "INV_SRC_COLOR", "SRC_ALPHA", "INV_SRC_ALPHA",
                                        "DST_COLOR", "INV_DST_COLOR", "DST_ALPHA", "INV_DST_ALPHA", "CONST_COLOR",
                                        "INV_CONST_COLOR", "CONST_ALPHA", "INV_CONST_ALPHA", "SRC_ALPHA_SAT"};
@@ -16407,19 +17615,50 @@ void D3D12Backend::F9Finalize(uint64_t fenceValue) {
         }
         std::fprintf(f, "\n\ndraws whose viewport+scissor contain the pixel: %zu; changed its RT0 texel: %u; "
                         "readback slots used %u/%u\n", g_f9Draws.size(), changed, g_f9RbUsed, kF9RbSlots);
-        std::fprintf(f, "Order = submission order, newest LAST. px = the texel probed in THAT draw's RT (offscreen RTs: the "
-                        "same fraction of the picture). changed=0: depth/stencil/alpha rejected it, it did not cover the "
+        std::fprintf(f, "Order = submission order, newest LAST. cmd = guest command order (0 if unavailable); "
+                        "seq = host draw counter. px = the texel probed in THAT draw's RT (offscreen RTs use the "
+                        "picture fraction, or the viewport fraction with MCLA_F9_VPFRAC=1). "
+                        "changed=0: depth/stencil/alpha rejected it, it did not cover the "
                         "texel, or it wrote the same value. Blend constant factor: never applied (PSOs with constant "
-                        "factors are refused, PC-BLEND-CONSTANT). Clears and resolves are not listed. VS/PS = translated "
+                        "factors are refused, PC-BLEND-CONSTANT). Clears are omitted. Resolve events are marked "
+                        "prim=0xFF and have no before/after sample. VS/PS = translated "
                         "program hash (MCLA_DUMP_VS_HASH / MCLA_DUMP_PS_HASH); psBank = PS constant-bank hash (PIXPROBE psHash). "
-                        "sign letters per component: U unsigned, S signed, B unsigned-biased, G gamma.\n\n");
+                        "sign letters per component: U unsigned, S signed, B unsigned-biased, G gamma.\n");
+        if (F9GarageT13Enabled())
+            std::fputs("t13branch: CPU float32 prediction from this draw's PS constants. "
+                       "E43C50A42D2C48F3 DXIL instruction %189 bypasses the t13.g multiplier when "
+                       "(c63.z-c253.y) < c253.z. The sample id joins the raw taps below. "
+                       "s13table reports sampler-table provenance (owner block vs bound heap and root "
+                       "table handle) for this draw; s13eff adds the created slot-13 descriptor filter/"
+                       "address and its recorded route. GPU branch execution and the filtered value stay "
+                       "unverified.\n\n", f);
         for (size_t i = 0; i < g_f9Draws.size(); ++i) {
             const F9Draw& d = g_f9Draws[i];
             const uint32_t bc = d.blend, dc = d.depth;
-            std::fprintf(f, "#%zu seq=%llu changed=%d prim=0x%02X %s=%u VS=%016llX PS=%016llX psBank=%016llX\n", i,
+            char pcr[40] = {};
+            if (d.psConst >= 0) std::snprintf(pcr, sizeof pcr, " psConstRow=#%d", static_cast<int>(d.psConst));
+            else if (d.psConst == -2) std::snprintf(pcr, sizeof pcr, " psConstRow=omitted");
+            char uvr[40] = {};
+            if (d.uvFlags & kF9UvEligible) {
+                if (std::find(uvRows.begin(), uvRows.end(), i) != uvRows.end())
+                    std::snprintf(uvr, sizeof uvr, " uvDiagRow=#%zu", i);
+                else
+                    std::snprintf(uvr, sizeof uvr, " uvDiagRow=omitted");
+            }
+            char gar[72] = {};
+            if (d.garageSample >= 0)
+                std::snprintf(gar, sizeof gar, " garageT13=%s garageSample=%d",
+                              F9GarageStatusName(d.garageStatus), static_cast<int>(d.garageSample));
+            else if (d.garageStatus != 0)
+                std::snprintf(gar, sizeof gar, " garageT13=%s", F9GarageStatusName(d.garageStatus));
+            std::fprintf(f, "#%zu seq=%llu changed=%d prim=0x%02X %s=%u VS=%016llX PS=%016llX psBank=%016llX vsBank=%016llX"
+                            " vbKey=%016llX cachedIbGpu=%llX ibBytes=%u ifmt=%u stride=%u startIdx=%u baseVtx=%d cmd=%llu%s%s%s psSource=%u\n", i,
                          static_cast<unsigned long long>(d.seq), chg[i] ? 1 : 0, d.prim, d.indexed ? "indices" : "verts", d.verts,
                          static_cast<unsigned long long>(d.vsHash), static_cast<unsigned long long>(d.psHash),
-                         static_cast<unsigned long long>(d.psBank));
+                         static_cast<unsigned long long>(d.psBank), static_cast<unsigned long long>(d.vsBank),
+                         static_cast<unsigned long long>(d.vbKey), static_cast<unsigned long long>(d.cachedIbGpu),
+                         d.ibBytes, d.ifmt, d.vstride, d.startIdx, d.baseVtx,
+                         static_cast<unsigned long long>(d.commandOrder), pcr, uvr, gar, d.psSource);
             std::fprintf(f, "    rt: %s base=%08X dxgi=%u %ux%u msaa=%u px=(%u,%u) vp=(%.0f,%.0f %.0fx%.0f) scissor=(%ld,%ld)-(%ld,%ld)\n",
                          d.guestRt ? "guest" : "backbuffer", d.rtBase, static_cast<uint32_t>(d.fmt), d.rtW, d.rtH, d.samples,
                          d.hx, d.hy, d.vp.TopLeftX, d.vp.TopLeftY, d.vp.Width, d.vp.Height,
@@ -16432,26 +17671,301 @@ void D3D12Backend::F9Finalize(uint64_t fenceValue) {
                          (d.mask & 2u) ? " G" : "", (d.mask & 4u) ? " B" : "", (d.mask & 8u) ? " A" : "");
             std::fprintf(f, "    pixel: before=%s after=%s\n", before[i].c_str(), after[i].c_str());
             std::fprintf(f, "    textures:%s\n", d.tex.empty() ? " none" : d.tex.c_str());
+            if (d.shadow.slotSeen != 0) {
+                const char* bsrc = d.shadow.state == kF9ShadowProdMemo ? "memo-verified-reuse"
+                                 : (d.shadow.state == kF9ShadowProdResolved ? "bind-resolved" : "none");
+                char chn[16] = {};
+                if (d.shadow.chainKey != UINT32_MAX) std::snprintf(chn, sizeof chn, "%08X", d.shadow.chainKey);
+                else std::snprintf(chn, sizeof chn, "none");
+                std::fprintf(f, "    t15producer: bindRecord=%s key=%08X lastWrite=%llu chainKey=%s chainOrder=%llu "
+                                "note=%s\n",
+                             bsrc, d.shadow.resolveKey,
+                             static_cast<unsigned long long>(d.shadow.writeOrder), chn,
+                             static_cast<unsigned long long>(d.shadow.chainOrder),
+                             d.shadow.state == kF9ShadowProdAbsent
+                                 ? "no unambiguous resolved producer recorded for this draw"
+                                 : "resolved record this draw's t15 bind placed in the SRV table, not a texel sample; "
+                                   "lastWrite joins a DEPTH-RESOLVE row's cmd, or names the previous writer when that "
+                                   "resolve was skipped");
+                {
+                    uint32_t s15Layer = 0, s15Filter = 0, s15AddrU = 0, s15AddrV = 0;
+                    const uint32_t s15Block = d.smp.ownerBase % kSamplerBlockSize == 0u
+                        ? static_cast<uint32_t>(d.smp.ownerBase / kSamplerBlockSize) : 0u;
+                    const bool s15Rec = d.smp.s15Rec != 0u && d.smp.ownerHeapIndex < kSamplerHeapCount &&
+                        F9S15Unpack(d.smp.s15Rec, d.smp.ownerHeapIndex, s15Block, s15Layer, s15Filter,
+                                    s15AddrU, s15AddrV);
+                    const bool s15Confirmed = s15Rec &&
+                        (d.smp.flags & (kF9SmpHeapMatch | kF9SmpRootMatch)) ==
+                        (kF9SmpHeapMatch | kF9SmpRootMatch) &&
+                        d.smp.rootTable != 0u && d.smp.rootTable == d.smp.ownerHandle;
+                    if (d.smp.ownerHeapIndex < kSamplerHeapCount)
+                        std::fprintf(f, "    s15eff: state=%s recorded=%d confirmed=%d slot=%u heap=%u block=%u",
+                                     F9S13StateName(d.smp.s15State), s15Rec ? 1 : 0, s15Confirmed ? 1 : 0,
+                                     kF9S15Slot, d.smp.ownerHeapIndex, s15Block);
+                    else
+                        std::fprintf(f, "    s15eff: state=%s recorded=0 confirmed=0 slot=%u heap=none block=none",
+                                     F9S13StateName(d.smp.s15State), kF9S15Slot);
+                    if (s15Confirmed)
+                        std::fprintf(f, " layer=%s filter=0x%X(%s) addressU=%s addressV=%s slotHandle=%llX bounds=ok\n",
+                                     F9S13LayerName(s15Layer), s15Filter, F9S13FilterName(s15Filter),
+                                     F9S13AddressName(s15AddrU), F9S13AddressName(s15AddrV),
+                                     static_cast<unsigned long long>(d.smp.ownerHandle +
+                                         static_cast<uint64_t>(kF9S15Slot) * d.smp.ownerDescSize));
+                    else
+                        std::fprintf(f, " layer=unknown filter=unknown addressU=unknown addressV=unknown "
+                                        "slotHandle=none bounds=%s\n",
+                                     d.smp.s15State == kF9S13OwnerUnconfirmed
+                                         ? "recorded-but-owner-unconfirmed" : "absent");
+                }
+            }
+            if (F9GarageT13Enabled() && (d.t13Flags & kF9T13Pair) != 0u) {
+                const bool finite = (d.t13Flags & (kF9T13C63 | kF9T13C253 | kF9T13Finite)) ==
+                                    (kF9T13C63 | kF9T13C253 | kF9T13Finite);
+                const char* consts = finite ? "finite"
+                                            : (((d.t13Flags & kF9T13C63) != 0u) ? "nonfinite"
+                                                                                : "absent-or-short-bank");
+                const float lhs = finite ? d.t13C63Z - d.t13C253Y : 0.0f;
+                const bool predictable = finite && std::isfinite(lhs) &&
+                    std::fpclassify(d.t13C63Z) != FP_SUBNORMAL &&
+                    std::fpclassify(d.t13C253Y) != FP_SUBNORMAL &&
+                    std::fpclassify(d.t13C253Z) != FP_SUBNORMAL &&
+                    std::fpclassify(lhs) != FP_SUBNORMAL;
+                const char* pred = "unknown";
+                if (predictable) pred = lhs < d.t13C253Z ? "t13-bypassed" : "t13-contributes";
+                const F9SmpVerdict smpV = F9SmpClassify(d.smp);
+                std::fprintf(f, "    t13branch: sample=%d garageT13=%s consts=%s c63.z=%.9g c253.y=%.9g c253.z=%.9g "
+                                "lhsCmp=%.9g pred=%s evidence=cpu-consts-only predConfidence=branch-static-values-"
+                                "snapshot srvSlot=t13(bank13) s13Sampler=%s s13SamplerWhy=%s "
+                                "dxil=E43C50A42D2C48F3_473977AEDCF67608.dxil.txt:325\n",
+                             static_cast<int>(d.garageSample),
+                             d.garageStatus != 0 ? F9GarageStatusName(d.garageStatus) : "none", consts,
+                             static_cast<double>(d.t13C63Z), static_cast<double>(d.t13C253Y),
+                             static_cast<double>(d.t13C253Z),
+                             static_cast<double>(lhs), pred, smpV.sampler, smpV.why);
+                std::fprintf(f, "    s13table: source=%s flags=0x%03X internOk=%d neutralFallback=%d heapMatch=%d "
+                                "rootMatch=%d singleRootSig=%d ownerHeapIdx=%u ownerBase=%llu ownerHandle=%llX "
+                                "rootTable=%llX ownerHeap=%llX boundHeap=%llX note=%s\n",
+                             F9SmpSourceName(d.smp), static_cast<unsigned>(d.smp.flags),
+                             (d.smp.flags & kF9SmpInternOk) != 0u ? 1 : 0,
+                             (d.smp.flags & kF9SmpNeutral) != 0u ? 1 : 0,
+                             (d.smp.flags & kF9SmpHeapMatch) != 0u ? 1 : 0,
+                             (d.smp.flags & kF9SmpRootMatch) != 0u ? 1 : 0,
+                             (d.smp.flags & kF9SmpSingleRoot) != 0u ? 1 : 0,
+                             d.smp.ownerHeapIndex,
+                             static_cast<unsigned long long>(d.smp.ownerBase),
+                             static_cast<unsigned long long>(d.smp.ownerHandle),
+                             static_cast<unsigned long long>(d.smp.rootTable),
+                             static_cast<unsigned long long>(d.smp.ownerHeap),
+                             static_cast<unsigned long long>(d.smp.boundHeap),
+                             "descriptor13-of-owner-block; heap/root identity from this draw's "
+                             "legacy bind; created s13 descriptor recorded in s13eff, filtered value not claimed");
+                {
+                    uint32_t s13Layer = 0, s13Filter = 0, s13AddrU = 0, s13AddrV = 0;
+                    const uint32_t s13Block = d.smp.ownerBase % kSamplerBlockSize == 0u
+                        ? static_cast<uint32_t>(d.smp.ownerBase / kSamplerBlockSize) : 0u;
+                    const bool s13Rec = d.smp.s13Rec != 0u && d.smp.ownerHeapIndex < kSamplerHeapCount &&
+                        F9S13Unpack(d.smp.s13Rec, d.smp.ownerHeapIndex, s13Block, s13Layer, s13Filter,
+                                    s13AddrU, s13AddrV);
+                    if (d.smp.ownerHeapIndex < kSamplerHeapCount)
+                        std::fprintf(f, "    s13eff: state=%s recorded=%d slot=%u heap=%u block=%u",
+                                     F9S13StateName(d.smp.s13State),
+                                     s13Rec ? 1 : 0, kF9S13Slot, d.smp.ownerHeapIndex, s13Block);
+                    else
+                        std::fprintf(f, "    s13eff: state=%s recorded=0 slot=%u heap=none block=none",
+                                     F9S13StateName(d.smp.s13State), kF9S13Slot);
+                    if (s13Rec)
+                        std::fprintf(f, " layer=%s filter=0x%X(%s) addressU=%s addressV=%s bounds=ok\n",
+                                     F9S13LayerName(s13Layer), s13Filter, F9S13FilterName(s13Filter),
+                                     F9S13AddressName(s13AddrU), F9S13AddressName(s13AddrV));
+                    else
+                        std::fprintf(f, " layer=unknown filter=unknown addressU=unknown addressV=unknown "
+                                        "bounds=unverified\n");
+                    std::fprintf(f, "    s13effNote: s13 descriptor recorded at CreateSampler for the owner block; "
+                                    "confirmed only with heapMatch+rootMatch. Not a filtered texel, not GPU "
+                                    "sampling proof; path names this draw's intern/cache route.\n");
+                }
+            }
         }
+        std::fprintf(f, "\nclears touching guest RT base=0400 this F9 frame (requested colour, not readback; omitted "
+                        "from the draw list above, not from this report; cap %u):\n", kF9ClearNoteCap);
+        std::fprintf(f, "  note: targetGuest = target dimensions in guest pixels; rectHost and every rect coordinate "
+                        "below are host pixels after render scale; pktSeq is the clear packet sequence, cmdOrder "
+                        "uses the draw-list cmd ordering domain (0 if unavailable).\n");
+        if (g_f9ClearNoteCount == 0) std::fprintf(f, "  none\n");
+        for (uint32_t i = 0; i < g_f9ClearNoteCount; ++i) {
+            const F9ClearNote& n = g_f9ClearNotes[i];
+            std::fprintf(f, "  #%u %s base=%08X targetGuest=%ux%u drawSeq=%llu f9Events=%llu pktSeq=%u cmdOrder=%llu rectsHost=%u",
+                         i, n.resolveClear ? "resolve" : "direct", n.base, n.targetW, n.targetH,
+                         static_cast<unsigned long long>(n.drawSeq), static_cast<unsigned long long>(n.f9Events),
+                         n.commandSeq, static_cast<unsigned long long>(n.commandOrder), n.rectCount);
+            if (n.rectCount == 0) std::fprintf(f, " full");
+            for (uint32_t r = 0; r < n.rectCount; ++r)
+                std::fprintf(f, " (%ld,%ld)-(%ld,%ld)", static_cast<long>(n.rect[r].left), static_cast<long>(n.rect[r].top),
+                             static_cast<long>(n.rect[r].right), static_cast<long>(n.rect[r].bottom));
+            std::fprintf(f, " rgba=(%.9g,%.9g,%.9g,%.9g)\n", n.rgba[0], n.rgba[1], n.rgba[2], n.rgba[3]);
+        }
+        if (g_f9ClearNoteDropped != 0) std::fprintf(f, "  dropped=%u\n", g_f9ClearNoteDropped);
         std::fprintf(f, "\ntop PS (HLSL dumped):");
         for (uint64_t ph : top) std::fprintf(f, " %016llX", static_cast<unsigned long long>(ph));
         std::fprintf(f, "\n");
-        std::fclose(f);
-    }
-    uint32_t hlslWritten = 0;
-    {
-        std::lock_guard<std::mutex> lk(g_f9HlslMu);
-        for (uint64_t ph : top) {
-            auto it = g_f9Hlsl.find(ph);
-            if (it == g_f9Hlsl.end()) continue;
-            const std::string fn = fmt::format("{}_ps_{:016X}.hlsl", stem, ph);
-            if (std::FILE* hf = std::fopen(fn.c_str(), "wb")) {
-                std::fwrite(it->second.data(), 1, it->second.size(), hf);
-                std::fclose(hf);
-                ++hlslWritten;
+        if (f9PsEnv && *f9PsEnv) {
+            std::fprintf(f, "\ntarget PS (MCLA_F9_PS_HASHES; opt-in comma list of up to 8 exact nonzero 64-bit hex "
+                            "hashes, optional 0x and whitespace, invalid or duplicate items skipped):\n");
+            if (psTargets.empty()) std::fprintf(f, "  none (no valid nonzero hash parsed)\n");
+            for (uint64_t ph : psTargets)
+                std::fprintf(f, "  %016llX %s\n", static_cast<unsigned long long>(ph), psStatus[ph].c_str());
+        }
+        if (!reflStatus.empty()) {
+            std::fprintf(f, "\nreflection-resource census (MCLA_REFL_CENSUS=1 with F9 armed; copy recorded at the "
+                            "resolved-texture bind on the main list, StateBefore = the tracked state, mapped only "
+                            "after completed >= this frame's fence)\nmode=%s %s\n",
+                         ReflCensusTargeted() ? "targeted" : "default", reflStatus.c_str());
+            if (ReflCensusTargeted()) {
+                std::fprintf(f, "targeted bind counts: candidates=%llu tupleMiss=%llu psUnknown=%llu "
+                                "resourceReject=%llu dedup=%llu; cached draw paths may be missed\n",
+                             static_cast<unsigned long long>(m_reflCensusSeen),
+                             static_cast<unsigned long long>(m_reflCensusTupleMiss),
+                             static_cast<unsigned long long>(m_reflCensusPsUnknown),
+                             static_cast<unsigned long long>(m_reflCensusResReject),
+                             static_cast<unsigned long long>(m_reflCensusDedup));
+            }
+            if (!reflLines.empty()) {
+                std::fprintf(f, "note: first eligible main-list bind per physical resource identity and guest base "
+                                "(also PS and slot in targeted mode; up to 3 records per base, 8 total); values are raw mip0 texels "
+                                "(subresource 0) read after the frame fence, not a sample of the shader's UV at the "
+                                "F9 scene pixel. Use nonzero cmd, PS, slot and base to correlate with draw entries. "
+                                "Nonzero lastWrite can identify a listed resolve when cmd and destination match. "
+                                "A later bind of an already-recorded identity is not re-sampled.\n");
+                for (const std::string& line : reflLines) std::fprintf(f, "%s\n", line.c_str());
             }
         }
-        g_f9Hlsl.clear();
+        if (!shadowStatus.empty()) {
+            std::fprintf(f, "\nshadow-depth input census (opt-in MCLA_F9_SHADOW_INPUT=1 with MCLA_REFL_CENSUS=1 and "
+                            "F9 armed; one record for the prepared resolved bind of PS %016llX at shader slot t%u "
+                            "only, copied on the main list with the same readback buffer, fence and 9-texel grid; "
+                            "the guest base is observed per bind and never hardcoded)\nmode=shadow-depth %s\n",
+                         static_cast<unsigned long long>(kReflShadowPs), kReflShadowSlot, shadowStatus.c_str());
+            std::fputs("s15eff reports the created sampler only when the owner heap and root-table handle "
+                       "match this draw's bound sampler table. Neutral layers are host-created fill. "
+                       "The descriptor alone cannot identify the filtered texel or shader branch.\n", f);
+            std::fprintf(f, "shadow counts: candidates=%llu eligible=%llu rejected=%llu dedup=%llu\n",
+                         static_cast<unsigned long long>(m_reflShadowSeen),
+                         static_cast<unsigned long long>(m_reflShadowEligible),
+                         static_cast<unsigned long long>(m_reflShadowRejected),
+                         static_cast<unsigned long long>(m_reflShadowDedup));
+            if (!shadowLines.empty()) {
+                std::fprintf(f, "note: first eligible prepared bind, not an exact UV sample and not proof of "
+                                "pixel execution; values are raw logical mip0 texels of the R32_FLOAT depth "
+                                "mirror after the frame fence, scaled dimensions shown beside the logical ones.\n");
+                for (const std::string& line : shadowLines) std::fprintf(f, "%s\n", line.c_str());
+            }
+        }
+        if (!garageStatus.empty()) {
+            std::fprintf(f, "\nF9 garage t13 raw mip0 neighbours (TL TR BL BR; join garageSample to sample):\n%s\n",
+                         garageStatus.c_str());
+            for (const std::string& line : garageLines) std::fprintf(f, "%s\n", line.c_str());
+        }
+        if (F9PsConstantsEnabled()) {
+            const std::vector<uint64_t>& f9ConstTargets = F9PsTargetList();
+            std::fprintf(f, "\nPS constant-bank excerpt (opt-in MCLA_F9_PS_CONSTANTS=1 with F9 armed): CPU input-derived "
+                            "from desc.guestPsConstBytes at the F9 draw (host floats plus the raw bits they were "
+                            "decoded into), NOT a GPU readback of what the shader read. Scope: PS in "
+                            "MCLA_F9_PS_HASHES, actual guest world RT base=0400, pixel inside that draw's viewport "
+                            "and scissor. One entry per distinct (PS, psBank, selected bits, bank length/null) "
+                            "snapshot, cap %u; an entry is never overwritten, so a repeated pair whose selected "
+                            "constants differ gets its own entry and every entry still matches the draws it was "
+                            "captured from. Join each draw line by psConstRow=#N (absent = not a selected-pixel RT0 "
+                            "draw; psConstRow=omitted = snapshot cap full), and by PS + psBank + cmd for the first "
+                            "and last qualifying draw of the entry. Packing matches PackXenosConstantBank (whole "
+                            "float4, big-endian guest words to host bits); a register past a short or absent bank "
+                            "reads as zero-fill. Constants alone never prove which branch or pixel the shader "
+                            "executed.\n",
+                         kF9PsConstSnapCap);
+            std::fprintf(f, "  selected PS:");
+            if (f9ConstTargets.empty()) std::fprintf(f, " none (MCLA_F9_PS_HASHES unset or had no valid nonzero hash)");
+            for (uint64_t h : f9ConstTargets) std::fprintf(f, " %016llX", static_cast<unsigned long long>(h));
+            std::fprintf(f, "\n");
+            std::fprintf(f, "  registers:");
+            for (uint32_t r = 0; r < kF9PsConstRegs; ++r) std::fprintf(f, " c%u", kF9PsConstReg[r]);
+            std::fprintf(f, "\n");
+            if (g_f9PsConstCount == 0) std::fprintf(f, "  none qualifying in this F9 frame\n");
+            for (uint32_t i = 0; i < g_f9PsConstCount; ++i) {
+                const F9PsConst& e = g_f9PsConst[i];
+                std::fprintf(f, "  #%u PS=%016llX psBank=%016llX bankBytes=%u bankNull=%d truncated=%d usableRegs=%u "
+                                "draws=%u firstSeq=%llu lastSeq=%llu firstCmd=%llu lastCmd=%llu\n",
+                             i, static_cast<unsigned long long>(e.psProg), static_cast<unsigned long long>(e.psBank),
+                             e.bankBytes, e.bankNull ? 1 : 0, e.truncated ? 1 : 0, e.usableRegs, e.draws,
+                             static_cast<unsigned long long>(e.firstSeq), static_cast<unsigned long long>(e.lastSeq),
+                             static_cast<unsigned long long>(e.firstCmd), static_cast<unsigned long long>(e.lastCmd));
+                for (uint32_t r = 0; r < kF9PsConstRegs; ++r) {
+                    const float* v = e.f[r];
+                    uint32_t bits[4];
+                    for (uint32_t c = 0; c < 4; ++c) std::memcpy(&bits[c], &v[c], sizeof(bits[c]));
+                    std::fprintf(f, "    c%u f=(%.9g,%.9g,%.9g,%.9g) bits=(%08X,%08X,%08X,%08X)%s\n",
+                                 kF9PsConstReg[r], v[0], v[1], v[2], v[3], bits[0], bits[1], bits[2], bits[3],
+                                 kF9PsConstReg[r] < e.usableRegs ? "" : " zero-fill");
+                }
+            }
+            if (g_f9PsConstOmitted != 0)
+                std::fprintf(f, "  omitted=%u draws of snapshots past the %u-snapshot cap (not excerpted)\n",
+                             g_f9PsConstOmitted, kF9PsConstSnapCap);
+            std::fprintf(f, "\nVS/PS projected-UV diagnostic (opt-in MCLA_F9_PS_CONSTANTS=1 plus MCLA_F9_PS_HASHES selecting "
+                            "%016llX, F9 armed): exact pair VS=%016llX PS=%016llX, guest world RT base=0400, samples=1, and the "
+                            "probe pixel inside that draw's viewport and scissor. CPU input-derived from desc.guestConstBytes "
+                            "(VS bank, captured at the draw) and the recorded viewport; not a GPU readback, not proof the "
+                            "shader ran for this pixel, and no texture/SRV dimension is assumed or guessed.\n",
+                         static_cast<unsigned long long>(kF9UvDiagPs), static_cast<unsigned long long>(kF9UvDiagVs),
+                         static_cast<unsigned long long>(kF9UvDiagPs));
+            std::fprintf(f, "  archived DXIL: TEXCOORD5=(c255.y*(clip.x+clip.w), c255.y*(clip.w-clip.y), clip.w); the PS divides "
+                            "xy by z (clip.w) and only then adds a dimension-dependent offset, so uvPreOffset below is "
+                            "TEXCOORD5.xy/z before that offset and stays scaled by c255.y (it is not a 0..1 normalized coord "
+                            "on its own).\n");
+            std::fprintf(f, "  ndc from the actual viewport at the integer pixel center +0.5: "
+                            "ndcX=2*((px+0.5)-vp.TopLeftX)/vp.Width-1, ndcY=1-2*((py+0.5)-vp.TopLeftY)/vp.Height; "
+                            "uvPreOffset=(c255.y*(ndcX+1), c255.y*(1-ndcY)).\n");
+            std::fprintf(f, "  offset term deliberately not applied: the shader bias 0.50146484375 has exact bits "
+                            "0x3FE00C0000000000 as double and 0x3F006000 as float (recomputed, both check out); it is scaled by "
+                            "the bound texture dimensions, which this CPU path does not observe, so composing it here would be "
+                            "a guess about the sampled texel.\n");
+            std::fprintf(f, "  capture: each eligible F9 draw keeps only c255.y (float plus raw bits) and status flags; projection "
+                            "runs at report time. c255.y is decoded with the same whole-float4 big-endian pack as the PS excerpt, "
+                            "but only lane y is kept and only lane y finiteness is required. status=absent-bank, zero-fill or "
+                            "nonfinite means no uv is presented (a zero-filled bank always reads 0 here, never a reliable uv); "
+                            "truncated=1 is informational.\n");
+            std::fprintf(f, "  selection: %zu eligible row(s) of %zu F9 row(s); this table shows at most %u, changed=1 rows first "
+                            "in submission order, then unchanged rows newest-first, ties by F9 row index. Join with "
+                            "uvDiagRow=#N on the draw line, where N is that row's own index in the draw list above.\n",
+                         uvEligible, g_f9Draws.size(), kF9UvDiagReportCap);
+            if (uvRows.empty())
+                std::fprintf(f, "  none eligible in this F9 frame (pair, base=0400, samples=1 and the PS hash selection must "
+                                "all co-occur)\n");
+            for (const size_t i : uvRows) {
+                const F9Draw& d = g_f9Draws[i];
+                double ndcX = 0.0, ndcY = 0.0, u = 0.0, v = 0.0;
+                const bool uvOk = F9UvProject(d, ndcX, ndcY, u, v);
+                const char* status = (d.uvFlags & kF9UvBankNull) ? "absent-bank"
+                                     : (d.uvFlags & kF9UvZeroFill) ? "zero-fill"
+                                     : !(d.uvFlags & kF9UvYFinite) ? "nonfinite"
+                                                                    : (uvOk ? "ok" : "degenerate-vp");
+                char uvText[144];
+                if (uvOk)
+                    std::snprintf(uvText, sizeof uvText, "ndc=(%.17g,%.17g) uvPreOffset=(%.17g,%.17g)", ndcX, ndcY, u, v);
+                else
+                    std::snprintf(uvText, sizeof uvText, "ndc=n/a uvPreOffset=unavailable");
+                std::fprintf(f, "  #%zu seq=%llu cmd=%llu changed=%d px=(%u,%u) vp=(%.9g,%.9g %.9gx%.9g) vsBank=%016llX "
+                                "c255y=(%.9g) bits=%08X status=%s truncated=%d %s\n",
+                             i, static_cast<unsigned long long>(d.seq), static_cast<unsigned long long>(d.commandOrder),
+                             chg[i] ? 1 : 0, d.hx, d.hy, static_cast<double>(d.vp.TopLeftX),
+                             static_cast<double>(d.vp.TopLeftY), static_cast<double>(d.vp.Width),
+                             static_cast<double>(d.vp.Height), static_cast<unsigned long long>(d.vsBank),
+                             static_cast<double>(d.uvC255Y), d.uvC255Bits, status, (d.uvFlags & kF9UvTruncated) ? 1 : 0,
+                             uvText);
+            }
+            if (uvEligible > uvRows.size())
+                std::fprintf(f, "  omitted=%zu eligible rows past the %u-row report cap (still counted above)\n",
+                             uvEligible - uvRows.size(), kF9UvDiagReportCap);
+        }
+        std::fclose(f);
     }
     MCLA_LOG_ERROR("F9-PROBE wrote {}.txt draws={} changed={} png={} hlsl={} cwd={}", stem, g_f9Draws.size(), changed,
                    pngNote, hlslWritten, std::filesystem::current_path(ec).string());
@@ -16459,5 +17973,4 @@ void D3D12Backend::F9Finalize(uint64_t fenceValue) {
     g_f9State.store(0);
 }
 
-} // namespace mcla::native
-
+}

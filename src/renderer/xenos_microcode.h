@@ -1,25 +1,8 @@
 ﻿#pragma once
 
-// Xenos (Xbox 360) shader microcode decoder.
-//
-// Bit layouts faithfully follow XenosRecomp (hedge-dev/XenosRecomp,
-// shader_code.h) and Xenia (xenia-project/xenia, src/xenia/gpu/ucode.h).
-// Guest microcode is big-endian; words are assembled explicitly, never via
-// bitfields.
-//
-// Layout summary:
-//   - Control flow: 2 instructions per 12-byte block. Each CF instruction is
-//     6 bytes = 32-bit word0 + 16-bit word1. Opcode is word1 bits 12-15.
-//   - Exec targets: address is in *instruction units* (3 dwords = 12 bytes)
-//     relative to microcode start.
-//   - Instruction: 12 bytes = 3 dwords. Fetch vs ALU is chosen by the exec
-//     sequence bit (2 bits per slot; bit0 = ALU(0)/fetch(1)).
-
 #include <cstdint>
 
 namespace mcla::renderer {
-
-// --- Control flow ---
 
 enum class ControlFlowOpcode : uint8_t {
     Nop = 0,
@@ -43,35 +26,23 @@ enum class ControlFlowOpcode : uint8_t {
 const char* ControlFlowOpcodeName(ControlFlowOpcode opcode);
 
 struct ControlFlowInstruction {
-    uint32_t address = 0;            // word0 bits 0-11  (exec target, 12-byte units)
-    uint32_t count = 0;              // word0 bits 12-14 (instruction count)
-    bool isYield = false;            // word0 bit 15
-    uint32_t sequence = 0;           // word0 bits 16-27 (2 bits per slot)
-    uint32_t vertexCacheHigh = 0;    // word0 bits 28-31
-    uint32_t vertexCacheLow = 0;     // word1 bits 0-1
-    bool isPredicateClean = false;   // word1 bit 9
-    bool condition = false;          // word1 bit 10
-    bool absoluteAddressing = false; // word1 bit 11
-    ControlFlowOpcode opcode = ControlFlowOpcode::Nop; // word1 bits 12-15
+    uint32_t address = 0;
+    uint32_t count = 0;
+    bool isYield = false;
+    uint32_t sequence = 0;
+    uint32_t vertexCacheHigh = 0;
+    uint32_t vertexCacheLow = 0;
+    bool isPredicateClean = false;
+    bool condition = false;
+    bool absoluteAddressing = false;
+    ControlFlowOpcode opcode = ControlFlowOpcode::Nop;
 
     bool IsExec() const;
 };
 
 ControlFlowInstruction DecodeControlFlow(uint32_t word0, uint16_t word1);
 
-// Xenos microcode layout: all control-flow pairs are listed at the top of the
-// program; the executable instruction area follows immediately after the last
-// control-flow pair. Exec addresses are in 12-byte instruction units relative
-// to the start of the program (not relative to the control-flow region).
-//
-// ComputeControlFlowByteBound returns the size of the control-flow region in
-// bytes by scanning for the first exec instruction whose target address is
-// nonzero and using that address as the upper bound (the freedreno/Xenia/
-// XenosRecomp approach). If no nonzero exec target is found, the whole buffer
-// is treated as control flow.
 size_t ComputeControlFlowByteBound(const uint8_t* code, size_t code_size);
-
-// --- Instructions ---
 
 enum class FetchOpcode : uint8_t {
     VertexFetch = 0,
@@ -118,7 +89,6 @@ const char* AluScalarOpcodeName(AluScalarOpcode opcode);
 struct DecodedInstruction {
     InstructionKind kind = InstructionKind::Alu;
 
-    // Fetch operands
     FetchOpcode fetchOpcode = FetchOpcode::VertexFetch;
     uint32_t dstRegister = 0;
     uint32_t dstSwizzle = 0;
@@ -131,11 +101,10 @@ struct DecodedInstruction {
     uint32_t prefetchCount = 0;
     bool isPredicated = false;
     bool predicateCondition = false;
-    // TextureFetch: per-instruction texel offsets (ucode.h:836-838, signed 5-bit x 0.5 texel) and
-    // tx_coord_denorm (word0 bit 25: coordinates are in texels, not 0..1).
+
     float texOffsetX = 0.0f, texOffsetY = 0.0f, texOffsetZ = 0.0f;
     bool texCoordDenorm = false;
-    // VertexFetch-specific
+
     uint32_t vertexFormat = 0;
     uint32_t stride = 0;
     int32_t offset = 0;
@@ -144,7 +113,7 @@ struct DecodedInstruction {
     bool isNormalized = false;
     int32_t expAdjust = 0;
     bool isIndexRounded = false;
-    // TextureFetch-specific (ucode.h:855-878)
+
     uint32_t dimension = 0;
     float lodBias = 0.0f;
     uint32_t magFilter = 0;
@@ -155,7 +124,6 @@ struct DecodedInstruction {
     bool useRegLod = false;
     bool useRegGradients = false;
 
-    // ALU operands
     AluVectorOpcode vectorOpcode = AluVectorOpcode::Add;
     AluScalarOpcode scalarOpcode = AluScalarOpcode::Adds;
     uint32_t vectorDest = 0;
@@ -172,7 +140,6 @@ struct DecodedInstruction {
     bool src1Select = false, src2Select = false, src3Select = false;
     bool src1Negate = false, src2Negate = false, src3Negate = false;
 
-    // ALU word0 bit 7 (abs constants) + word1 bits 29-31 (const-relative).
     bool absConstants = false;
     bool constAddressRegisterRelative = false;
     bool const1Relative = false;
@@ -181,15 +148,12 @@ struct DecodedInstruction {
     bool unknown = false;
 };
 
-// Decode one 12-byte instruction from three assembled guest dwords.
-// isFetch selects fetch vs ALU layout (comes from the exec sequence bit).
 DecodedInstruction DecodeInstruction(uint32_t word0, uint32_t word1,
                                      uint32_t word2, bool isFetch);
 
-// Assemble a big-endian 32-bit guest word from 4 bytes.
 inline uint32_t AssembleBE32(const uint8_t* p) {
     return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) |
            (uint32_t(p[2]) << 8) | uint32_t(p[3]);
 }
 
-}  // namespace mcla::renderer
+}

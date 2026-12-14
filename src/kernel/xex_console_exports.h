@@ -1,51 +1,21 @@
-// GENERATED FILE -- do not hand-edit.
-//
-// Regenerate with:  py -3 build/agents/_gen_xex_console_exports.py
-//
-// SOURCE 1: build/game_data/default.xex  (the RETAIL XEX2 container,
-//   9,252,864 bytes).  The import-libraries block is at the file offset
-//   carried by the optional header 0x000103FF (XEX_HEADER_IMPORT_LIBRARIES);
-//   the guest import-record values come from build/cache/mcla_pe.bin at
-//   (record VA - 0x82000000) as LITTLE-ENDIAN u32, ordinal = low 16 bits.
-// SOURCE 2: .research/xenia/src/xenia/kernel/<mod>/<mod>_table.inc -- the
-//   console's export ORDINALS and their names.
-//
-// WHAT THIS IS: for every (module, ordinal) pair the game's own XEX
-// imports, the GUEST import-thunk address the console's loader binds
-// for it.  A thunk address is the right thing to return from
-// XexGetProcedureAddress: it is the address the guest already calls for
-// that export, so the guest's call reaches the host's implementation of
-// exactly that console export.
-//
-// WHAT THIS IS NOT: it is NOT the console's export table.  The console's
-// XEX2 export table for this title is EMPTY (security info + 0x160 = 0,
-// measured) and the PE export directory is EMPTY (DataDirectory[0] =
-// {0,0}).  These rows are the title's IMPORTS, which is a different
-// (and, for the guest's runtime lookups, a NON-overlapping) set.
-
 #pragma once
 
 #include <cstdint>
 
 namespace mcla::kernel {
 
-// One console export of a system module: its ordinal, the guest thunk the
-// console's loader binds for it, and the console's name for it.
 struct XexConsoleExport {
   uint16_t ordinal;
   uint32_t thunk_va;
   const char *name;
 };
 
-// One system module the guest can ask for exports of.
 struct XexConsoleModule {
   const char *name;
   const XexConsoleExport *exports;
   uint32_t export_count;
 };
 
-// xam.xex -- console export table: 1735 ordinals (1735 named by .research\xenia\src\xenia\kernel\xam\xam_table.inc),
-//   95 of them are imported by this title (thunk_va != 0).
 inline constexpr XexConsoleExport kXexConsoleExports_xam_xex[] = {
     {0x0001, 0x827BD0F4u, "NetDll_WSAStartup"},
     {0x0002, 0x827BD104u, "NetDll_WSACleanup"},
@@ -1784,8 +1754,6 @@ inline constexpr XexConsoleExport kXexConsoleExports_xam_xex[] = {
     {0x0B4A, 0x00000000u, "XamVerifyXSignerSignature"},
 };
 
-// xboxkrnl.exe -- console export table: 922 ordinals (922 named by .research\xenia\src\xenia\kernel\xboxkrnl\xboxkrnl_table.inc),
-//   151 of them are imported by this title (thunk_va != 0).
 inline constexpr XexConsoleExport kXexConsoleExports_xboxkrnl_exe[] = {
     {0x0001, 0x827BDB14u, "DbgBreakPoint"},
     {0x0002, 0x00000000u, "DbgBreakPointWithStatus"},
@@ -2716,4 +2684,4 @@ inline constexpr XexConsoleModule kXexConsoleModules[] = {
     {"xboxkrnl.exe", kXexConsoleExports_xboxkrnl_exe, 922},
 };
 
-} // namespace mcla::kernel
+}

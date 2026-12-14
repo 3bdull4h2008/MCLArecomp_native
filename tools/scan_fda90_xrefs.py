@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import struct
 import sys
+from pathlib import Path
 from collections import defaultdict
 
-PE = r"C:\Users\abdullah\OneDrive\Documents\mcla pc\build\cache\mcla_pe.bin"
+ROOT = Path(__file__).resolve().parents[1]
+PE = ROOT / "build" / "cache" / "mcla_pe.bin"
 BASE = 0x82000000
 
 KNOWN = {

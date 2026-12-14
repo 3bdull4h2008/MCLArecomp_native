@@ -1,48 +1,27 @@
-// Wave 3 — UI/input/HUD polish (2026-11-19).
-//
-// Guest facts in this TU were read from build/cache/mcla_pe.bin via the
-// generated recompiler TUs, not inferred:
-//   - 0x822240C0 `stbx r27,r31,r28`   : generated/ppc_xenon/ppc_recomp.26.cpp:15022
-//   - 0x822241D0 `cmplw cr6,r10,r8`   : generated/ppc_xenon/ppc_recomp.26.cpp:15176
-//   - 0x825EDC6C `beq cr6,0x825edc78`: generated/ppc_xenon/ppc_recomp.120.cpp:27213
-//     (loc_825EDD44: is at :27343)
-//   - 0x821F816C is the lr of the `bl 0x825ee0e0` in sub_821F8038 (spec §2.1)
-//   - 0x8201E7EC raw BE word 0x3FE38E39 = 16/9 (spec §2.3)
-//
-// ZERO rex:: symbols. All guest memory I/O goes through GuestMemoryHeap.
-// EVERY feature is off unless its own MCLA_* env gate is '1'. With no gates
-// set, the PPC_FUNC bodies are exact __imp__ passthroughs and the midhook
-// helpers are no-ops, so untagged behaviour is unchanged.
-//
-// Gates:
-//   MCLA_UI_REPEAT_FIX=1       -> wall-clock UI hold repeat (TU 26 midhooks)
-//   MCLA_UI_30HZ_FIX=1         -> 30 Hz movie/Flash pacing (TU 120 midhook)
-//   MCLA_BTN_PROMPTS_FIX=1     -> button-prompt platform flag overrides
-//   MCLA_BTN_PROMPTS_PS=1      -> report PlayStation glyphs (0/X = Xbox)
-//   MCLA_ASPECT_FIX=1          -> allow MclaApplyAspectRatio() writing 0x8201E7EC
-//   MCLA_ASPECT_WIDTH=<1280..4095> -> guest render width (auto needs SDL, see below)
-//   MCLA_TITLECAM_LOG=1        -> log sub_822C8118 incoming camera floats + a2/a3
-//                                 (problem 6; LOG-ONLY, never changes behaviour)
-
 #include "hooks/hooks.h"
 #include "generated/ppc_xenon/ppc_recomp_shared.h"
 #include "cpu/ppc_context.h"
 #include "kernel/memory.h"
+#include "common/cvar.h"
 #include "logging.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
-// Generated weak aliases; our C++-linkage PPC_FUNC definitions preempt them.
 PPC_FUNC_IMPL(__imp__sub_825EE0E0);
 PPC_FUNC_IMPL(__imp__sub_825EE970);
-PPC_FUNC_IMPL(__imp__sub_822C8118);  // problem 6 — title camera setter
-
+PPC_FUNC_IMPL(__imp__sub_822C8118);
+PPC_FUNC_IMPL(__imp__sub_825EE428);
+PPC_EXTERN_FUNC(sub_8217C088);
 
 namespace {
 
@@ -53,13 +32,6 @@ bool EnvOn(const char *name) {
 
 using Clock = std::chrono::steady_clock;
 
-// ---------------------------------------------------------------------------
-// UI hold repeat (spec §1.5). The guest compares a "previous key" byte with a
-// computed "current key" byte; on a hold they are equal and the guest skips.
-// When enabled we force equality once per wall-clock interval so repeat rate
-// is independent of FPS. The timer is keyed by the destination buffer plus the
-// byte index, so independent menus do not share a repeat clock.
-// ---------------------------------------------------------------------------
 struct RepeatState {
   uint32_t key = 0;
   Clock::time_point started{};
@@ -69,37 +41,23 @@ struct RepeatState {
 std::mutex g_repeatMtx;
 std::unordered_map<uint32_t, RepeatState> g_repeat;
 
-constexpr int64_t kRepeatDelayUs = 233000;     // mcla_ui_repeat_delay_ms default
-constexpr int64_t kRepeatIntervalUs = 200000;  // mcla_ui_repeat_interval_ms default
+constexpr int64_t kRepeatDelayUs = 233000;
+constexpr int64_t kRepeatIntervalUs = 200000;
 
 uint32_t RepeatId(uint32_t dest, uint32_t index) {
   return dest ^ (index * 0x9E3779B9u);
 }
 
-// ---------------------------------------------------------------------------
-// Flash 30 Hz pacing (spec §1.5)
-// ---------------------------------------------------------------------------
 std::mutex g_movieMtx;
 Clock::time_point g_lastMovieAdvance{};
 constexpr auto kMoviePeriod = std::chrono::microseconds(33333);
 
-// ---------------------------------------------------------------------------
-// Button prompts (spec §2.1)
-// ---------------------------------------------------------------------------
 bool ShowPlayStationPrompts() {
-  // "auto" requires SDL_GetGamepadType()/SDL_GAMEPAD_TYPE_PS4|PS5, which is
-  // tracked in src/kernel/xam.cpp (worker 3) and is NOT exposed to this TU.
-  // No cross-worker symbol is invented here. The deterministic override is:
-  //   MCLA_BTN_PROMPTS_PS=1 -> PS glyphs, unset/0 -> Xbox (stock behaviour).
+
   return EnvOn("MCLA_BTN_PROMPTS_PS");
 }
 
-}  // namespace
-
-// ===========================================================================
-// Midhook helpers — extern "C" because tools/emit_dropped_ops.py injects the
-// matching extern "C" declarations into the generated overlay TUs.
-// ===========================================================================
+}
 
 extern "C" void mcla_ui_repeat_start(PPCRegister &dest, PPCRegister &key) {
   if (!EnvOn("MCLA_UI_REPEAT_FIX")) return;
@@ -114,7 +72,7 @@ extern "C" void mcla_ui_repeat_start(PPCRegister &dest, PPCRegister &key) {
 extern "C" void mcla_ui_repeat_gate(PPCRegister &dest, PPCRegister &index,
                                     PPCRegister &key, PPCRegister &cur,
                                     PPCRegister &prev) {
-  (void)index;  // spec's start call passes only (dest, key); key by dest alone
+  (void)index;
   if (!EnvOn("MCLA_UI_REPEAT_FIX")) return;
   const auto now = Clock::now();
   const uint32_t id = RepeatId(dest.u32, 0u);
@@ -122,15 +80,14 @@ extern "C" void mcla_ui_repeat_gate(PPCRegister &dest, PPCRegister &index,
   auto it = g_repeat.find(id);
   if (it == g_repeat.end()) return;
   auto &st = it->second;
-  if (st.key != key.u32) {  // a different key: restart the hold timer
+  if (st.key != key.u32) {
     st.key = key.u32;
     st.started = now;
     st.nextFire = now + std::chrono::microseconds(kRepeatDelayUs);
     return;
   }
   if (now >= st.nextFire) {
-    // Force the guest's `cmplw cr6,r10,r8` to report equality so it emits one
-    // repeat this frame, then schedule the next one.
+
     prev.u64 = cur.u64;
     st.nextFire = now + std::chrono::microseconds(kRepeatIntervalUs);
   }
@@ -155,16 +112,10 @@ extern "C" bool mcla_ui_movie_advance(PPCRegister &r25, PPCRegister &r31,
 extern "C" void mcla_prompts_platform_flag(PPCRegister &node) {
   if (!EnvOn("MCLA_BTN_PROMPTS_FIX")) return;
   auto &mem = mcla::kernel::GuestMemoryHeap::Instance();
-  // 0x821FE22C writes stw r30,88(r27) (ppc_recomp.22.cpp:14481-14482); the
-  // low byte of that field is the platform flag consumed by the prompt code.
+
   mem.WriteU8(node.u32 + 88u, ShowPlayStationPrompts() ? 1u : 0u);
 }
 
-// ===========================================================================
-// Opt-in startup aspect-ratio write (spec §2.3). Not called from a static
-// initializer: GuestMemoryHeap is not adopted until boot_host.cpp has run.
-// Worker 3 (app.cpp, App::Initialize) owns the startup call site.
-// ===========================================================================
 void MclaApplyAspectRatio() {
   if (!EnvOn("MCLA_ASPECT_FIX")) return;
   static std::once_flag once;
@@ -188,41 +139,197 @@ void MclaApplyAspectRatio() {
   });
 }
 
-// ===========================================================================
-// C++-linkage PPC_FUNC overrides (spec §4.2). Default = pure passthrough.
-// ===========================================================================
+namespace {
+std::atomic<float> g_hudAspectScale{1.0f};
+std::atomic<int64_t> g_hudSwfMs{0};
+std::atomic<int64_t> g_hudStreakMs{0};
+std::atomic<bool> g_gameplaySeen{false};
+std::atomic<int> g_wsHud{-1};
+
+int64_t SteadyMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+}
+
+bool FeProbeOn() {
+  static const bool on = EnvOn("MCLA_WIDESCREEN_PROBE");
+  return on;
+}
+
+std::atomic<uint32_t> g_feCount[3]{};
+std::mutex g_feMtx;
+struct FeSwf { uint32_t ctx; float w; float h; uint32_t n; };
+std::vector<FeSwf> g_feSwf;
+Clock::time_point g_feT0 = Clock::now();
+int64_t g_feLastSec = -1;
+
+bool HudOff() {
+  int v = g_wsHud.load(std::memory_order_relaxed);
+  if (v < 0) {
+    const char *e = std::getenv("MCLA_WIDESCREEN_HUD");
+    auto &cv = mcla::cvar::CVarSystem::Instance();
+    v = (e && e[0] == '0') ? 0 : (cv.Has("mcla_widescreen_hud") && !cv.GetBool("mcla_widescreen_hud")) ? 0 : 1;
+    g_wsHud.store(v, std::memory_order_relaxed);
+  }
+  return v == 0;
+}
+
+struct WsHudRegistrar {
+  WsHudRegistrar() {
+    mcla::cvar::CVarSystem::Instance().AddChangeCallback(
+        "mcla_widescreen_hud", [](std::string_view, std::string_view v) {
+          g_wsHud.store(v == "false" || v == "0" ? 0 : 1, std::memory_order_relaxed);
+        });
+  }
+} g_wsHudRegistrar;
+
+void ClassifySwf(uint32_t ctxPtr) {
+  auto &mem = mcla::kernel::GuestMemoryHeap::Instance();
+  float w = 0.0f, h = 0.0f;
+  if (!mem.IsValid(ctxPtr, 0x30u) || !mem.ReadF32BE(ctxPtr + 0x24u, &w) ||
+      !mem.ReadF32BE(ctxPtr + 0x2Cu, &h) || !(w > 0.0f) || !(h > 0.0f))
+    return;
+  if (w < h * 1.5f) {
+    const int64_t now = SteadyMs();
+    if (now - g_hudSwfMs.load(std::memory_order_relaxed) >= 3000) g_hudStreakMs.store(now, std::memory_order_relaxed);
+    g_hudSwfMs.store(now, std::memory_order_relaxed);
+    if (!g_gameplaySeen.exchange(true, std::memory_order_relaxed))
+      MCLA_LOG_ERROR("GAMEPLAY-HUD: first gameplay HUD movie ctx={:08X} stage={:.0f}x{:.0f}", ctxPtr, w, h);
+  }
+  if (!FeProbeOn()) return;
+  std::lock_guard<std::mutex> lk(g_feMtx);
+  for (auto &s : g_feSwf)
+    if (s.ctx == ctxPtr) { ++s.n; return; }
+  if (g_feSwf.size() < 24u) g_feSwf.push_back({ctxPtr, w, h, 1u});
+}
+}
+
+bool MclaGameplaySeen() { return g_gameplaySeen.load(std::memory_order_relaxed); }
+
+namespace {
+std::atomic<int64_t> g_pauseScreenMs{0};
+}
+
+void MclaNotePauseScreen() {
+  g_pauseScreenMs.store(SteadyMs(), std::memory_order_relaxed);
+  g_gameplaySeen.store(true, std::memory_order_relaxed);
+}
+
+bool MclaPauseScreenRecent() {
+  const int64_t t = g_pauseScreenMs.load(std::memory_order_relaxed);
+  return t != 0 && SteadyMs() - t < 1000;
+}
+
+bool MclaGameplayHudRecent() {
+  const int64_t t = g_hudSwfMs.load(std::memory_order_relaxed);
+  const int64_t now = SteadyMs();
+  return t != 0 && now - t < 3000 && now - g_hudStreakMs.load(std::memory_order_relaxed) >= 2000;
+}
+
+void MclaFeProbeCount(int which) {
+  if (FeProbeOn() && which >= 0 && which < 3) g_feCount[which].fetch_add(1, std::memory_order_relaxed);
+}
+
+void MclaFeProbeTick() {
+  if (!FeProbeOn()) return;
+  const int64_t sec = std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - g_feT0).count();
+  std::lock_guard<std::mutex> lk(g_feMtx);
+  if (sec == g_feLastSec) return;
+  g_feLastSec = sec;
+  std::string swf;
+  for (const auto &s : g_feSwf) swf += fmt::format("{:08X}:{:.0f}x{:.0f}x{} ", s.ctx, s.w, s.h, s.n);
+  g_feSwf.clear();
+  MCLA_LOG_ERROR("FE-PROBE t={} mb={} dof={} tcam={} hud={} k={:.3f} swf=[{}]", sec,
+                 g_feCount[0].exchange(0), g_feCount[1].exchange(0), g_feCount[2].exchange(0),
+                 MclaGameplayHudRecent() ? 1 : 0, g_hudAspectScale.load(), swf);
+}
+
+void MclaSetGuestAspect(float aspect) {
+  if (!(aspect >= 0.4f && aspect <= 5.0f)) return;
+  uint32_t bits = 0;
+  std::memcpy(&bits, &aspect, sizeof(bits));
+  static std::atomic<uint32_t> s_last{0x3FE38E39u};
+  static std::atomic<bool> s_bad{false};
+  if (s_bad.load(std::memory_order_relaxed) || s_last.exchange(bits) == bits) return;
+  auto &mem = mcla::kernel::GuestMemoryHeap::Instance();
+  uint32_t cur = 0;
+  float curF = 0.0f;
+  const bool readOk = mem.ReadU32BE(0x8201E7ECu, &cur);
+  std::memcpy(&curF, &cur, sizeof(curF));
+  if (!readOk || !(curF >= 0.4f && curF <= 5.0f)) {
+    s_bad.store(true);
+    MCLA_LOG_WARN("WIDESCREEN: 0x8201E7EC unreadable or not a float (got {:08X}); guest aspect left alone", cur);
+    return;
+  }
+  (void)mem.WriteU32BE(0x8201E7ECu, bits);
+  g_hudAspectScale.store(aspect * 9.0f / 16.0f, std::memory_order_relaxed);
+  MCLA_LOG_INFO("WIDESCREEN: guest aspect 0x8201E7EC {:08X} -> {:08X} ({:.4f})", cur, bits, aspect);
+}
+
+PPC_FUNC(sub_825EE428) {
+  ClassifySwf(ctx.r3.u32);
+  const float k = g_hudAspectScale.load(std::memory_order_relaxed);
+  auto &mem = mcla::kernel::GuestMemoryHeap::Instance();
+  uint32_t vp = 0;
+  uint32_t screen[2] = {0, 0};
+  if (std::fabs(k - 1.0f) < 0.01f || HudOff() || !mem.ReadU32BE(0x82839704u, &vp) || vp == 0 ||
+      !mem.IsValid(vp, 704u) || !mem.ReadU32BE(vp + 688u, &screen[0]) || !mem.ReadU32BE(vp + 692u, &screen[1]) ||
+      screen[0] == 0 || screen[1] == 0) {
+    __imp__sub_825EE428(ctx, base);
+    return;
+  }
+  const float sx = k > 1.0f ? 1.0f / k : 1.0f;
+  const float sy = k > 1.0f ? 1.0f : k;
+  const float m[16] = {sx, 0.0f, 0.0f, 0.0f, 0.0f, sy, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f,
+                       static_cast<float>(screen[0]) * (1.0f - sx) * 0.5f,
+                       static_cast<float>(screen[1]) * (1.0f - sy) * 0.5f, 0.0f, 1.0f};
+  const uint32_t scratch = (ctx.r1.u32 - 0x100u) & ~0xFu;
+  const uint32_t savedAt = scratch + 0x40u;
+  const uint32_t newAt = scratch + 0x80u;
+  bool ok = mem.IsValid(scratch, 0xC0u);
+  for (uint32_t i = 0; ok && i < 16u; ++i) {
+    uint32_t w = 0;
+    std::memcpy(&w, &m[i], sizeof(w));
+    uint32_t old = 0;
+    ok = mem.ReadU32BE(vp + i * 4u, &old) && mem.WriteU32BE(savedAt + i * 4u, old) &&
+         mem.WriteU32BE(newAt + i * 4u, w);
+  }
+  if (!ok) {
+    __imp__sub_825EE428(ctx, base);
+    return;
+  }
+  auto setWorld = [&](uint32_t matrixAt) {
+    PPCContext q = ctx;
+    q.r1.u64 = scratch;
+    q.r3.u64 = vp;
+    q.r4.u64 = matrixAt;
+    sub_8217C088(q, base);
+  };
+  setWorld(newAt);
+  PPCContext call = ctx;
+  call.r1.u64 = scratch;
+  call.r3 = ctx.r3;
+  __imp__sub_825EE428(call, base);
+  setWorld(savedAt);
+  ctx.r3 = call.r3;
+}
 
 PPC_FUNC(sub_825EE0E0) {
   if (EnvOn("MCLA_BTN_PROMPTS_FIX") && ctx.lr == 0x821F816Cu &&
       ShowPlayStationPrompts()) {
-    ctx.r5.u64 = 1;  // Flash "g_bIsPS3"
+    ctx.r5.u64 = 1;
   }
   __imp__sub_825EE0E0(ctx, base);
 }
 
 PPC_FUNC(sub_825EE970) {
   if (EnvOn("MCLA_BTN_PROMPTS_FIX") && ShowPlayStationPrompts()) {
-    ctx.r6.u64 = 1;  // prompt token: PS3 glyphs
+    ctx.r6.u64 = 1;
   }
   __imp__sub_825EE970(ctx, base);
 }
 
-// ===========================================================================
-// Problem 6 — title camera setter sub_822C8118 (swarm p6-edit).
-//
-// Measured (rule 0), not inferred:
-//   - addr_owners.py --check 0x822C8118: 1 site, map row only, unowned.
-//   - ppc_func_mapping.cpp:11306 binds sub_822C8118 (C++-mangled); the weak
-//     alias in ppc_recomp.44.cpp:2595 chains to __imp__sub_822C8118 (:2596).
-//   - a1 = ctx.r3 is the incoming camera vector: ppc_recomp.44.cpp:2649 does
-//     `lvx128 v63,r0,r3` = a 16-byte (4-float) VMX load from the r3 pointer.
-//   - a2 = ctx.r4 (low byte tested at :2624), a3 = ctx.r5 (pointer kept in r31
-//     at :2626). Both are captured at entry, before __imp__ clobbers them.
-//
-// LOG-ONLY. When MCLA_TITLECAM_LOG != '1' this is an exact __imp__ passthrough:
-// no guest memory access, no state change, no behaviour difference.
-// ===========================================================================
 PPC_FUNC(sub_822C8118) {
+  MclaFeProbeCount(2);
   if (EnvOn("MCLA_TITLECAM_LOG")) {
     auto &mem = mcla::kernel::GuestMemoryHeap::Instance();
     const uint32_t camPtr = ctx.r3.u32;
@@ -244,4 +351,3 @@ PPC_FUNC(sub_822C8118) {
   }
   __imp__sub_822C8118(ctx, base);
 }
-

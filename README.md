@@ -1,87 +1,78 @@
 # MCLA PC
 
-Native D3D12 port of Midnight Club: Los Angeles for Xbox 360 (Xenon) to PC. Guest PowerPC is statically recompiled ahead of time to native C++ with XenonRecomp — no interpreter, no JIT. The host implements the Xbox 360 kernel, XAM, audio, input and GPU intent natively.
+A native Windows and D3D12 project that rebuilds *Midnight Club: Los Angeles* (Xbox 360) from a
+static recompilation of the retail executable, so guest PowerPC never runs in an interpreter or JIT.
+The host supplies the Xbox 360 kernel, XAM, audio, input, the RPF3 filesystem and the GPU command
+path. No retail content is bundled, so supply your own legally dumped game files.
 
-Playable: about 90% of the way there, stable at 2K on an RTX 3070 Ti laptop. No retail content is bundled; you supply your own legally dumped `game_data`.
+![Title screen, Hollywood Freeway](screenshots/01_title_hollywood.png)
+![Night city driving](screenshots/05_driving.png)
 
-![Title screen — Hollywood Fwy](screenshots/01_title_hollywood.png)
-
-## Screenshots
-
-Gameplay, night city drive:
-
-![Driving](screenshots/05_driving.png)
+**Status.** The port reaches the title screen, menus, cutscenes and freeway driving with real assets, while
+rendering work is ongoing. Defaults, open issues and dated evidence live in
+[docs/STATUS_CURRENT.md](docs/STATUS_CURRENT.md), with switches in [docs/SWITCHES.md](docs/SWITCHES.md).
 
 ## Requirements
 
-* Windows 10 or 11, 64-bit.
-* Visual Studio 2022 Build Tools, MSVC `14.44.35207`, Windows SDK `10.0.26100.0` (`CMakeLists.txt:229`, `:233-234`).
-* LLVM at `C:/Program Files/LLVM` for `llvm-rc`.
-* CMake 3.25+, Ninja, Python 3.14.
-* An `.research/` checkout: `XenosRecomp`, `XenonRecomp`, `dxc-bin`. Not committed, and configure fails without it.
-* `game_data` containing `default.xex` and `xarchive_cache.rpf`.
+Windows 10 or 11, x64, with a DirectX 12 capable GPU. Install Visual Studio 2022 Build Tools with
+MSVC `14.44.35207` and Windows SDK `10.0.26100.0` at their default paths, LLVM at
+`C:/Program Files/LLVM` for `clang-cl`, `lld` and `llvm-rc`, plus CMake 3.25 or newer, Ninja and
+Python 3.14. Run the batch scripts from `cmd.exe`.
+
+Gitignored content is required at configure time, including `.research/XenosRecomp` and
+`.research/XenonRecomp` with their `thirdparty` trees, the UnleashedRecomp Xenon headers and the SDL3
+3.2.6 binaries at `third_party/SDL3/lib` (`SDL3.lib`, `SDL3.dll`), since only headers are committed.
+The `generated/ppc_xenon/ppc_recomp.0.cpp` through `ppc_recomp.175.cpp` units come from XenonRecomp
+and your own `default.xex` via `config/mcla_xenonrecomp.toml`. CMake fails unless all 176 units exist,
+and the directory is never hand-edited.
+
+Game data goes in `game_data/` as `default.xex` plus `xarchive_cache.rpf` with matching audio and
+music content, found beside `mcla.exe` or in the working directory. A development build needs
+`dxcompiler.dll` and `dxil.dll` beside `mcla.exe` or `MCLA_DXC_DIR`, else only cached draws render.
+
+**Clean checkout caveat.** A fresh clone does not configure. It has no `.research` trees, no SDL3
+binaries and no `generated/ppc_xenon` units, while a working tree already contains all three.
 
 ## Build
 
 ```bat
 build_on_e.bat
-build\mcla.exe
 ```
 
-The name is historical, from when the tree lived on `E:`. The script is location independent; `build_on_e.bat build` skips configure. Exit `2` means vcvars failed, `3` configure failed, `4` the exe is stale or missing.
-
-`generated/ppc_xenon` (176 translation units) is produced by the build. Do not hand edit it.
-
-## Launcher
-
-The launcher is a **standalone project**: [3bdull4h2008/mcla-launcher](https://github.com/3bdull4h2008/mcla-launcher). It is developed separately from this game repo. This repo also carries a separate in-tree WPF/WebView2 integration under `tools/launcher/`; use the standalone repo for launcher development.
-
-The visual target is the game's own menus — the same typography, spacing, motion and HUD language, so it feels like part of Midnight Club rather than a generic AI-looking settings wrapper.
-
-The in-tree settings front end is a WPF + WebView2 window (`LauncherHost.cs`) rendering `ui/index.html` from `ui/launcher.schema.json`. It writes `cache/mcla.toml`, then starts `build/mcla.exe` with the matching flags. It never modifies the game exe.
-
-```bat
-powershell -ExecutionPolicy Bypass -File tools\launcher\build_launcher.ps1
-build\mcla_launcher.exe
-```
-
-Tabs: Play, Display & Video, Graphics & Shadows, Controls & Keymap, Tuning & Perf.
+The script configures CMake and Ninja for `clang-cl` and builds `build\mcla.exe`. The historical name
+does not tie it to a drive letter, and `build_on_e.bat build` skips configure for an incremental
+build. `configure.bat` configures only and `ninja_build.bat` runs a verbose rebuild.
 
 ## Run
 
-* `run_mcla.bat` is the canonical foreground/soak launcher. Fullscreen presets live in `tools/run-presets/`.
-* Game data resolves to `game_data` next to the exe, else in the working directory; cache is `cache` next to the exe (`src/app.cpp:670-687`).
-* Logging is off by default. `MCLA_LOG_LEVEL=2` restores the full census (`src/app.cpp:450-455`).
-* DXIL needs `dxcompiler.dll` and `dxil.dll`; `MCLA_DXC_DIR` overrides the search (`src/renderer/dxc_runtime.cpp:497-532`).
-* `mcla_fps` defaults to 60. `0` uncaps, `-1` restores the guest's stock 30 Hz timing (`src/hooks/frame_timing_ports.cpp:70-71`).
-* Bounded, logged, single-instance run: `python tools/soak_run.py --tag test --secs 90`.
+```bat
+run_mcla.bat
+```
 
-## What differs from other Xenon emulators
+It starts one foreground instance, refuses a second, writes `cache/mcla.toml` defaults and keeps a
+log pair in `build\w<timestamp>.log` for every run. `run_mcla.bat --help` lists the options, and the
+soak tools give bounded runs.
 
-* One guest `default.xex` recompiled to C++ per translation unit. PowerPC never executes at runtime; the only runtime compiler is the Xenos shader path to DXIL.
-* Graphics is D3D12 intent replay, not full Xenos GPU emulation. The command processor captures guest draw intent and the host issues it directly.
-* Kernel objects, XAM UI, APU and XMA audio, and the RPF3 file system are host implementations, not guest code.
+```bat
+python tools\soak_run.py --tag test --secs 20 --scale 1
+python tools\soak_census.py build\w<timestamp>.log build\baseline.log
+```
 
-## Tech notes
+## Launcher
 
-* CP and IB packet flow. `src/gpu_cp.cpp` and `src/gpu_device.cpp` capture register writes and buffer pointers; the render thread turns captured draws into D3D12 draws.
-* Shader translator. `src/renderer/shader_translator.cpp` decodes Xenos microcode to IR to HLSL to DXIL through DXC at runtime with a PSO cache.
-* Renderer. `src/d3d12_backend.*` owns device, pipelines and presentation. `src/render_thread.*` owns draw submission. `src/fs/vfs_rpf.cpp` decodes the RPF3 archive.
-* Guest facts come from the raw bytes of `build/cache/mcla_pe.bin` with offset `VA - 0x82000000`, confirmed against disassembly. Docs are intent only.
-
-## Status
-
-* Playable. Boot reaches the title, map, cutscenes and freeway driving with real assets.
-* Star texture width is unproven; stars currently sample raw.
-* City stall after ArrowBlit, spinner half-empty texture and the AES TOC slow start are carried over from an earlier snapshot and have not been re-verified.
+Launcher development lives in
+[3bdull4h2008/mcla-launcher](https://github.com/3bdull4h2008/mcla-launcher), outside this tree. It
+writes `cache/mcla.toml` and starts `build/mcla.exe` without modifying the executable.
 
 ## Legal
 
-Retail content only. This repo contains no game assets, no game executables, and no ripped content. You must provide your own copy. Midnight Club and other names belong to their owners. This project is an unofficial fan recompilation effort. No endorsement is implied. The icon in this repo is original to this project. `LICENSE.txt` covers host code only.
+No game assets, executables or ripped content are included. Supply your own copy of the game, as
+*Midnight Club* and related names belong to their respective owners. This is an unofficial fan
+recompilation with no affiliation or endorsement, and the project icon is original. Host code is MIT
+licensed under `LICENSE.txt` for this repository's code only, not the game or retail data.
 
-## Thanks
+## Credits
 
 * XenonRecomp for the PowerPC to C++ recompiler.
-* Xenia for public reference on Xbox 360 behavior where cited in code.
-* LARecomp and BadassBaboon for guest research facts such as addresses and quirks.
-* The vendored libraries credited in `third_party` and `CMakeLists.txt`.
+* Xenia and LARecomp for public reference on Xbox 360 behaviour and guest research facts.
+* Vendored libraries credited in `third_party/` and `CMakeLists.txt`.

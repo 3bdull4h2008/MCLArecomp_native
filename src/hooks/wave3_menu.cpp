@@ -1,63 +1,40 @@
-// Wave 3 in-game PC settings menu (spec §1.1-§1.4, §4.1, §4.2 item 3).
-//
-// Zero rex:: APIs. Guest memory is only ever touched through
-// mcla::kernel::GuestMemoryHeap::Instance() checked endian-explicit helpers.
-//
-// FEATURE OFF IS A PASSTHROUGH. Every menu mutation is gated by MclaMenuEnabled():
-// MCLA_NO_WAVE3_MENU wins, and mcla_settings_menu must be registered and true.
-// The row tables below contain only settings with real registered readers;
-// missing readers stay filtered out. The pause controller/list/row path below
-// is measured from the raw guest image and generated TUs (see the constants).
-
 #include "hooks/hooks.h"
 #include "hooks/wave3_midhooks.h"
 #include "ppc_context.h"
 #include "kernel/memory.h"
 #include "common/cvar.h"
+#include "common/generated_settings_manifest.h"
 #include "app.h"
 #include "logging.h"
 
-#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <vector>
 
-// Original recompiled guest bodies (C linkage, defined in generated TUs).
 PPC_FUNC_IMPL(__imp__sub_82220308);
 PPC_FUNC_IMPL(__imp__sub_82631FD0);
-PPC_FUNC_IMPL(__imp__sub_82630E40);
 PPC_FUNC_IMPL(__imp__sub_826309E0);
+PPC_FUNC_IMPL(__imp__sub_82630318);
+PPC_FUNC_IMPL(__imp__sub_82630580);
+PPC_FUNC_IMPL(__imp__sub_8264D770);
 PPC_FUNC_IMPL(__imp__sub_8260EBB8);
 PPC_FUNC_IMPL(__imp__sub_8260E9A0);
 PPC_FUNC_IMPL(__imp__sub_8260FAA0);
+PPC_FUNC_IMPL(__imp__sub_821FC588);
 
-// Additional measured, map-only entry points. They stay strong C++-linkage
-// overrides like the Wave 1/2 hooks; addr_owners.py reports one map row each.
 PPC_FUNC_IMPL(__imp__sub_82660310);
-PPC_FUNC_IMPL(__imp__sub_826334D0);
+PPC_FUNC_IMPL(__imp__sub_82668660);
 PPC_FUNC(sub_82660310);
-PPC_FUNC(sub_826334D0);
-
-// Guest helper VAs referenced only via CallGuest below. All were measured with
-// `python tools/addr_owners.py --check <va>`: rc=0, 1 site each (a map row in
-// generated/ppc_xenon/ppc_func_mapping.cpp), and all appear in spec §0.2's
-// unclaimed-helper audit:
-//   0x8263B860 kSetRowLabelFn   :32777   0x82722398 kGetFlashIntFn :38832
-//   0x82661508 kIsButtonClickedFn:33659  0x827227B8 kSetFlashStrFn :38840
-//   0x8263AD60 kUIObjectCtorFn  :32737   0x826349F0 kOptionRowCtorFn:32539
-//   0x82633D40 kLabelRowCtorFn  :32517   0x8268D578 kAllocStateFn  :34913
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Enable gate (single-variable bisect friendly, project convention MCLA_NO_*).
-// ---------------------------------------------------------------------------
 bool EnvOptedOut() {
     static const bool optedOut = []() {
         const char* e = std::getenv("MCLA_NO_WAVE3_MENU");
@@ -69,18 +46,29 @@ bool EnvOptedOut() {
 bool MclaMenuEnabled() {
     if (EnvOptedOut()) return false;
     const auto& cv = mcla::cvar::CVarSystem::Instance();
-    // Has() keeps the helper safe before CVar registration and when the clean
-    // mcla_settings_menu=false off-switch is selected.
+
     return cv.Has("mcla_settings_menu") && cv.GetBool("mcla_settings_menu");
 }
 
-// ---------------------------------------------------------------------------
-// Safe guest call helper (spec §1.2). A 256-byte child frame with a valid
-// PowerPC back-chain; callerCtx is untouched except for the written word at
-// [sp]. Works because cr*/ctr/xer/r11..r31 live as C++ locals in the caller TU.
-// ---------------------------------------------------------------------------
+thread_local PPCContext* t_ctx = nullptr;
+thread_local uint8_t* t_base = nullptr;
+
+struct HookScope {
+    PPCContext* prevCtx;
+    uint8_t* prevBase;
+    HookScope(PPCContext& ctx, uint8_t* base) : prevCtx(t_ctx), prevBase(t_base) {
+        t_ctx = &ctx;
+        t_base = base;
+    }
+    ~HookScope() {
+        t_ctx = prevCtx;
+        t_base = prevBase;
+    }
+};
+
 template <typename... Args>
-uint32_t CallGuest(PPCContext& callerCtx, uint8_t* base, uint32_t guestFnVa, Args... args) {
+uint32_t CallGuest(uint32_t guestFnVa, Args... args) {
+    if (!t_ctx || !t_base) return 0;
     auto* app = mcla::GetApp();
     auto fn = (app && app->GetFunctionDispatcher())
                   ? app->GetFunctionDispatcher()->GetFunction(guestFnVa)
@@ -91,6 +79,7 @@ uint32_t CallGuest(PPCContext& callerCtx, uint8_t* base, uint32_t guestFnVa, Arg
         return 0;
     }
 
+    PPCContext& callerCtx = *t_ctx;
     PPCContext child{};
     const uint32_t sp = (callerCtx.r1.u32 - 256u) & ~15u;
     (void)mcla::kernel::GuestMemoryHeap::Instance().WriteU32BE(sp, callerCtx.r1.u32);
@@ -104,656 +93,1056 @@ uint32_t CallGuest(PPCContext& callerCtx, uint8_t* base, uint32_t guestFnVa, Arg
                            &child.r7, &child.r8, &child.r9, &child.r10};
     for (size_t i = 0; i < sizeof...(Args) && i < 8; ++i) regs[i]->u64 = argVals[i];
 
-    fn(child, base);
+    HookScope scope(child, t_base);
+    fn(child, t_base);
     return child.r3.u32;
 }
 
-// ---------------------------------------------------------------------------
-// Host-side menu state. All values are guest VAs; 0 == unknown.
-// ---------------------------------------------------------------------------
-std::atomic<uint32_t> s_continueTab{0};
-std::atomic<uint32_t> s_settingsState{0};
-std::atomic<uint32_t> s_pauseList{0};
-std::atomic<uint32_t> s_lastList{0};
-std::atomic<uint32_t> s_lastTabStrip{0};
-std::atomic<int> s_activeMenu{-1};
-std::atomic<uint32_t> s_menuState[4]{};  // replacement r3 for sub_82220308
-std::atomic<uint64_t> s_tickLog{0};
-std::atomic<uint32_t> s_pauseController{0};
-std::atomic<uint32_t> s_installedList{0};
+uint32_t Read32(uint32_t ea) { return PPC_LOAD_U32(ea); }
+uint16_t Read16(uint32_t ea) { return PPC_LOAD_U16(ea); }
+void Write32(uint32_t ea, uint32_t v) { PPC_STORE_U32(ea, v); }
+void Write8(uint32_t ea, uint8_t v) { PPC_STORE_U8(ea, v); }
 
-// Measured guest layout (raw words + generated bodies):
-//   controller vtable 0x820A1FB0: +0 sub_82660310, +16 sub_82668660.
-//   fixed-list vtables 0x8209F034 / 0x820A19D4: +32 sub_826334D0,
-//     +176 sub_82631FD0. Their ctor sub_82634738 stores array/count/capacity
-//     at +176/+180/+182, selection at +184, adapter at +192, VHSM at +196.
-//   label-row vtable 0x8208DACC; ctor sub_82633D40, setter sub_8263B860.
-//   sub_82661210 resolves the controller's current list through manager
-//     0x8200D804 -> +48 -> +0x13F80 -> children[72], then either
-//     controller+1152 or [ [controller+352] + [controller+356]*4 ] -> +68 ->
-//     [that pointer].
-constexpr uint32_t kPauseControllerVtable = 0x820A1FB0u;
-constexpr uint32_t kFixedListVtable = 0x8209F034u;
-constexpr uint32_t kEmbeddedListVtable = 0x820A19D4u;
-constexpr uint32_t kLabelRowVtable = 0x8208DACCu;
-constexpr uint32_t kUiManagerGlobal = 0x8200D804u;
-constexpr size_t kGuestRowBytes = 208u;  // caller allocates 208 before 82633D40
-constexpr size_t kMaxGuestRows = 32u;
-constexpr size_t kGuestLabelBytes = 96u;
+constexpr uint32_t kStringTableGlobal = 0x8286D7FCu;
+constexpr uint32_t kMenuSystemGlobal = 0x8286D804u;
+constexpr uint32_t kAllocStateFn = 0x8268D578u;
+constexpr uint32_t kUIObjectCtorFn = 0x8263AD60u;
+constexpr uint32_t kUIMenuVtable = 0x82020654u;
+constexpr uint32_t kGuestMallocFn = 0x82130528u;
+constexpr uint32_t kStackPushFn = 0x8268F6A8u;
+constexpr uint32_t kStackPopFn = 0x8268DFF0u;
+constexpr uint32_t kIsButtonClickedFn = 0x82661508u;
+constexpr uint32_t kFindMovieFn = 0x821F9FB8u;
+constexpr uint32_t kSetFlashIntFn = 0x825EE0E0u;
+constexpr uint32_t kGetFlashObjFn = 0x825ED480u;
+constexpr uint32_t kSetFlashStrFn = 0x827227B8u;
+constexpr uint32_t kCopyFlashStringFn = 0x825EFA10u;
+constexpr uint32_t kOptionRowCtorFn = 0x826349F0u;
+constexpr uint32_t kLabelRowCtorFn = 0x82633D40u;
+constexpr uint32_t kStrListVtable = 0x82091D04u;
+constexpr uint32_t kToggleRowVtable = 0x8209788Cu;
+constexpr uint32_t kStrPauseMovie = 0x8201D028u;
+constexpr uint32_t kStrMenu = 0x82030A34u;
+constexpr uint32_t kStrTabsCount = 0x8208D4DCu;
+constexpr uint32_t kStrName = 0x8200CC24u;
 
-uint32_t s_guestRowObjects = 0;
-uint32_t s_guestRowArray = 0;
-uint32_t s_guestLabels = 0;
-bool s_guestRowsReady = false;
-std::array<uint32_t, kMaxGuestRows> s_guestRows{};
+constexpr uint32_t kRowObjectSize = 240u;
+constexpr uint32_t kRowChecked = 208u;
+constexpr uint32_t kRowHasBox = 209u;
+constexpr uint32_t kRowEnabled = 212u;
+constexpr uint32_t kRowProperty1 = 216u;
+constexpr uint32_t kRowSelect = 208u;
 
-struct SavedListFields {
-    uint32_t list = 0;
-    uint32_t array = 0;
-    uint32_t countAndCapacity = 0;
-    uint32_t selected = 0;
-    uint32_t adapter = 0;
-    uint32_t vhsm = 0;
-};
-SavedListFields s_savedList;
+constexpr uint32_t kListRows = 176u;
+constexpr uint32_t kListCountCap = 180u;
+constexpr uint32_t kListSelect = 184u;
+constexpr uint32_t kListTableSource = 192u;
+constexpr uint32_t kListStateSource = 196u;
+constexpr uint32_t kListScroll = 256u;
+constexpr uint32_t kOptionsFormVtable = 0x82098874u;
+constexpr uint32_t kOptionsList = 672u;
+constexpr uint32_t kOptionsStockRows = 4u;
+constexpr uint32_t kOptionsExtraRows = 2u;
+constexpr uint32_t kOptionsRows = kOptionsStockRows + kOptionsExtraRows;
+constexpr uint32_t kFormActive = 16u;
+constexpr uint32_t kAcceptKey = 55u;
+constexpr uint32_t kBackKey = 56u;
+constexpr uint32_t kSelectListRow = 648u;
+constexpr uint32_t kOptionsKeyHandler = 0x8264D770u;
 
-// ---------------------------------------------------------------------------
-// Declarative row tables. A row is emitted only if every CVar it names is
-// actually registered (CVarSystem::Has), so the UI never shows a dead row.
-// ---------------------------------------------------------------------------
-enum MenuIndex { kMenuPause = 0, kMenuDisplay = 1, kMenuPerformance = 2, kMenuControls = 3, kMenuCount = 4 };
-enum RowAction { kActionNone = 0, kActionSave, kActionRestart, kActionQuit,
-                 kActionDisplay, kActionPerformance, kActionControls, kActionContinue };
-
-struct MenuRow {
-    const char* label;
-    const char* cvar;          // nullptr => action row
-    const char* gateCvar;      // must be registered for the row to exist
-    const char* const* choices;
-    size_t choiceCount;
-    int action;
-    float minValue = 0.0f;     // numeric rows use step/min/max instead of choices
-    float maxValue = 0.0f;
-    float step = 0.0f;
+struct OptionsPointer {
+    int row = -1;
+    bool activate = false;
 };
 
-const char* const kBoolChoices[] = {"false", "true"};
-const char* const kGammaChoices[] = {"tv", "pc"};
-const char* const kAspectChoices[] = {"auto", "16:9", "16:10", "43:18"};
-const char* const kPromptsChoices[] = {"auto", "xbox", "ps"};
-const char* const kIntroChoices[] = {"normal", "skip"};
-const char* const kFpsChoices[] = {"30", "60", "120", "0", "-1"};
-const char* const kRendererChoices[] = {"native", "legacy", "capture"};
-const char* const kPatchGroupChoices[] = {"all", "none", "sdk,guest,native"};
-const char* const kDisplayModeChoices[] = {"windowed", "borderless", "fullscreen"};
-const char* const kScaleChoices[] = {"1", "2", "3"};
+std::mutex s_optionsPointerMutex;
+OptionsPointer s_optionsPointer;
+std::atomic<bool> s_optionsPointerActive{false};
 
-const MenuRow kPauseRows[] = {
-    {"CONTINUE", nullptr, "mcla_settings_menu", nullptr, 0, kActionContinue},
-    {"SAVE GAME", nullptr, "mcla_settings_menu", nullptr, 0, kActionSave},
-    {"RESTART GAME", nullptr, "mcla_settings_menu", nullptr, 0, kActionRestart},
-    {"QUIT GAME", nullptr, "mcla_settings_menu", nullptr, 0, kActionQuit},
-    {"DISPLAY", nullptr, "mcla_settings_menu", nullptr, 0, kActionDisplay},
-    {"PERFORMANCE", nullptr, "mcla_settings_menu", nullptr, 0, kActionPerformance},
-    {"CONTROLS", nullptr, "mcla_settings_menu", nullptr, 0, kActionControls},
-};
+bool OptionsPointerEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MCLA_OPTIONS_MOUSE");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled;
+}
 
-// Rows are filtered by CVarSystem::Has. UI interpolation has no reader in this
-// tree, so it stays absent instead of pretending to control the game.
-const MenuRow kDisplayRows[] = {
-    {"DISPLAY MODE", "display_mode", "display_mode", kDisplayModeChoices, 3, kActionNone},
-    {"MOTION BLUR", "mcla_motion_blur", "mcla_motion_blur", kBoolChoices, 2, kActionNone},
-    {"DEPTH OF FIELD", "mcla_depth_of_field", "mcla_depth_of_field", kBoolChoices, 2, kActionNone},
-    {"AMBIENT OCCLUSION (RESTART)", "mcla_ambient_occlusion", "mcla_ambient_occlusion", kBoolChoices, 2, kActionNone},
-    {"SHADOWS (RESTART)", "mcla_shadows", "mcla_shadows", kBoolChoices, 2, kActionNone},
-    {"DISPLAY GAMMA (RESTART)", "mcla_display_gamma", "mcla_display_gamma", kGammaChoices, 2, kActionNone},
-    {"ASPECT RATIO", "mcla_aspect_ratio", "mcla_aspect_ratio", kAspectChoices, 4, kActionNone},
-    {"FRAME RATE", "mcla_fps", "mcla_fps", kFpsChoices, 5, kActionNone},
-    {"VSYNC", "vsync", "vsync", kBoolChoices, 2, kActionNone},
-    {"FULLSCREEN", "fullscreen", "fullscreen", kBoolChoices, 2, kActionNone},
-    {"RENDER SCALE (RESTART)", "resolution_scale", "resolution_scale", kScaleChoices, 3, kActionNone},
-    {"RENDERER (RESTART)", "renderer_mode", "renderer_mode", kRendererChoices, 3, kActionNone},
-    {"UI INTERPOLATION", "mcla_ui_interpolate", "mcla_ui_interpolate", kBoolChoices, 2, kActionNone},
-};
+int OptionsPointerRow(float x, float y, int width, int height) {
+    if (width <= 0 || height <= 0 ||
+        std::abs(static_cast<double>(width) / height - 16.0 / 9.0) > 0.01) return -1;
+    const float cardX = x * 1280.0f / static_cast<float>(width);
+    const float cardY = y * 720.0f / static_cast<float>(height);
+    if (!(cardX >= 216.0f && cardX <= 530.0f)) return -1;
+    const float across = (cardX - 225.0f) / 300.0f;
+    const float firstCenter = 335.0f + 3.0f * across;
+    const float rowSpacing = 25.5f - 2.5f * across;
+    const float index = (cardY - firstCenter) / rowSpacing + 0.5f;
+    return index >= 0.0f && index < static_cast<float>(kOptionsRows) ? static_cast<int>(index) : -1;
+}
 
-const MenuRow kPerformanceRows[] = {
-    {"FULLSCREEN BLUR (RESTART)", "mcla_fullscreen_blur", "mcla_fullscreen_blur", kBoolChoices, 2, kActionNone},
-    {"RACE SHADOWS (RESTART)", "mcla_race_shadows", "mcla_race_shadows", kBoolChoices, 2, kActionNone},
-    {"FAST CAR SHADOWS (RESTART)", "mcla_fast_car_shadows", "mcla_fast_car_shadows", kBoolChoices, 2, kActionNone},
-    {"FOLIAGE IMPOSTORS (RESTART)", "mcla_foliage_impostors", "mcla_foliage_impostors", kBoolChoices, 2, kActionNone},
-    {"LOD SCALE (RESTART)", "mcla_lod_scale", "mcla_lod_scale", nullptr, 0, kActionNone, 0.25f, 2.0f, 0.05f},
-    {"FRAME DELTA MAX", "mcla_dt_max", "mcla_dt_max", nullptr, 0, kActionNone, 0.01f, 0.5f, 0.01f},
-    {"FLOAT CLOCK", "mcla_float_clock", "mcla_float_clock", kBoolChoices, 2, kActionNone},
-    {"SWAP UNLOCK", "mcla_swap_unlock", "mcla_swap_unlock", kBoolChoices, 2, kActionNone},
-    {"PACE AT SWAP", "mcla_pace_at_swap", "mcla_pace_at_swap", kBoolChoices, 2, kActionNone},
-    {"CONTINUOUS PHYSICS", "mcla_physics_continuous", "mcla_physics_continuous", kBoolChoices, 2, kActionNone},
-    {"CHECKPOINT SWEEP", "mcla_checkpoint_sweep", "mcla_checkpoint_sweep", kBoolChoices, 2, kActionNone},
-    {"POLL WAIT", "mcla_poll_wait", "mcla_poll_wait", kBoolChoices, 2, kActionNone},
-    {"POLL SPIN US", "mcla_poll_spin_us", "mcla_poll_spin_us", nullptr, 0, kActionNone, 0.0f, 2000.0f, 10.0f},
-    {"POLL TAIL US", "mcla_poll_tail_us", "mcla_poll_tail_us", nullptr, 0, kActionNone, 0.0f, 1000.0f, 10.0f},
-    {"PUMP WAKE ON DEMAND", "mcla_pump_wake_on_demand", "mcla_pump_wake_on_demand", kBoolChoices, 2, kActionNone},
-    {"PUMP WAKE PAUSE S", "mcla_pump_wake_pause_s", "mcla_pump_wake_pause_s", nullptr, 0, kActionNone, 0.0f, 3600.0f, 10.0f},
-    {"PUMP SLEEP MAX MS", "mcla_pump_sleep_max_ms", "mcla_pump_sleep_max_ms", nullptr, 0, kActionNone, -1.0f, 500.0f, 1.0f},
-    {"PATCH GROUPS (RESTART)", "mcla_patch_groups", "mcla_patch_groups", kPatchGroupChoices, 3, kActionNone},
-    {"TWO-STAGE RENDER (RESTART)", "mcla_render_2stage", "mcla_render_2stage", kBoolChoices, 2, kActionNone},
-    {"LEAN CENSUS (RESTART)", "mcla_lean_census", "mcla_lean_census", kBoolChoices, 2, kActionNone},
-    {"LEAN COPY (RESTART)", "mcla_lean_copy", "mcla_lean_copy", kBoolChoices, 2, kActionNone},
-};
+uint32_t AllocGuestString(const char* text) {
+    const uint32_t size = static_cast<uint32_t>(std::strlen(text) + 1u);
+    const uint32_t buffer = CallGuest(kGuestMallocFn, size);
+    if (buffer && !mcla::kernel::GuestMemoryHeap::Instance().WriteBytes(buffer, text, size)) return 0;
+    return buffer;
+}
 
-const MenuRow kControlsRows[] = {
-    {"BUTTON PROMPTS", "mcla_button_prompts", "mcla_button_prompts", kPromptsChoices, 3, kActionNone},
-    {"VIBRATION", "mcla_vibration", "mcla_vibration", kBoolChoices, 2, kActionNone},
-    {"LEFT STICK DEADZONE", "mcla_left_stick_deadzone", "mcla_left_stick_deadzone", nullptr, 0, kActionNone, 0.0f, 30.0f, 1.0f},
-    {"RIGHT STICK DEADZONE", "mcla_right_stick_deadzone", "mcla_right_stick_deadzone", nullptr, 0, kActionNone, 0.0f, 30.0f, 1.0f},
-    {"PAD LATCH MS", "mcla_script_pad_latch_ms", "mcla_script_pad_latch_ms", nullptr, 0, kActionNone, 0.0f, 500.0f, 10.0f},
-    {"INTRO", "mcla_intro", "mcla_intro", kIntroChoices, 2, kActionNone},
-    {"HIDE CURSOR", "mcla_hide_cursor", "mcla_hide_cursor", kBoolChoices, 2, kActionNone},
-};
-
-const MenuRow* const kTables[] = {kPauseRows, kDisplayRows, kPerformanceRows, kControlsRows};
-const size_t kCounts[] = {sizeof(kPauseRows) / sizeof(kPauseRows[0]),
-                          sizeof(kDisplayRows) / sizeof(kDisplayRows[0]),
-                          sizeof(kPerformanceRows) / sizeof(kPerformanceRows[0]),
-                          sizeof(kControlsRows) / sizeof(kControlsRows[0])};
-
-std::mutex s_rowsMutex;
-std::vector<MenuRow> s_builtRows;
-std::vector<std::string> s_rowValues;
-
-void BuildRows(int menu, std::vector<MenuRow>& out) {
-    if (menu < 0 || menu >= kMenuCount) return;
-    const auto& cv = mcla::cvar::CVarSystem::Instance();
-    for (size_t i = 0; i < kCounts[menu]; ++i) {
-        const MenuRow& row = kTables[menu][i];
-        if (row.gateCvar && !cv.Has(row.gateCvar)) continue;
-        if (row.cvar && !cv.Has(row.cvar)) continue;
-        out.push_back(row);
+uint32_t HashString(const char* text) {
+    uint32_t hash = 0;
+    const bool quoted = *text == '"';
+    if (quoted) ++text;
+    while (*text) {
+        const char c = *text;
+        if (quoted && c == '"') break;
+        ++text;
+        uint8_t ch = static_cast<uint8_t>(c);
+        if (ch >= 'A' && ch <= 'Z') ch += 32;
+        else if (ch == '\\') ch = '/';
+        const uint32_t v = ch + hash;
+        hash = ((1025u * v) >> 6) ^ (1025u * v);
     }
+    return 32769u * (((9u * hash) >> 11) ^ (9u * hash));
 }
 
-void PollRows() {
-    const auto& cv = mcla::cvar::CVarSystem::Instance();
-    std::lock_guard<std::mutex> lock(s_rowsMutex);
-    s_builtRows.clear();
-    s_rowValues.clear();
-    BuildRows(s_activeMenu.load(), s_builtRows);
-    s_rowValues.reserve(s_builtRows.size());
-    for (const auto& row : s_builtRows)
-        s_rowValues.push_back(row.cvar ? std::string(cv.GetString(row.cvar)) : std::string());
+uint32_t HashMapLookup(uint32_t map, uint32_t hash) {
+    const uint32_t buckets = Read32(map);
+    const uint16_t bucketCount = Read16(map + 4u);
+    if (!bucketCount || !buckets) return 0;
+    for (uint32_t node = Read32(buckets + 4u * (hash % bucketCount)); node; node = Read32(node + 8u))
+        if (Read32(node) == hash) return Read32(node + 4u);
+    return 0;
 }
 
-bool ReadGuest32(uint32_t addr, uint32_t& out) {
-    return mcla::kernel::GuestMemoryHeap::Instance().ReadU32BE(addr, &out);
+bool HashMapInsert(uint32_t map, uint32_t hash, uint32_t value) {
+    const uint32_t buckets = Read32(map);
+    const uint16_t bucketCount = Read16(map + 4u);
+    if (!bucketCount || !buckets) return false;
+    const uint32_t node = CallGuest(kGuestMallocFn, 12u);
+    if (!node) return false;
+    const uint32_t slot = buckets + 4u * (hash % bucketCount);
+    Write32(node + 0u, hash);
+    Write32(node + 4u, value);
+    Write32(node + 8u, Read32(slot));
+    Write32(slot, node);
+    return true;
 }
 
-bool CurrentPauseList(uint32_t controller, uint32_t& list) {
-    auto& mem = mcla::kernel::GuestMemoryHeap::Instance();
-    uint32_t vt = 0, manager = 0, managerBase = 0, uiBase = 0, children = 0, screen = 0;
-    uint8_t embedded = 0;
-    if (controller == 0 || !ReadGuest32(controller, vt) || vt != kPauseControllerVtable) return false;
-    if (!ReadGuest32(kUiManagerGlobal, manager) || manager == 0 ||
-        !ReadGuest32(manager + 48u, managerBase) || managerBase == 0 ||
-        !ReadGuest32(managerBase + 0x13F80u + 68u, children) || children == 0 ||
-        !ReadGuest32(children + 72u * 4u, screen) || screen == 0 ||
-        !mem.ReadU8(screen + 246u, &embedded)) return false;
+void SetStringTableText(const char* key, const char* text) {
+    const uint32_t table = Read32(kStringTableGlobal);
+    if (!table) return;
+    char buf[132] = {};
+    std::strncpy(buf, text, sizeof(buf) - 1u);
+    const uint32_t hash = HashString(key);
+    uint32_t buffer = HashMapLookup(table + 16u, hash);
+    if (!buffer) {
+        buffer = CallGuest(kGuestMallocFn, 132u);
+        if (!buffer || !HashMapInsert(table + 16u, hash, buffer)) return;
+    }
+    (void)mcla::kernel::GuestMemoryHeap::Instance().WriteBytes(
+        buffer, buf, static_cast<uint32_t>(std::strlen(buf) + 1u));
+}
 
-    if (embedded != 0) {
-        list = controller + 1152u;
+void AppendMenuItem(uint32_t parent, uint32_t child) {
+    if (!parent || !child || Read32(child + 32u) != 0) return;
+    const uint32_t head = Read32(parent + 44u);
+    if (!head) {
+        Write32(parent + 44u, child);
+        Write32(child + 40u, 0);
     } else {
-        uint32_t pages = 0, pageIndex = 0, page = 0, widget = 0;
-        if (!ReadGuest32(controller + 352u, pages) || pages == 0 ||
-            !ReadGuest32(controller + 356u, pageIndex) || pageIndex == 0xFFFFFFFFu ||
-            !ReadGuest32(pages + pageIndex * 4u, page) || page == 0 ||
-            !ReadGuest32(page + 68u, widget) || widget == 0 ||
-            !ReadGuest32(widget, list)) return false;
+        uint32_t last = head;
+        for (uint32_t next; (next = Read32(last + 36u)) != 0; last = next) {
+        }
+        Write32(last + 36u, child);
+        Write32(child + 40u, last);
     }
-
-    uint32_t listVt = 0;
-    return ReadGuest32(list, listVt) &&
-           (listVt == kFixedListVtable || listVt == kEmbeddedListVtable);
+    Write32(child + 32u, parent);
+    Write32(child + 36u, 0);
 }
 
-void RestoreGuestRows() {
-    const uint32_t list = s_installedList.exchange(0);
-    if (list == 0 || s_savedList.list != list) return;
-    auto& mem = mcla::kernel::GuestMemoryHeap::Instance();
-    bool ok = mem.WriteU32BE(list + 176u, s_savedList.array) &&
-              mem.WriteU32BE(list + 180u, s_savedList.countAndCapacity) &&
-              mem.WriteU32BE(list + 184u, s_savedList.selected) &&
-              mem.WriteU32BE(list + 192u, s_savedList.adapter) &&
-              mem.WriteU32BE(list + 196u, s_savedList.vhsm);
-    if (!ok) MCLA_LOG_WARN("SETTINGS-MENU: failed to restore guest list {:08X}", list);
-    s_savedList = {};
+uint32_t MenuRootNode() {
+    const uint32_t root = Read32(kMenuSystemGlobal);
+    return root ? Read32(root + 52u) : 0;
 }
 
-bool EnsureGuestRowStorage(PPCContext& ctx, uint8_t* base) {
-    if (s_guestRowsReady) return true;
-    if (s_guestRowObjects != 0) return false;  // a prior init failed; stay passthrough
-    auto& mem = mcla::kernel::GuestMemoryHeap::Instance();
-    const size_t objectBytes = kGuestRowBytes * kMaxGuestRows;
-    const size_t arrayBytes = sizeof(uint32_t) * kMaxGuestRows;
-    const size_t labelBytes = kGuestLabelBytes * kMaxGuestRows;
-    const uint32_t objects = mem.Alloc(objectBytes, 16u);
-    const uint32_t array = mem.Alloc(arrayBytes, 16u);
-    const uint32_t labels = mem.Alloc(labelBytes, 16u);
-    if (objects == 0 || array == 0 || labels == 0) {
-        if (objects) mem.Free(objects, objectBytes);
-        if (array) mem.Free(array, arrayBytes);
-        if (labels) mem.Free(labels, labelBytes);
-        MCLA_LOG_WARN("SETTINGS-MENU: guest row allocation failed");
-        return false;
-    }
-    s_guestRowObjects = objects;
-    s_guestRowArray = array;
-    s_guestLabels = labels;
-    const std::array<uint8_t, objectBytes> zeroObjects{};
-    if (!mem.WriteBytes(objects, zeroObjects.data(), objectBytes)) return false;
+uint32_t MenuEngine() {
+    const uint32_t node = MenuRootNode();
+    return node ? node + 4u : 0;
+}
 
-    for (size_t i = 0; i < kMaxGuestRows; ++i) {
-        const uint32_t row = objects + static_cast<uint32_t>(i * kGuestRowBytes);
-        s_guestRows[i] = row;
-        const uint32_t made = CallGuest(ctx, base, 0x82633D40u, row, labels + static_cast<uint32_t>(i * kGuestLabelBytes), 0u);
-        uint32_t vt = 0;
-        if (made != row || !ReadGuest32(row, vt) || vt != kLabelRowVtable) {
-            MCLA_LOG_WARN("SETTINGS-MENU: label-row ctor failed at row {}", i);
-            return false;
+void SetStateName(uint32_t state, const char* name) {
+    if (const uint32_t buffer = AllocGuestString(name)) Write32(state + 20u, buffer);
+}
+
+uint32_t CreateMenuState(const char* name) {
+    const uint32_t engine = MenuEngine();
+    if (!engine) return 0;
+    const uint32_t state = CallGuest(kAllocStateFn, engine);
+    if (!state) return 0;
+    const uint32_t index = Read32(engine + 80u) - 1u;
+    (void)HashMapInsert(engine + 88u, HashString(name), index);
+    SetStateName(state, name);
+    Write32(state + 16u, 0x42u);
+    for (uint32_t offset = 24u; offset <= 44u; offset += 4u) Write32(state + offset, 0);
+    return state;
+}
+
+uint32_t CreateUIMenuState(const char* name) {
+    const uint32_t engine = MenuEngine();
+    if (!engine) return 0;
+    const uint32_t state = CallGuest(kGuestMallocFn, 56u);
+    if (!state) return 0;
+    (void)CallGuest(kUIObjectCtorFn, state);
+    Write32(state, kUIMenuVtable);
+    const uint32_t array = Read32(engine + 76u);
+    const uint32_t count = Read32(engine + 80u);
+    if (!array) return 0;
+    Write32(array + 4u * count, state);
+    Write32(engine + 80u, count + 1u);
+    (void)HashMapInsert(engine + 88u, HashString(name), count);
+    SetStateName(state, name);
+    return state;
+}
+
+void MenuStackPush(uint32_t state) {
+    if (const uint32_t node = MenuRootNode()) (void)CallGuest(kStackPushFn, node + 776u, node + 4u, state, 0u);
+}
+
+void MenuStackPop() {
+    if (const uint32_t node = MenuRootNode()) (void)CallGuest(kStackPopFn, node + 776u, node + 4u, 1u);
+}
+
+enum class ItemKind { kToggle, kStringChoice, kNumberChoice };
+
+struct ItemDef {
+    const char* key;
+    ItemKind kind;
+    const char* option;
+    const char* label;
+    const char* const* values = nullptr;
+    const char* const* valueLabels = nullptr;
+    const double* numbers = nullptr;
+    int valueCount = 0;
+    const char* numberFormat = nullptr;
+    const char* zeroLabel = nullptr;
+};
+
+constexpr const char* kPresetValues[] = {"custom", "low", "medium", "high", "ultra"};
+constexpr const char* kPresetLabels[] = {"CUSTOM", "LOW", "MEDIUM", "HIGH", "ULTRA"};
+constexpr const char* kDisplayModeValues[] = {"windowed", "borderless", "fullscreen", "borderless_fullscreen"};
+constexpr const char* kDisplayModeLabels[] = {"WINDOWED", "BORDERLESS", "FULLSCREEN", "BORDERLESS FULLSCREEN"};
+constexpr const char* kAspectValues[] = {"auto", "4:3", "16:9", "16:10", "21:9", "32:9", "43:18"};
+constexpr const char* kAspectLabels[] = {"AUTO", "4:3", "16:9", "16:10", "21:9", "32:9", "43:18"};
+constexpr const char* kWidescreenValues[] = {"auto", "on", "off"};
+constexpr const char* kWidescreenLabels[] = {"AUTO", "ON", "OFF"};
+constexpr const char* kPromptValues[] = {"auto", "xbox", "ps"};
+constexpr const char* kPromptLabels[] = {"AUTO", "XBOX", "PLAYSTATION"};
+constexpr const char* kIntroValues[] = {"normal", "skip"};
+constexpr const char* kIntroLabels[] = {"NORMAL", "SKIP"};
+constexpr double kFpsTargets[] = {30.0, 60.0, 120.0, 0.0};
+constexpr double kAnisoLevels[] = {0.0, 2.0, 4.0, 8.0, 16.0};
+constexpr double kRenderScales[] = {1.0, 2.0, 3.0};
+constexpr double kLodScales[] = {0.75, 1.0, 1.5};
+constexpr double kDeadzones[] = {0.0, 8.0, 16.0, 24.0, 30.0};
+
+const ItemDef kDisplayItems[] = {
+    {"PM_MxPreset", ItemKind::kStringChoice, "mcla_quality_preset", "QUALITY PRESET", kPresetValues, kPresetLabels, nullptr, 5},
+    {"PM_MxDisplayMode", ItemKind::kStringChoice, "display_mode", "DISPLAY MODE", kDisplayModeValues, kDisplayModeLabels, nullptr, static_cast<int>(std::size(kDisplayModeValues))},
+    {"PM_MxAspect", ItemKind::kStringChoice, "mcla_aspect_ratio", "ASPECT RATIO", kAspectValues, kAspectLabels, nullptr, static_cast<int>(std::size(kAspectValues))},
+    {"PM_MxFps", ItemKind::kNumberChoice, "mcla_fps", "FRAME RATE", nullptr, nullptr, kFpsTargets, 4, "%.0f", "UNCAPPED"},
+    {"PM_MxVsync", ItemKind::kToggle, "vsync", "VSYNC"},
+    {"PM_MxMotionBlur", ItemKind::kToggle, "mcla_motion_blur", "MOTION BLUR"},
+    {"PM_MxDof", ItemKind::kToggle, "mcla_depth_of_field", "DEPTH OF FIELD"},
+    {"PM_MxMouseLook", ItemKind::kToggle, "mcla_mouse_look", "MOUSE CAMERA (HOLD RMB)"},
+    {"PM_MxWidescreen", ItemKind::kStringChoice, "mcla_widescreen", "WIDESCREEN", kWidescreenValues, kWidescreenLabels, nullptr, 3},
+    {"PM_MxWideHud", ItemKind::kToggle, "mcla_widescreen_hud", "WIDESCREEN HUD"},
+    {"PM_MxAniso", ItemKind::kNumberChoice, "mcla_anisotropic_filter", "ANISOTROPIC FILTER", nullptr, nullptr, kAnisoLevels, 5, "%.0fX", "GAME"},
+    {"PM_MxScale", ItemKind::kNumberChoice, "resolution_scale", "RENDER SCALE (NEXT START)", nullptr, nullptr, kRenderScales, 3, "%.0fX"},
+    {"PM_MxAo", ItemKind::kToggle, "mcla_ambient_occlusion", "AMBIENT OCCLUSION (NEXT START)"},
+    {"PM_MxShadows", ItemKind::kToggle, "mcla_shadows", "SHADOWS (NEXT START)"},
+};
+
+const ItemDef kPerformanceItems[] = {
+    {"PM_MxRaceShadows", ItemKind::kToggle, "mcla_race_shadows", "RACE SHADOWS (NEXT START)"},
+    {"PM_MxFastCarShadows", ItemKind::kToggle, "mcla_fast_car_shadows", "FAST CAR SHADOWS (NEXT START)"},
+    {"PM_MxImpostors", ItemKind::kToggle, "mcla_foliage_impostors", "DISTANT TREES (NEXT START)"},
+    {"PM_MxFsBlur", ItemKind::kToggle, "mcla_fullscreen_blur", "FULLSCREEN BLUR (NEXT START)"},
+    {"PM_MxLod", ItemKind::kNumberChoice, "mcla_lod_scale", "DETAIL DISTANCE (NEXT START)", nullptr, nullptr, kLodScales, 3, "%.2f"},
+};
+
+const ItemDef kControlItems[] = {
+    {"PM_MxPrompts", ItemKind::kStringChoice, "mcla_button_prompts", "BUTTON PROMPTS", kPromptValues, kPromptLabels, nullptr, 3},
+    {"PM_MxVibration", ItemKind::kToggle, "mcla_vibration", "VIBRATION"},
+    {"PM_MxLeftDead", ItemKind::kNumberChoice, "mcla_left_stick_deadzone", "LEFT STICK DEADZONE", nullptr, nullptr, kDeadzones, 5, "%.0f"},
+    {"PM_MxRightDead", ItemKind::kNumberChoice, "mcla_right_stick_deadzone", "RIGHT STICK DEADZONE", nullptr, nullptr, kDeadzones, 5, "%.0f"},
+    {"PM_MxIntro", ItemKind::kStringChoice, "mcla_intro", "INTRO (NEXT START)", kIntroValues, kIntroLabels, nullptr, 2},
+    {"PM_MxHideCursor", ItemKind::kToggle, "mcla_hide_cursor", "HIDE CURSOR"},
+};
+
+struct MenuDef {
+    const char* buttonKey;
+    const char* label;
+    const char* menuKey;
+    const ItemDef* items;
+    int itemCount;
+};
+
+const MenuDef kMenus[] = {
+    {"PM_MxTabDisplay", "DISPLAY", "MxDisplayMenu", kDisplayItems, static_cast<int>(std::size(kDisplayItems))},
+    {"PM_MxTabPerf", "PERFORMANCE", "MxPerfMenu", kPerformanceItems, static_cast<int>(std::size(kPerformanceItems))},
+    {"PM_MxTabControls", "CONTROLS", "MxControlsMenu", kControlItems, static_cast<int>(std::size(kControlItems))},
+};
+constexpr int kMenuCount = static_cast<int>(std::size(kMenus));
+constexpr int kMaxRows = 16;
+constexpr int kRowWindow = 3;
+
+bool Truthy(std::string_view v) { return v == "true" || v == "1" || v == "yes" || v == "on"; }
+
+std::string OptionGet(const char* name) {
+    return std::string(mcla::cvar::CVarSystem::Instance().GetString(name));
+}
+
+std::atomic<bool> s_settingsDirty{false};
+
+void OptionSet(const char* name, const char* value) {
+    const bool ok = mcla::cvar::CVarSystem::Instance().SetString(name, value);
+    MCLA_LOG_INFO("SETTINGS-MENU: {} -> {} ok={}", name, value, ok ? 1 : 0);
+    if (ok) s_settingsDirty.store(true, std::memory_order_relaxed);
+}
+
+int ItemValueCount(const ItemDef& item) { return item.kind == ItemKind::kToggle ? 2 : item.valueCount; }
+
+std::string ItemValueLabel(const ItemDef& item, int index) {
+    switch (item.kind) {
+        case ItemKind::kToggle: return index ? "ON" : "OFF";
+        case ItemKind::kStringChoice: return item.valueLabels[index];
+        case ItemKind::kNumberChoice: {
+            if (item.zeroLabel && item.numbers[index] == 0.0) return item.zeroLabel;
+            char buffer[48];
+            std::snprintf(buffer, sizeof buffer, item.numberFormat, item.numbers[index]);
+            return buffer;
         }
     }
-    s_guestRowsReady = true;
-    MCLA_LOG_INFO("SETTINGS-MENU: guest rows ready objects={:08X} array={:08X} labels={:08X}",
-                  objects, array, labels);
-    return true;
+    return "";
 }
 
-void CopyBuiltRows(std::vector<MenuRow>& rows, std::vector<std::string>& values) {
-    std::lock_guard<std::mutex> lock(s_rowsMutex);
-    rows = s_builtRows;
-    values = s_rowValues;
-}
-
-bool UpdateGuestRowLabels(PPCContext& ctx, uint8_t* base) {
-    if (!s_guestRowsReady) return false;
-    std::vector<MenuRow> rows;
-    std::vector<std::string> values;
-    CopyBuiltRows(rows, values);
-    if (rows.empty() || rows.size() > kMaxGuestRows) return false;
-    auto& mem = mcla::kernel::GuestMemoryHeap::Instance();
-    for (size_t i = 0; i < rows.size(); ++i) {
-        std::string label(rows[i].label);
-        if (rows[i].cvar && i < values.size()) label += ": " + values[i];
-        if (label.size() >= kGuestLabelBytes) label.resize(kGuestLabelBytes - 1u);
-        const uint32_t labelVa = s_guestLabels + static_cast<uint32_t>(i * kGuestLabelBytes);
-        if (!mem.WriteBytes(labelVa, label.c_str(), static_cast<uint32_t>(label.size() + 1u))) {
-            MCLA_LOG_WARN("SETTINGS-MENU: row label write failed at row {}", i);
-            return false;
-        }
-        (void)CallGuest(ctx, base, 0x8263B860u, s_guestRows[i], labelVa);
-        (void)mem.WriteU32BE(s_guestRowArray + static_cast<uint32_t>(i * 4u), s_guestRows[i]);
-    }
-    return true;
-}
-
-bool InstallGuestRows(PPCContext& ctx, uint8_t* base, uint32_t list) {
-    if (!EnsureGuestRowStorage(ctx, base)) return false;
-    std::vector<MenuRow> rows;
-    std::vector<std::string> values;
-    CopyBuiltRows(rows, values);
-    if (rows.empty() || rows.size() > kMaxGuestRows) return false;
-
-    if (s_installedList.load() != list) {
-        RestoreGuestRows();
-        uint32_t vt = 0, array = 0, countAndCapacity = 0, selected = 0;
-        uint32_t adapter = 0, vhsm = 0;
-        if (!ReadGuest32(list, vt) || (vt != kFixedListVtable && vt != kEmbeddedListVtable) ||
-            !ReadGuest32(list + 176u, array) || !ReadGuest32(list + 180u, countAndCapacity) ||
-            !ReadGuest32(list + 184u, selected) || !ReadGuest32(list + 192u, adapter) ||
-            !ReadGuest32(list + 196u, vhsm)) return false;
-        s_savedList = {list, array, countAndCapacity, selected, adapter, vhsm};
-    }
-
-    if (!UpdateGuestRowLabels(ctx, base)) {
-        if (s_installedList.load() != list) s_savedList = {};
-        return false;
-    }
-    auto& mem = mcla::kernel::GuestMemoryHeap::Instance();
-    const uint32_t count = static_cast<uint32_t>(rows.size());
-    uint32_t selected = 0;
-    if (s_installedList.load() == list) (void)ReadGuest32(list + 184u, selected);
-    if (selected >= count) selected = 0;
-    uint32_t listVt = 0;
-    if (!ReadGuest32(list, listVt)) return false;
-    const uint16_t capacity = static_cast<uint16_t>(kMaxGuestRows);
-    const bool ok = mem.WriteU32BE(list + 176u, s_guestRowArray) &&
-                    mem.WriteU16BE(list + 180u, static_cast<uint16_t>(count)) &&
-                    mem.WriteU16BE(list + 182u, capacity) &&
-                    mem.WriteU32BE(list + 184u, selected) &&
-                    mem.WriteU32BE(list + 192u, 0u) &&
-                    mem.WriteU32BE(list + 196u, 0u);
-    if (!ok) {
-        RestoreGuestRows();
-        return false;
-    }
-    s_installedList.store(list);
-    s_pauseList.store(list);
-    static std::atomic<bool> s_loggedInstall{false};
-    if (!s_loggedInstall.exchange(true))
-        MCLA_LOG_INFO("SETTINGS-MENU: installed list={:08X} menu={} rows={}", list,
-                      s_activeMenu.load(), count);
-    return true;
-}
-
-int SelectedHostRow(uint32_t list) {
-    if (list == 0 || s_installedList.load() != list || !s_guestRowsReady) return -1;
-    std::lock_guard<std::mutex> lock(s_rowsMutex);
-    if (s_builtRows.empty() || s_builtRows.size() > kMaxGuestRows) return -1;
-    uint32_t selected = 0, node = 0;
-    if (!ReadGuest32(list + 184u, selected) || selected >= s_builtRows.size() ||
-        !ReadGuest32(s_guestRowArray + selected * 4u, node)) return -1;
-    return node == s_guestRows[selected] ? static_cast<int>(selected) : -1;
-}
-
-// Cycle a CVar row through its declared choices. SetString fires registered
-// change callbacks AFTER releasing the CVarSystem mutex (cvar.h:112-129).
-void CycleRow(size_t index) {
-    std::lock_guard<std::mutex> lock(s_rowsMutex);
-    if (index >= s_builtRows.size()) return;
-    const MenuRow& row = s_builtRows[index];
-    if (!row.cvar) return;
-    auto& cv = mcla::cvar::CVarSystem::Instance();
-
-    if (row.step > 0.0f && row.maxValue > row.minValue) {
-        float value = cv.GetFloat(row.cvar);
-        if (!std::isfinite(value) || value < row.minValue || value > row.maxValue) {
-            value = row.minValue;
-        } else {
-            const float steps = std::round((value - row.minValue) / row.step);
-            value = row.minValue + (steps + 1.0f) * row.step;
-            if (value > row.maxValue + 1e-4f) value = row.minValue;
-        }
-        (void)cv.SetFloat(row.cvar, value);
-        MCLA_LOG_INFO("SETTINGS-MENU: {} -> {}", row.cvar, cv.GetString(row.cvar));
-        return;
-    }
-
-    if (!row.choices || row.choiceCount == 0) return;
-    const std::string cur(cv.GetString(row.cvar));
-    size_t at = 0;
-    while (at < row.choiceCount) {
-        const std::string_view choice(row.choices[at]);
-        const bool match = choice == "true" ? cv.GetBool(row.cvar)
-                          : choice == "false" ? !cv.GetBool(row.cvar)
-                          : choice == cur;
-        if (match) break;
-        ++at;
-    }
-    at = (at + 1u) % row.choiceCount;
-    (void)cv.SetString(row.cvar, row.choices[at]);
-    if (std::strcmp(row.cvar, "display_mode") == 0) {
-        const std::string_view chosen(row.choices[at]);
-        const bool on = chosen == "fullscreen" || chosen == "borderless" || chosen == "borderless_fullscreen";
-        if (cv.GetBool("fullscreen") != on) {
-            (void)cv.SetBool("fullscreen", on);
-        }
-    }
-    MCLA_LOG_INFO("SETTINGS-MENU: {} -> {}", row.cvar, cv.GetString(row.cvar));
-}
-
-bool ApplyRowAction(int action, PPCContext& ctx, uint8_t* base) {
-    switch (action) {
-        case kActionDisplay:
-        case kActionPerformance:
-        case kActionControls: {
-            const int previous = s_activeMenu.load();
-            const int next = action == kActionDisplay ? kMenuDisplay
-                             : action == kActionPerformance ? kMenuPerformance
-                                                            : kMenuControls;
-            MclaMenuSetActive(next);
-            PollRows();
-            MCLA_LOG_INFO("SETTINGS-MENU: submenu {}", next);
-            const uint32_t list = s_installedList.load();
-            if (list == 0 || !InstallGuestRows(ctx, base, list)) {
-                MclaMenuSetActive(previous);
-                PollRows();
-                return false;
+int ItemCurrentIndex(const ItemDef& item) {
+    const std::string value = OptionGet(item.option);
+    switch (item.kind) {
+        case ItemKind::kToggle: return Truthy(value) ? 1 : 0;
+        case ItemKind::kStringChoice:
+            for (int i = 0; i < item.valueCount; ++i)
+                if (value == item.values[i]) return i;
+            return 0;
+        case ItemKind::kNumberChoice: {
+            const double number = std::strtod(value.c_str(), nullptr);
+            int best = 0;
+            double bestDistance = -1.0;
+            for (int i = 0; i < item.valueCount; ++i) {
+                const double distance = std::fabs(number - item.numbers[i]);
+                if (bestDistance < 0.0 || distance < bestDistance) {
+                    bestDistance = distance;
+                    best = i;
+                }
             }
-            return true;
+            return best;
         }
-        case kActionContinue:
-            RestoreGuestRows();
-            s_activeMenu.store(-1);
-            (void)CallGuest(ctx, base, 0x82668480u, s_pauseController.load());
-            return true;
-        case kActionSave:
-        case kActionRestart:
-        case kActionQuit:
-            // Process relaunch / WM_CLOSE belong to the app layer (worker 3,
-            // src/app.cpp). Log-only here; nothing is signalled by default.
-            MCLA_LOG_INFO("SETTINGS-MENU: action {} requested (host side deferred)", action);
-            return true;
-        default: return false;
+    }
+    return 0;
+}
+
+void ItemSetIndex(const ItemDef& item, int index) {
+    if (index < 0 || index >= ItemValueCount(item)) return;
+    switch (item.kind) {
+        case ItemKind::kToggle: OptionSet(item.option, index ? "true" : "false"); break;
+        case ItemKind::kStringChoice: OptionSet(item.option, item.values[index]); break;
+        case ItemKind::kNumberChoice: {
+            char buffer[32];
+            std::snprintf(buffer, sizeof buffer, "%g", item.numbers[index]);
+            OptionSet(item.option, buffer);
+            break;
+        }
     }
 }
 
-} // namespace
+struct MenuRows {
+    uint32_t array = 0;
+    uint32_t row[kMaxRows] = {};
+    int lastIndex[kMaxRows] = {};
+    int count = 0;
+};
 
-// ---------------------------------------------------------------------------
-// Exported state accessors (declared in hooks/wave3_midhooks.h).
-// ---------------------------------------------------------------------------
-bool MclaMenuActive() { return s_activeMenu.load() >= 0; }
-uint32_t MclaMenuContinueTab() { return s_continueTab.load(); }
-uint32_t MclaMenuSettingsState() { return s_settingsState.load(); }
-uint32_t MclaMenuPauseList() { return s_pauseList.load(); }
-uint32_t MclaMenuLastList() { return s_lastList.load(); }
-uint32_t MclaMenuLastTabStrip() { return s_lastTabStrip.load(); }
-uint32_t MclaMenuStateFor(int index) {
-    return (index >= 0 && index < kMenuCount) ? s_menuState[index].load() : 0u;
+MenuRows s_rows[kMenuCount];
+std::atomic<uint32_t> s_menuButtonKey[kMenuCount] = {};
+std::atomic<uint32_t> s_menuState[kMenuCount] = {};
+std::atomic<uint32_t> s_menuTitle[kMenuCount] = {};
+std::atomic<int> s_activeMenu{-1};
+uint32_t s_activeOptionsForm = 0;
+uint32_t s_optionsRows = 0;
+uint32_t s_optionsOriginalRows = 0;
+uint32_t s_optionsOriginalCountCap = 0;
+uint32_t s_extendedOptionsForm = 0;
+std::atomic<uint32_t> s_menusCreatedFor{0};
+std::atomic<uint32_t> s_settingsState{0};
+std::atomic<uint32_t> s_lastList{0};
+std::atomic<uint32_t> s_pauseList{0};
+
+struct SavedList {
+    uint32_t rows, countCap, table, state, select, scroll;
+};
+SavedList s_savedList{};
+
+void WindowKey(const ItemDef& item, int slot, char* out, size_t size) {
+    std::snprintf(out, size, "%s_w%d", item.key, slot);
 }
-void MclaMenuSetPauseList(uint32_t list) { s_pauseList.store(list); }
-void MclaMenuSetLastList(uint32_t list) { s_lastList.store(list); }
-void MclaMenuSetLastTabStrip(uint32_t strip) { s_lastTabStrip.store(strip); }
-void MclaMenuSetActive(int index) { s_activeMenu.store(index); }
 
-void MclaMenuTick(uint32_t list) {
-    s_lastList.store(list);
-    if (!MclaMenuEnabled()) {
-        RestoreGuestRows();
-        s_activeMenu.store(-1);
-        return;
+void CentreRowWindow(MenuRows& rows, int i, const ItemDef& item, int index) {
+    const int count = ItemValueCount(item);
+    for (int slot = 0; slot < kRowWindow; ++slot) {
+        char key[96];
+        WindowKey(item, slot, key, sizeof key);
+        const int value = ((index + slot - 1) % count + count) % count;
+        SetStringTableText(key, ItemValueLabel(item, value).c_str());
     }
-    if (!MclaMenuActive()) return;
-    const uint32_t pauseList = s_pauseList.load();
-    if (list != 0 && pauseList != 0 && list != pauseList) return;
-    PollRows();
-    if (s_tickLog.fetch_add(1) < 8)
-        MCLA_LOG_INFO("SETTINGS-MENU: tick list=0x{:08X} menu={}", list, s_activeMenu.load());
+    rows.lastIndex[i] = index;
+    Write32(rows.row[i] + kRowSelect, 1u);
 }
 
-// Live motion-blur companion state, written by worker 3 in its existing
-// PPC_FUNC(sub_8260C8E0); zero means "not captured", forcing a passthrough.
+uint32_t BuildValueSet(const ItemDef& item) {
+    const uint32_t keys = CallGuest(kGuestMallocFn, static_cast<uint32_t>(4 * kRowWindow));
+    if (!keys) return 0;
+    for (int slot = 0; slot < kRowWindow; ++slot) {
+        char key[96];
+        WindowKey(item, slot, key, sizeof key);
+        SetStringTableText(key, "");
+        const uint32_t keyString = AllocGuestString(key);
+        if (!keyString) return 0;
+        Write32(keys + static_cast<uint32_t>(4 * slot), keyString);
+    }
+    const uint32_t set = CallGuest(kGuestMallocFn, 16u);
+    if (!set) return 0;
+    Write32(set + 0u, kStrListVtable);
+    Write32(set + 4u, keys);
+    Write32(set + 8u, static_cast<uint32_t>(kRowWindow));
+    Write32(set + 12u, 1u);
+    return set;
+}
+
+bool BuildRows(int menu) {
+    MenuRows& rows = s_rows[menu];
+    if (rows.array) return true;
+    const MenuDef& def = kMenus[menu];
+    if (def.itemCount > kMaxRows) return false;
+    const uint32_t array = CallGuest(kGuestMallocFn, static_cast<uint32_t>(4 * def.itemCount));
+    if (!array) return false;
+    static const uint8_t zeros[kRowObjectSize] = {};
+    for (int i = 0; i < def.itemCount; ++i) {
+        const ItemDef& item = def.items[i];
+        SetStringTableText(item.key, item.label);
+        const uint32_t name = AllocGuestString(item.key);
+        const uint32_t row = CallGuest(kGuestMallocFn, kRowObjectSize);
+        if (!name || !row) return false;
+        if (!mcla::kernel::GuestMemoryHeap::Instance().WriteBytes(row, zeros, kRowObjectSize)) return false;
+        if (item.kind == ItemKind::kToggle) {
+            (void)CallGuest(kLabelRowCtorFn, row, name, 0u);
+            Write32(row, kToggleRowVtable);
+            Write8(row + kRowChecked, static_cast<uint8_t>(ItemCurrentIndex(item)));
+            Write8(row + kRowHasBox, 1u);
+            Write32(row + kRowEnabled, 1u);
+            Write32(row + kRowProperty1, 0xFFFFFFFFu);
+            rows.row[i] = row;
+            rows.lastIndex[i] = ItemCurrentIndex(item);
+        } else {
+            const uint32_t set = BuildValueSet(item);
+            if (!set) return false;
+            (void)CallGuest(kOptionRowCtorFn, row, name, set, 1u);
+            rows.row[i] = row;
+            CentreRowWindow(rows, i, item, ItemCurrentIndex(item));
+        }
+        Write32(array + static_cast<uint32_t>(4 * i), row);
+    }
+    rows.count = def.itemCount;
+    rows.array = array;
+    MCLA_LOG_INFO("SETTINGS-MENU: '{}' built with {} rows", def.label, rows.count);
+    return true;
+}
+
+void InstallRows(int menu, uint32_t list) {
+    const MenuRows& rows = s_rows[menu];
+    if (!list || !rows.array || rows.count <= 0) return;
+    Write32(list + kListStateSource, 0);
+    Write32(list + kListTableSource, 0);
+    Write32(list + kListRows, rows.array);
+    Write32(list + kListCountCap, (static_cast<uint32_t>(rows.count) << 16) | static_cast<uint32_t>(rows.count));
+}
+
+void SyncRowsFromOptions(int menu) {
+    MenuRows& rows = s_rows[menu];
+    const MenuDef& def = kMenus[menu];
+    for (int i = 0; i < rows.count; ++i) {
+        const ItemDef& item = def.items[i];
+        const int index = ItemCurrentIndex(item);
+        if (item.kind == ItemKind::kToggle) {
+            rows.lastIndex[i] = index;
+            Write8(rows.row[i] + kRowChecked, static_cast<uint8_t>(index));
+        } else {
+            CentreRowWindow(rows, i, item, index);
+        }
+    }
+}
+
+void PollRows(int menu) {
+    MenuRows& rows = s_rows[menu];
+    const MenuDef& def = kMenus[menu];
+    bool changed = false;
+    for (int i = 0; i < rows.count; ++i) {
+        const ItemDef& item = def.items[i];
+        const int count = ItemValueCount(item);
+        if (item.kind == ItemKind::kToggle) {
+            const int checked = ItemCurrentIndex(item);
+            if (checked != rows.lastIndex[i]) {
+                rows.lastIndex[i] = checked;
+                Write8(rows.row[i] + kRowChecked, static_cast<uint8_t>(checked));
+            }
+            continue;
+        }
+        const int slot = static_cast<int>(Read32(rows.row[i] + kRowSelect));
+        if (slot != 1) {
+            const int direction = slot < 1 ? -1 : +1;
+            const int index = ((rows.lastIndex[i] + direction) % count + count) % count;
+            ItemSetIndex(item, index);
+            CentreRowWindow(rows, i, item, index);
+            changed = true;
+        }
+    }
+    if (changed) SyncRowsFromOptions(menu);
+}
+
+uint32_t PauseMovieContext() {
+    const uint32_t root = Read32(kMenuSystemGlobal);
+    if (!root) return 0;
+    const uint32_t movie = CallGuest(kFindMovieFn, root, kStrPauseMovie);
+    return movie ? Read32(movie + 56u) : 0;
+}
+
+uint32_t FindPauseClip(uint32_t parent, std::string_view name) {
+    if (!parent || name.size() >= 16u) return 0;
+    auto& memory = mcla::kernel::GuestMemoryHeap::Instance();
+    uint32_t child = 0;
+    if (!memory.ReadU32BE(parent + 188u, &child)) return 0;
+    for (uint32_t remaining = 128; child && remaining; --remaining) {
+        uint32_t address = 0;
+        char label[16] = {};
+        if (memory.ReadU32BE(child + 196u, &address) && address &&
+            memory.ReadBytes(address, label, static_cast<uint32_t>(name.size() + 1u)) &&
+            label[name.size()] == '\0' && name == std::string_view(label, name.size())) return child;
+        if (!memory.ReadU32BE(child + 192u, &child)) break;
+    }
+    return 0;
+}
+
+void ProbePauseList(PPCContext& ctx, uint8_t* base, uint32_t list) {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MCLA_WIDESCREEN_PROBE");
+        return value && value[0] == '1';
+    }();
+    if (!enabled || !list) return;
+    const bool options = s_extendedOptionsForm && list == s_extendedOptionsForm + kOptionsList;
+    if (!options && !MclaPauseScreenRecent()) return;
+    HookScope scope(ctx, base);
+    static thread_local uint32_t lastList = 0;
+    static thread_local uint32_t lastSelection = UINT32_MAX;
+    static thread_local uint32_t samples = 0;
+    const uint32_t selection = Read32(list + kListSelect);
+    if (samples >= 24 || (list == lastList && selection == lastSelection)) return;
+    const uint32_t context = PauseMovieContext();
+    if (!context) return;
+    auto& memory = mcla::kernel::GuestMemoryHeap::Instance();
+    uint32_t root = 0;
+    if (!memory.ReadU32BE(context + 32u, &root) || !root) return;
+    const uint32_t screen = FindPauseClip(root, "screen");
+    const uint32_t menu = FindPauseClip(screen, "menu");
+    const uint32_t slots = FindPauseClip(menu, "slotsA");
+    MCLA_LOG_ERROR("MENU-POINTER-PROBE: list={:08X} options={} submenu={} selected={} context={:08X} root={:08X} screen={:08X} menu={:08X} slots={:08X}",
+                   list, options, s_activeMenu.load(std::memory_order_relaxed), selection,
+                   context, root, screen, menu, slots);
+    for (uint32_t i = 0; slots && i < 12; ++i) {
+        char name[8];
+        std::snprintf(name, sizeof(name), "slot%u", i);
+        const uint32_t slot = FindPauseClip(slots, name);
+        float x = 0.0f, y = 0.0f;
+        uint8_t alpha = 0;
+        if (slot && memory.ReadF32BE(slot + 48u, &x) &&
+            memory.ReadF32BE(slot + 52u, &y) && memory.ReadU8(slot + 79u, &alpha))
+            MCLA_LOG_ERROR("MENU-POINTER-PROBE: slot={} clip={:08X} world={:.3f},{:.3f} alpha={}", i, slot, x, y, alpha);
+    }
+    ++samples;
+    lastList = list;
+    lastSelection = selection;
+}
+
+struct PauseChrome {
+    uint32_t movie = 0;
+    uint32_t tabs = 0;
+    uint32_t titleBuffer = 0;
+};
+PauseChrome s_pauseChrome;
+
+uint32_t PauseMenuValue(uint32_t movie) {
+    return CallGuest(kGetFlashObjFn, movie, HashString("menu"), kStrMenu);
+}
+
+void CapturePauseChrome() {
+    s_pauseChrome.movie = 0;
+    const uint32_t movie = PauseMovieContext();
+    if (!movie) return;
+    const uint32_t tabs = CallGuest(kGetFlashObjFn, movie, HashString("tabs_count"), kStrTabsCount);
+    const uint32_t menu = PauseMenuValue(movie);
+    if (!tabs || Read32(tabs + 8u) != 3u || !menu || Read32(menu + 8u) != 5u) return;
+    const uint32_t tabsCount = Read32(tabs);
+    const uint32_t object = Read32(menu);
+    const uint32_t vtable = object ? Read32(object) : 0;
+    const uint32_t getMember = vtable ? Read32(vtable + 36u) : 0;
+    if (!getMember) return;
+
+    const uint32_t key = t_ctx->r1.u32 - 64u;
+    const uint32_t value = key + 16u;
+    Write32(key, kStrName);
+    Write32(key + 4u, HashString("name"));
+    Write32(key + 8u, 1u);
+    Write32(value, 0);
+    Write32(value + 8u, 7u);
+    if ((CallGuest(getMember, object, key, value) & 0xffu) == 0) return;
+
+    constexpr uint32_t capacity = 256u;
+    const uint32_t title = Read32(value);
+    const uint32_t type = Read32(value + 8u);
+    if (!title || type > 1u) return;
+    if (!s_pauseChrome.titleBuffer) s_pauseChrome.titleBuffer = CallGuest(kGuestMallocFn, capacity);
+    const uint32_t buffer = s_pauseChrome.titleBuffer;
+    if (!buffer) return;
+    if (type == 0u) {
+        if (!CallGuest(kCopyFlashStringFn, title, buffer, capacity)) return;
+    } else {
+        auto& heap = mcla::kernel::GuestMemoryHeap::Instance();
+        uint8_t byte = 0;
+        uint32_t i = 0;
+        do {
+            if (i == capacity || !heap.ReadU8(title + i, &byte)) return;
+            Write8(buffer + i++, byte);
+        } while (byte != 0);
+    }
+    s_pauseChrome.movie = movie;
+    s_pauseChrome.tabs = tabsCount;
+}
+
+void RestorePauseChrome() {
+    const uint32_t movie = s_pauseChrome.movie;
+    s_pauseChrome.movie = 0;
+    if (!movie || movie != PauseMovieContext()) return;
+    (void)CallGuest(kSetFlashIntFn, movie, kStrTabsCount, s_pauseChrome.tabs);
+    if (const uint32_t menu = PauseMenuValue(movie))
+        (void)CallGuest(kSetFlashStrFn, menu, kStrName, s_pauseChrome.titleBuffer);
+}
+
+void RefreshPauseList() {
+    const uint32_t list = s_pauseList.load(std::memory_order_relaxed);
+    if (!list) return;
+    const uint32_t vtable = Read32(list);
+    const uint32_t function = vtable ? Read32(vtable + 176u) : 0;
+    if (function) (void)CallGuest(function, list);
+}
+
+void ShowSubmenu() {
+    const int menu = s_activeMenu.load(std::memory_order_relaxed);
+    const uint32_t list = s_pauseList.load(std::memory_order_relaxed);
+    if (menu < 0 || !list) return;
+    InstallRows(menu, list);
+    RefreshPauseList();
+    const uint32_t context = PauseMovieContext();
+    if (!context || context != s_pauseChrome.movie) return;
+    (void)CallGuest(kSetFlashIntFn, context, kStrTabsCount, 0u);
+    uint32_t title = s_menuTitle[menu].load(std::memory_order_relaxed);
+    if (!title) {
+        title = AllocGuestString(kMenus[menu].label);
+        s_menuTitle[menu].store(title, std::memory_order_relaxed);
+    }
+    const uint32_t menuObject = PauseMenuValue(context);
+    if (menuObject && title) (void)CallGuest(kSetFlashStrFn, menuObject, kStrName, title);
+}
+
+void RestorePauseList() {
+    const uint32_t list = s_pauseList.load(std::memory_order_relaxed);
+    if (!list) return;
+    Write32(list + kListRows, s_savedList.rows);
+    Write32(list + kListCountCap, s_savedList.countCap);
+    Write32(list + kListTableSource, s_savedList.table);
+    Write32(list + kListStateSource, s_savedList.state);
+    Write32(list + kListSelect, s_savedList.select);
+    Write32(list + kListScroll, s_savedList.scroll);
+    RefreshPauseList();
+}
+
+bool OpenSettingList(int menu, uint32_t list, uint32_t submenu, uint32_t optionsForm) {
+    if (!list || !BuildRows(menu)) return false;
+    s_pauseList.store(list, std::memory_order_relaxed);
+    s_savedList = {Read32(list + kListRows), Read32(list + kListCountCap), Read32(list + kListTableSource),
+                   Read32(list + kListStateSource), Read32(list + kListSelect), Read32(list + kListScroll)};
+    CapturePauseChrome();
+    Write32(list + kListSelect, 0);
+    Write32(list + kListScroll, 0);
+    s_activeOptionsForm = optionsForm;
+    s_activeMenu.store(menu, std::memory_order_relaxed);
+    SyncRowsFromOptions(menu);
+    if (submenu) MenuStackPush(submenu);
+    ShowSubmenu();
+    MCLA_LOG_INFO("SETTINGS-MENU: opened '{}' list={:08X} fromOptions={}", kMenus[menu].label, list,
+                  optionsForm != 0);
+    return true;
+}
+
+void AcceptSetting(int menu) {
+    const uint32_t list = s_pauseList.load(std::memory_order_relaxed);
+    const uint32_t index = list ? Read32(list + kListSelect) : 0xFFFFFFFFu;
+    const MenuDef& def = kMenus[menu];
+    if (index >= static_cast<uint32_t>(def.itemCount)) return;
+    const ItemDef& item = def.items[index];
+    ItemSetIndex(item, (ItemCurrentIndex(item) + 1) % ItemValueCount(item));
+    SyncRowsFromOptions(menu);
+    ShowSubmenu();
+}
+
+void ExtendOptionsList(uint32_t form) {
+    const uint32_t list = form + kOptionsList;
+    const uint32_t countCap = Read32(list + kListCountCap);
+    const uint32_t rows = Read32(list + kListRows);
+    if (!rows || (countCap >> 16) != kOptionsStockRows || s_extendedOptionsForm) return;
+    if (!s_optionsRows) {
+        const uint32_t expanded = CallGuest(kGuestMallocFn, 4u * kOptionsRows);
+        if (!expanded) return;
+        for (uint32_t i = 0; i < kOptionsExtraRows; ++i) {
+            const MenuDef& def = kMenus[i];
+            SetStringTableText(def.buttonKey, def.label);
+            const uint32_t key = AllocGuestString(def.buttonKey);
+            const uint32_t row = CallGuest(kGuestMallocFn, kRowObjectSize);
+            static const uint8_t zeros[kRowObjectSize] = {};
+            if (!key || !row ||
+                !mcla::kernel::GuestMemoryHeap::Instance().WriteBytes(row, zeros, kRowObjectSize)) return;
+            (void)CallGuest(kLabelRowCtorFn, row, key, 0u);
+            Write32(expanded + 4u * (kOptionsStockRows + i), row);
+        }
+        s_optionsRows = expanded;
+    }
+    for (uint32_t i = 0; i < kOptionsStockRows; ++i)
+        Write32(s_optionsRows + 4u * i, Read32(rows + 4u * i));
+    s_optionsOriginalRows = rows;
+    s_optionsOriginalCountCap = countCap;
+    s_extendedOptionsForm = form;
+    Write32(list + kListRows, s_optionsRows);
+    Write32(list + kListCountCap, (kOptionsRows << 16) | kOptionsRows);
+    MCLA_LOG_INFO("SETTINGS-MENU: extended stock OPTIONS list at {:08X}", list);
+}
+
+void SaveSettingsIfChanged() {
+    if (!s_settingsDirty.exchange(false, std::memory_order_relaxed)) return;
+    auto* app = mcla::GetApp();
+    if (!app) return;
+    const char* overridePath = std::getenv("MCLA_MENU_SAVE_PATH");
+    const std::filesystem::path path = overridePath && *overridePath ? std::filesystem::path(overridePath)
+                                                                       : app->GetConfigPath();
+    const bool ok = mcla::cvar::CVarSystem::Instance().SaveConfigValues(path, mcla::ConfigSaveNames());
+    MCLA_LOG_INFO("SETTINGS-MENU: saved to {} ok={}", path.string(), ok ? 1 : 0);
+}
+
+void CreateSubmenus() {
+    const uint32_t settings = s_settingsState.load(std::memory_order_relaxed);
+    if (!settings || s_menusCreatedFor.load(std::memory_order_relaxed) == settings) return;
+    for (int menu = 0; menu < kMenuCount; ++menu) {
+        const MenuDef& def = kMenus[menu];
+        if (menu < static_cast<int>(kOptionsExtraRows)) {
+            SetStringTableText(def.buttonKey, def.label);
+            SetStringTableText(def.menuKey, def.label);
+            continue;
+        }
+        const uint32_t button = CreateMenuState(def.buttonKey);
+        if (!button) return;
+        AppendMenuItem(settings, button);
+        SetStringTableText(def.buttonKey, def.label);
+        if (!s_menuButtonKey[menu].load(std::memory_order_relaxed))
+            s_menuButtonKey[menu].store(AllocGuestString(def.buttonKey), std::memory_order_relaxed);
+        const uint32_t submenu = CreateUIMenuState(def.menuKey);
+        if (!submenu) return;
+        Write32(submenu + 32u, settings);
+        s_menuState[menu].store(submenu, std::memory_order_relaxed);
+        SetStringTableText(def.menuKey, def.label);
+        for (int i = 0; i < def.itemCount; ++i)
+            if (const uint32_t state = CreateMenuState(def.items[i].key)) AppendMenuItem(submenu, state);
+        (void)BuildRows(menu);
+    }
+    s_menusCreatedFor.store(settings, std::memory_order_relaxed);
+    MCLA_LOG_INFO("SETTINGS-MENU: {} submenus added under settings state {:08X}", kMenuCount, settings);
+}
+
+bool ButtonClicked(uint32_t key) { return key && CallGuest(kIsButtonClickedFn, key, 1u) != 0; }
+
+bool NodeReachesList(uint32_t node, uint32_t list, int depth, int& budget) {
+    if (!node || depth > 8 || --budget < 0) return false;
+    auto& mem = mcla::kernel::GuestMemoryHeap::Instance();
+    for (const uint32_t offset : {68u, 180u}) {
+        uint32_t array = 0;
+        uint16_t count = 0;
+        if (!mem.ReadU32BE(node + offset, &array) || !mem.ReadU16BE(node + offset + 4u, &count) ||
+            !array || !count || count > 64) continue;
+        for (uint16_t i = 0; i < count; ++i) {
+            uint32_t child = 0;
+            if (!mem.ReadU32BE(array + 4u * i, &child)) break;
+            if (child == list) return true;
+            if (child && NodeReachesList(child, list, depth + 1, budget)) return true;
+        }
+    }
+    return false;
+}
+
+}
+
+void MclaClearOptionsPointer() {
+    if (!OptionsPointerEnabled()) return;
+    std::lock_guard lock(s_optionsPointerMutex);
+    s_optionsPointer = {};
+}
+
+bool MclaOptionsPointerAvailable() {
+    return s_optionsPointerActive.load(std::memory_order_relaxed);
+}
+
+void MclaOptionsPointer(float x, float y, int width, int height, bool activate) {
+    const int row = OptionsPointerRow(x, y, width, height);
+    std::lock_guard lock(s_optionsPointerMutex);
+    if (s_optionsPointerActive.load(std::memory_order_relaxed) && !s_optionsPointer.activate)
+        s_optionsPointer = {row, activate && row >= 0};
+}
+
 uint32_t g_wave3_blurObj = 0;
 uint32_t g_wave3_savedTintFade = 0;
 uint32_t g_wave3_savedDesatScale = 0;
 
-// ---------------------------------------------------------------------------
-// §4.1 midhook helpers. Each returns the guest-original value when disabled.
-// ---------------------------------------------------------------------------
-void mcla_menu_capture_continue(PPCRegister tabNode) {
-    if (!MclaMenuEnabled()) return;
-    if (s_activeMenu.load() < 0) s_activeMenu.store(kMenuPause);
-    const uint32_t node = tabNode.u32;
-    uint32_t tab = 0;
-    if (node != 0 && mcla::kernel::GuestMemoryHeap::Instance().ReadU32BE(node + 32u, &tab) && tab != 0)
-        s_continueTab.store(tab);
-}
+void mcla_menu_capture_continue(PPCRegister tabNode) { (void)tabNode; }
 
 bool mcla_menu_enable_save(PPCContext& ctx, uint8_t* base) {
-    (void)base;
     if (!MclaMenuEnabled()) return false;
-    const uint32_t node = ctx.r3.u32;
-    if (node == 0) return false;
-    if (s_settingsState.load() == 0) s_settingsState.store(node);
-    // Capture the descriptor for diagnostics/state-swap compatibility. The
-    // host-owned list below supplies SAVE GAME, so the guest's dev-only Save row
-    // stays disabled and its original `li r4,0` remains in force.
+    HookScope scope(ctx, base);
+    const uint32_t saveButton = ctx.r3.u32;
+    if (saveButton) {
+        if (const uint32_t parent = Read32(saveButton + 32u)) {
+            if (s_settingsState.exchange(parent, std::memory_order_relaxed) != parent)
+                MCLA_LOG_INFO("SETTINGS-MENU: settings state {:08X}", parent);
+        }
+    }
+    CreateSubmenus();
     return false;
 }
 
 bool mcla_menu_click(PPCContext& ctx, uint8_t* base, PPCRegister controller) {
-    if (!MclaMenuEnabled() || !MclaMenuActive()) return false;
-    uint32_t controllerVt = 0;
-    if (controller.u32 == 0 || !ReadGuest32(controller.u32, controllerVt) ||
-        controllerVt != kPauseControllerVtable) return false;
-    s_pauseController.store(controller.u32);
-
-    uint32_t list = s_installedList.load();
-    if (list == 0) {
-        if (!CurrentPauseList(controller.u32, list)) return false;
-        PollRows();
-        if (!InstallGuestRows(ctx, base, list)) return false;
-    } else {
-        uint32_t current = 0;
-        if (!CurrentPauseList(controller.u32, current) || current != list) return false;
-    }
-    const int index = SelectedHostRow(list);
-    if (index < 0) return false;
-
-    MenuRow row{};
-    {
-        std::lock_guard<std::mutex> lock(s_rowsMutex);
-        if (static_cast<size_t>(index) >= s_builtRows.size()) return false;
-        row = s_builtRows[static_cast<size_t>(index)];
-    }
-    if (row.cvar) {
-        CycleRow(static_cast<size_t>(index));
-        PollRows();
-        UpdateGuestRowLabels(ctx, base);
+    (void)controller;
+    if (!MclaMenuEnabled() || s_menusCreatedFor.load(std::memory_order_relaxed) == 0) return false;
+    HookScope scope(ctx, base);
+    const int active = s_activeMenu.load(std::memory_order_relaxed);
+    if (active >= 0) {
+        if (s_activeOptionsForm) return false;
+        AcceptSetting(active);
         return true;
     }
-    return ApplyRowAction(row.action, ctx, base);
+    for (int menu = 0; menu < kMenuCount; ++menu) {
+        if (!ButtonClicked(s_menuButtonKey[menu].load(std::memory_order_relaxed))) continue;
+        const uint32_t submenu = s_menuState[menu].load(std::memory_order_relaxed);
+        const uint32_t list = s_lastList.load(std::memory_order_relaxed);
+        return submenu && OpenSettingList(menu, list, submenu, 0u);
+    }
+    return false;
 }
 
 bool mcla_menu_cancel(PPCContext& ctx, uint8_t* base) {
-    if (!MclaMenuEnabled()) return false;
-    const int menu = s_activeMenu.load();
-    if (menu <= kMenuPause) {
-        RestoreGuestRows();
-        s_activeMenu.store(-1);
-        return false;  // at Pause: let the guest close it
-    }
-    if (s_installedList.load() == 0) return false;
-    const int previous = s_activeMenu.load();
-    MclaMenuSetActive(kMenuPause);
-    PollRows();
-    if (!InstallGuestRows(ctx, base, s_installedList.load())) {
-        MclaMenuSetActive(previous);
-        PollRows();
-        return false;
-    }
+    if (s_activeMenu.exchange(-1, std::memory_order_relaxed) < 0) return false;
+    HookScope scope(ctx, base);
+    if (!s_activeOptionsForm) MenuStackPop();
+    s_activeOptionsForm = 0;
+    RestorePauseList();
+    RestorePauseChrome();
+    SaveSettingsIfChanged();
+    MCLA_LOG_INFO("SETTINGS-MENU: closed");
     return true;
 }
 
 bool mcla_menu_null_table_guard(PPCRegister table) {
-    if (!MclaMenuEnabled() || !MclaMenuActive() || s_installedList.load() == 0) return false;
-    return table.u32 == 0; // exact 0x82661290 exit condition (TU 131 :12981-12985)
+    return MclaMenuEnabled() && table.u32 == 0;
 }
 
 bool mcla_menu_list_vtable_guard(PPCRegister list) {
-    if (!MclaMenuEnabled() || !MclaMenuActive() || list.u32 != s_installedList.load()) return false;
-    auto& mem = mcla::kernel::GuestMemoryHeap::Instance();
-    uint32_t vt = 0;
-    if (list.u32 == 0 || !mem.ReadU32BE(list.u32 + 0u, &vt) || vt == 0) return true;
-    // The indirect call at 0x8265F0F0 is [ [r31+0] + 648 ].
-    uint32_t fn = 0;
-    if (!mem.ReadU32BE(vt + 648u, &fn)) return true;
-    return fn < 0x82000000u || fn >= 0x82A00000u;
+    return MclaMenuEnabled() && list.u32 != 0 && Read32(list.u32) == 0;
 }
 
-// ---------------------------------------------------------------------------
-// PPC_FUNC entry wrappers (spec §1.3, §1.6). All declared in hooks.h by worker 2.
-// ---------------------------------------------------------------------------
-PPC_FUNC(sub_82220308) {
-    if (MclaMenuEnabled() && MclaMenuActive()) {
-        const uint32_t settings = s_settingsState.load();
-        if (settings != 0 && ctx.r3.u32 == settings) {
-            const uint32_t replacement = MclaMenuStateFor(s_activeMenu.load());
-            if (replacement != 0) ctx.r3.u64 = replacement;
+PPC_FUNC(sub_82668660) {
+    const uint32_t event = ctx.r4.u32;
+    if (event == 17u && s_activeMenu.load(std::memory_order_relaxed) >= 0) {
+        MCLA_LOG_INFO("SETTINGS-MENU: pause closed (event 17) with a submenu open");
+        (void)mcla_menu_cancel(ctx, base);
+    }
+    __imp__sub_82668660(ctx, base);
+}
+
+PPC_FUNC(sub_82630318) {
+    const uint32_t form = ctx.r3.u32;
+    if (form && Read32(form) == kOptionsFormVtable && MclaMenuEnabled()) {
+        HookScope scope(ctx, base);
+        ExtendOptionsList(form);
+        ProbePauseList(ctx, base, form + kOptionsList);
+    }
+    __imp__sub_82630318(ctx, base);
+}
+
+PPC_FUNC(sub_82630580) {
+    const uint32_t form = ctx.r3.u32;
+    if (s_extendedOptionsForm && s_extendedOptionsForm == form) {
+        s_optionsPointerActive.store(false, std::memory_order_relaxed);
+        MclaClearOptionsPointer();
+        if (s_activeOptionsForm == form) (void)mcla_menu_cancel(ctx, base);
+        const uint32_t list = form + kOptionsList;
+        if (Read32(list + kListRows) == s_optionsRows) {
+            Write32(list + kListRows, s_optionsOriginalRows);
+            Write32(list + kListCountCap, s_optionsOriginalCountCap);
+            if (Read32(list + kListSelect) >= kOptionsStockRows) Write32(list + kListSelect, 0);
+            Write32(list + kListScroll, 0);
         }
+        s_extendedOptionsForm = 0;
+    }
+    __imp__sub_82630580(ctx, base);
+}
+
+PPC_FUNC(sub_8264D770) {
+    const uint32_t form = ctx.r3.u32;
+    const uint32_t key = ctx.r4.u32;
+    if (s_extendedOptionsForm && s_extendedOptionsForm == form && (Read32(form + kFormActive) & 0x20u)) {
+        HookScope scope(ctx, base);
+        const int menu = s_activeMenu.load(std::memory_order_relaxed);
+        const uint32_t list = form + kOptionsList;
+        ProbePauseList(ctx, base, list);
+        if (s_activeOptionsForm == form && menu >= 0) {
+            if (key == kAcceptKey) {
+                AcceptSetting(menu);
+                ctx.r3.u64 = 1;
+                return;
+            }
+            if (key == kBackKey && mcla_menu_cancel(ctx, base)) {
+                ctx.r3.u64 = 1;
+                return;
+            }
+        } else if (menu < 0 && key == kAcceptKey && Read32(list + kListRows) == s_optionsRows) {
+            const uint32_t selected = Read32(list + kListSelect);
+            if (selected >= kOptionsStockRows && selected < kOptionsRows) {
+                (void)OpenSettingList(static_cast<int>(selected - kOptionsStockRows), list, 0u, form);
+                ctx.r3.u64 = 1;
+                return;
+            }
+        }
+    }
+    __imp__sub_8264D770(ctx, base);
+}
+
+PPC_FUNC(sub_82220308) {
+    const int menu = s_activeMenu.load(std::memory_order_relaxed);
+    const uint32_t settings = s_settingsState.load(std::memory_order_relaxed);
+    if (menu >= 0 && !s_activeOptionsForm && settings != 0 && ctx.r3.u32 == settings) {
+        if (const uint32_t submenu = s_menuState[menu].load(std::memory_order_relaxed)) ctx.r3.u64 = submenu;
     }
     __imp__sub_82220308(ctx, base);
 }
 
 PPC_FUNC(sub_82631FD0) {
     const uint32_t list = ctx.r3.u32;
-    s_lastList.store(list);
-    MclaMenuTick(list);
-    if (MclaMenuEnabled() && MclaMenuActive() && s_installedList.load() == list)
-        UpdateGuestRowLabels(ctx, base);
+    if (list != 0 && MclaMenuEnabled()) {
+        s_lastList.store(list, std::memory_order_relaxed);
+        const int menu = s_activeMenu.load(std::memory_order_relaxed);
+        if (menu >= 0 && list == s_pauseList.load(std::memory_order_relaxed)) {
+            HookScope scope(ctx, base);
+            PollRows(menu);
+            InstallRows(menu, list);
+        }
+    }
     __imp__sub_82631FD0(ctx, base);
+    ProbePauseList(ctx, base, list);
 }
 
-PPC_FUNC(sub_82630E40) {
-    if (MclaMenuEnabled()) s_lastTabStrip.store(ctx.r3.u32);
-    __imp__sub_82630E40(ctx, base);
+PPC_FUNC(sub_821FC588) {
+    __imp__sub_821FC588(ctx, base);
+    if (!OptionsPointerEnabled()) return;
+    const uint32_t form = s_extendedOptionsForm;
+    if (!form) return;
+    const uint32_t list = form + kOptionsList;
+    const bool active = (Read32(form + kFormActive) & 0x20u) && (Read32(list + kFormActive) & 0x20u) &&
+                        s_activeMenu.load(std::memory_order_relaxed) < 0 &&
+                        Read32(list + kListRows) == s_optionsRows && Read32(list + kListScroll) == 0;
+    if (s_optionsPointerActive.exchange(active, std::memory_order_relaxed) != active) {
+        if (!active) MclaClearOptionsPointer();
+        MCLA_LOG_ERROR("OPTIONS-MOUSE: active={} form={:08X}", active, form);
+    }
+    if (!active) return;
+    OptionsPointer pointer;
+    {
+        std::lock_guard lock(s_optionsPointerMutex);
+        pointer = s_optionsPointer;
+        s_optionsPointer = {};
+    }
+    if (pointer.row < 0) return;
+    HookScope scope(ctx, base);
+    const uint32_t row = static_cast<uint32_t>(pointer.row);
+    const bool changed = Read32(list + kListSelect) != row;
+    if (changed) {
+        const uint32_t vtable = Read32(list);
+        const uint32_t select = vtable ? Read32(vtable + kSelectListRow) : 0;
+        if (!select) return;
+        (void)CallGuest(select, list, row);
+    }
+    if (Read32(list + kListSelect) != row) return;
+    if (pointer.activate) {
+        const uint32_t handled = CallGuest(kOptionsKeyHandler, form, kAcceptKey);
+        MCLA_LOG_ERROR("OPTIONS-MOUSE: click row={} handled={}", row, handled);
+    } else if (changed) {
+        MCLA_LOG_ERROR("OPTIONS-MOUSE: hover row={}", row);
+    }
 }
 
-// Pause-controller update. The vtable check is the measured identity guard:
-// raw vtable 0x820A1FB0 starts with sub_82660310 and has sub_82668660 at +16.
 PPC_FUNC(sub_82660310) {
     const uint32_t controller = ctx.r3.u32;
     uint32_t vt = 0;
-    const bool validController = MclaMenuEnabled() && controller != 0 &&
-                                 ReadGuest32(controller, vt) && vt == kPauseControllerVtable;
-    if (!MclaMenuEnabled()) {
-        RestoreGuestRows();
-        s_activeMenu.store(-1);
-        __imp__sub_82660310(ctx, base);
-        return;
-    }
-    if (validController) {
-        s_pauseController.store(controller);
-        if (s_activeMenu.load() < 0) {
-            s_activeMenu.store(kMenuPause);
-            PollRows();
-        }
-        uint32_t list = 0;
-        if (CurrentPauseList(controller, list)) (void)InstallGuestRows(ctx, base, list);
-    }
+    if (controller != 0 && (vt = Read32(controller)) != 0 && (vt == 0x820A1FB0u || vt == 0x820A2E54u))
+        MclaNotePauseScreen();
     __imp__sub_82660310(ctx, base);
-    if (validController) {
-        uint32_t list = 0;
-        if (CurrentPauseList(controller, list)) (void)InstallGuestRows(ctx, base, list);
-    }
 }
 
-// Fixed-list key handler. Keys 51..54 are the guest's left/right family
-// (0x82633544..0x82633550 all jump to 0x826336CC). For host-owned rows we cycle
-// the CVar here instead of entering the guest row's value-list callback.
-PPC_FUNC(sub_826334D0) {
-    const uint32_t list = ctx.r3.u32;
+PPC_FUNC(sub_826309E0) {
     const uint32_t key = ctx.r4.u32 & 0xFFu;
-    if (MclaMenuEnabled() && s_installedList.load() == list && key >= 51u && key <= 54u) {
-        const int index = SelectedHostRow(list);
-        if (index >= 0) {
-            CycleRow(static_cast<size_t>(index));
-            PollRows();
-            UpdateGuestRowLabels(ctx, base);
+    const uint32_t list = s_pauseList.load(std::memory_order_relaxed);
+    if (s_activeMenu.load(std::memory_order_relaxed) >= 0 && key >= '3' && key <= '6' && list != 0 &&
+        ctx.r3.u32 != 0) {
+        HookScope scope(ctx, base);
+        const uint32_t container = ctx.r3.u32;
+        const uint32_t arg = ctx.r5.u32;
+        int budget = 512;
+        const uint32_t containerVt = Read32(container);
+        const uint32_t activeFn = containerVt ? Read32(containerVt + 60u) : 0;
+        const uint32_t listVt = Read32(list);
+        const uint32_t keyFn = listVt ? Read32(listVt + 32u) : 0;
+        if (activeFn && keyFn && (CallGuest(activeFn, container) & 0xFFu) != 0 &&
+            NodeReachesList(container, list, 0, budget)) {
+            (void)CallGuest(keyFn, list, key, arg);
             ctx.r3.u64 = 1;
             return;
         }
     }
-    __imp__sub_826334D0(ctx, base);
-}
-
-// Key '3'..'6' interception needs NodeReachesList() plus the vtable+32 range
-// check of spec §1.3. Neither has a measured guest offset here, so this wrapper
-// is an exact passthrough rather than a guessed early return.
-PPC_FUNC(sub_826309E0) {
     __imp__sub_826309E0(ctx, base);
 }
 
-// Depth of field: zero the 16-byte CoC block at [r3+0xF0] only when the CVar is
-// registered and explicitly false. Absent CVar -> original behaviour.
 PPC_FUNC(sub_8260EBB8) {
+    MclaFeProbeCount(1);
     const auto& cv = mcla::cvar::CVarSystem::Instance();
     if (MclaMenuEnabled() && cv.Has("mcla_depth_of_field") &&
         !cv.GetBool("mcla_depth_of_field") && ctx.r3.u32 != 0) {
@@ -763,21 +1152,36 @@ PPC_FUNC(sub_8260EBB8) {
     __imp__sub_8260EBB8(ctx, base);
 }
 
-// Live motion blur. The launcher's MCLA_MOTION_BLUR is consumed into the CVar
-// at startup by App::BridgeLauncherEnvToCvars; if the bridge is disabled the
-// env remains an explicit override. Measured chain (IDA + generated TU 123):
-// sub_8260E9A0 is the StreakMotionBlur pass; it ends in sub_8260D678(rec,
-// [rec+56], [rec+92], tech [rec+3392]=StreakMotionBlur, var [rec+132]=FullResMap,
-// 0). Its only consumer is sub_8260FAA0 mode 2, which binds [rec+56] as
-// RenderMap. With blur off: skip the streak pass and point [rec+56] at the
-// unblurred scene [rec+92] for the duration of the tonemap, then restore.
 static bool MotionBlurDisabled() {
-    if (const char* e = std::getenv("MCLA_MOTION_BLUR")) return e[0] == '0';
+    static const int env = [] { const char* e = std::getenv("MCLA_MOTION_BLUR"); return e ? (e[0] == '0' ? 1 : 0) : -1; }();
+    if (env >= 0) return env == 1;
     return !mcla::cvar::CVarSystem::Instance().GetBool("mcla_motion_blur");
 }
 
 PPC_FUNC(sub_8260FAA0) {
     auto& mem = mcla::kernel::GuestMemoryHeap::Instance();
+    static const bool garageLightProbe = [] {
+        const char* value = std::getenv("MCLA_GARAGE_LIGHT_PROBE");
+        return value && value[0] == '1';
+    }();
+    if (garageLightProbe) {
+        constexpr uint32_t lightingManager = 0x8287E26Cu;
+        constexpr uint32_t weatherIndex = 0x8287E134u;
+        constexpr uint32_t garageModeOffset = 14546u;
+        static thread_local uint32_t previousManager = 0;
+        static thread_local uint32_t previousWeather = UINT32_MAX;
+        static thread_local uint8_t previousGarage = UINT8_MAX;
+        uint32_t manager = 0, weather = 0;
+        uint8_t garage = 0;
+        if (mem.ReadU32BE(lightingManager, &manager) && manager &&
+            mem.ReadU8(manager + garageModeOffset, &garage) && mem.ReadU32BE(weatherIndex, &weather) &&
+            (manager != previousManager || garage != previousGarage || weather != previousWeather)) {
+            previousManager = manager;
+            previousGarage = garage;
+            previousWeather = weather;
+            MCLA_LOG_ERROR("GARAGE-LIGHT-PROBE manager={:08X} garageMode={} weatherIndex={}", manager, garage, weather);
+        }
+    }
     const uint32_t rec = ctx.r3.u32;
     uint32_t blurRt = 0, sceneRt = 0;
     const bool swap = MotionBlurDisabled() && rec != 0 && mem.ReadU32BE(rec + 56u, &blurRt) &&
@@ -788,6 +1192,7 @@ PPC_FUNC(sub_8260FAA0) {
 }
 
 PPC_FUNC(sub_8260E9A0) {
+    MclaFeProbeCount(0);
     if (MotionBlurDisabled() && ctx.r3.u32 != 0) {
         static std::atomic<uint32_t> s_n{0};
         if (s_n.fetch_add(1) == 0)

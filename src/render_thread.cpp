@@ -6,27 +6,30 @@
 #include "logging.h"
 #include "generated/ppc_xenon/ppc_recomp_shared.h"
 #include "kernel/memory.h"
-#include "kernel/xdm.h"  // T43.18: g_mainParkHandle/Lr/Ns for the HB tail-light
+#include "kernel/xdm.h"
+#include "kernel/p0_ring.h"
+#include "hooks/hooks.h"
 #include "renderer/shader_translator.h"
 #include "renderer/pipeline_cache.h"
 #include "renderer/xenos_shader_ir.h"
-#include "renderer/texture_decode.h"  // F-899: DecodeGuestTextureDescriptor, PlanTextureImport, UntileTexture2D/3D, ConvertTextureEndianness
+#include "renderer/texture_decode.h"
 #include "d3d12_backend.h"
-#include "gpu_cp.h"  // F-647: CpReadGuestRegisters + the Xenos register indices
-#include "boot_host.h"  // F-640: TranslatePhysViewToPoolVa - the ONE view->pool rule
-#include "kernel/heap_arena.h"  // kConsolePhysicalBytes - the console's 512 MiB window
+#include "gpu_cp.h"
+#include "boot_host.h"
+#include "kernel/heap_arena.h"
 #include "render_queue.h"
-#include "gpu_native/gnh_p2.h"  // GNH-P2
-#include <array>   // F-647: the fixed 4,096-byte constant-bank buffer
+#include "gpu_native/gnh_p2.h"
+#include <array>
 #include <atomic>
-#include <cstdio>  // F-900: snprintf for the VERTEX-V0 diagnostic
-#include <cstdlib> // F-900: getenv for MCLA_SKIP_PRIM8 discriminator
-#include <intrin.h> // _byteswap_ulong for tight VB endian-swap loops
-#include <emmintrin.h> // SSE2 vertex endian swaps
-#include <cstring> // F-652: std::memcpy for the kFloat register reinterpretation
-#include <cmath> // floorf for per-draw UV normalize
-#include <algorithm> // std::max
+#include <cstdio>
+#include <cstdlib>
+#include <intrin.h>
+#include <emmintrin.h>
+#include <cstring>
+#include <cmath>
+#include <algorithm>
 #include <chrono>
+#include <deque>
 #include <thread>
 #include <mutex>
 #include <shared_mutex>
@@ -37,7 +40,7 @@
 #include <string>
 #include <memory>
 #include <vector>
-// Thread-safe atomic statistics counter for single- or multi-worker Stage 1/3 paths.
+
 template <class T> struct StatCtr {
     std::atomic<T> v{0};
     constexpr StatCtr() = default;
@@ -52,78 +55,44 @@ template <class T> struct StatCtr {
     operator T() const { return load(); }
 };
 
-
 namespace mcla::native {
 
-// F-610: heartbeat cadence. This is the ONLY software clock left in the
-// render path — the per-PRESENT Sleep pacer that used to sit at
-// kTargetFrameSeconds is gone (see the PRESENT case). The real frame deadline
-// is the swapchain's Present(1,0) in the backend
-// (src/d3d12_backend.cpp:1496, :1922), which blocks on vsync; pacing a
-// second time in software only added up to 33 ms of latency to every guest
-// present. The heartbeat is a LIVENESS watchdog (it proves the consumer is
-// still turning when the guest goes quiet), not a pacer.
 static constexpr uint32_t kHeartbeatIntervalMs = 33;
-static constexpr uint32_t kTexSetKeyMax = kCpMaxTextureDescriptors * 36u;  // TEXSET-MEMO key bytes
-// F-610: suppress a heartbeat when a guest NATIVE-PRESENT was consumed within
-// this window. A heartbeat present is a clear-only frame, so issuing one
-// while the guest is presenting real frames both halves the guest's effective
-// framerate and burns a vsync slot on a clear. The window is 15 beats: long
-// enough that the heartbeat cannot flicker between two guest frames, short
-// enough that a guest going quiet is covered by the next beat after the
-// window. REMOVAL TRIGGER: delete the heartbeat entirely once the guest
-// PresentKick path is proven in a soak (a run whose PRESENT count tracks the
-// guest's own frame counter, not our timer).
+static constexpr uint32_t kTexSetKeyMax = kCpMaxTextureDescriptors * 36u;
+
 static constexpr uint32_t kHeartbeatGuestSuppressMs = 500;
-// Queue depth warning threshold
+
 static constexpr uint32_t kQueueDepthWarning = 30;
-// Queue depth drop threshold: if queue is this deep, skip non-critical commands
+
 static constexpr uint32_t kQueueDepthDrop = 60;
-// F-610: the consumer threshold and the producer's are the same number on
-// purpose. CommandQueue::kShedDepth (render_queue.h) is 60 to match this, so
-// the producer stops offering work exactly when the consumer starts refusing
-// it. A producer that shed later would just fill a queue the consumer drops.
+
 static_assert(kQueueDepthDrop == CommandQueue::kShedDepth,
               "producer shed depth must equal the consumer drop depth");
 
-// F-610: steady_clock nanoseconds of the last CONSUMED guest (non-heartbeat)
-// PRESENT. Written by the PRESENT case, read by the heartbeat thread to
-// implement the suppression policy. 0 = none seen yet, which the heartbeat
-// reads as "not fresh" so the first beats still fire — a guest that never
-// presents must not produce a dead window.
 static std::atomic<int64_t> g_lastGuestPresentNs{0};
 
-// F-902 STALL-WATCHDOG (temporary state, kept cheap): the DRAW_CAPTURED
-// handler stamps the captured draw's ordinal + NowNs() every draw; the
-// heartbeat thread (already awake every 33 ms) reports when the consumer has
-// not advanced for > 10 s while work is pending. Distinguishes STUCK
-// (seq frozen, depth high) from IDLE (seq frozen, depth 0) and SLOW
-// (seq advances). Seq 0 = no draw consumed yet.
 static std::atomic<uint32_t> g_consumerDrawSeq{0};
 static std::atomic<int64_t> g_consumerDrawNs{0};
-// F-902b: phase stamp. Each handler phase stores a static string here (no
-// log volume); the watchdog prints it, naming the exact phase the stuck
-// draw died in. Static strings only -- never a pointer into a draw.
+
 static std::atomic<const char*> g_consumerStage{"-"};
 
-// F-902b helper: stamp + optional log (log only when verbose!=0 to keep the
-// hot path quiet; the watchdog is what reports).
-// TEMP-PERF: every stage stamp also charges the time since the previous stamp on the
-// calling thread to lock-free atomic stage buckets and logs totals every 1000 draw-top stamps.
-std::string TempDcTimersRow();  // d3d12_backend.cpp
-std::string TempEnvMemoRow();   // below: envelope-memo A/B arm + hits/misses for TEMP-PERF-STAGES
-// Swarm p2-edit: legal-glyph draw counter (defined in hooks/wave3_guards.cpp).
+std::string TempDcTimersRow();
+std::string TempDcFrameRow(bool slow);
+std::string TempEnvMemoRow();
+
 extern "C" void mcla_legals_probe(uint64_t vsHash, uint64_t psHash, uint64_t drawCount);
 namespace {
-constexpr size_t kPerfStageCount = 29;
+constexpr size_t kPerfStageCount = 41;
 constexpr const char* kPerfStageNames[kPerfStageCount] = {
     "-", "idle-wait", "other-cmd", "draw-top", "tex-loop",
     "vb-fill", "constbank", "layout", "translate-vs", "derive-pso",
     "drawcall", "stage1-end", "stage2", "stage3",
     "tex-cache", "tex-hash", "tex-untile", "vb-check", "cb-hash", "cb-post", "tex-done",
     "pr-harvest", "pr-flush", "pr-read", "pr-census", "pr-blit", "pr-tail",
-    "a-barrier",  // MCLA_RENDER_2STAGE prep thread waiting for the record thread to run a non-draw
-    "other"
+    "a-barrier", "tex-read", "tex-decode", "tex-linear-hash",
+    "tex-cache-wait", "tex-cache-evict", "tex-cache-publish",
+    "record-head-wait", "record-draw-wait", "prep-slot-wait", "prep-command-wait", "prep-barrier-wait",
+    "tex-endian", "other"
 };
 inline int PerfStageIndex(const char* s) {
     if (!s) return 0;
@@ -134,31 +103,39 @@ inline int PerfStageIndex(const char* s) {
     }
     return static_cast<int>(kPerfStageCount - 1u);
 }
-// [bank]: 0 = render (record) thread, 1 = MCLA_RENDER_2STAGE prep thread (printed as prepA[...]).
+
 std::atomic<int64_t> s_perfStageNs[2][kPerfStageCount]{};
 std::atomic<uint32_t> s_perfStageCalls[2][kPerfStageCount]{};
 thread_local int tl_perfBank = 0;
-std::atomic<int64_t> s_perfFrameNs[kPerfStageCount]{};  // since the last present (PERF-SLOW-FRAME)
+std::atomic<int64_t> s_perfFrameNs[2][kPerfStageCount]{};
 std::atomic<uint32_t> s_perfDraws{0};
 std::atomic<uint32_t> s_perfFrameDraws{0};
 std::atomic<int64_t> s_perfWinStart{0};
 thread_local int tl_perfLastIdx = -1;
 thread_local int64_t tl_perfLastNs = 0;
-// PERF-STAGES xlate: shader-translation cache misses (TranslateShaderPinned), any thread (MT stage 1).
+
 std::atomic<uint32_t> s_perfXlMiss[2]{};
 std::atomic<int64_t> s_perfXlNs[2]{}, s_perfXlMaxNs[2]{};
 std::atomic<int64_t> s_perfOcNs[16]{};
 std::atomic<uint32_t> s_perfOcN[16]{};
-}  // namespace
+}
 
 static int64_t PerfNowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
+static bool TraceRoadTextureWaits() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("MCLA_TRACE_SLOW_TEXTURES");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled && MclaGameplaySeen();
+}
+
 static void PerfCharge(int idx, int64_t ns) {
     s_perfStageNs[tl_perfBank][idx].fetch_add(ns, std::memory_order_relaxed);
-    s_perfFrameNs[idx].fetch_add(ns, std::memory_order_relaxed);
+    s_perfFrameNs[tl_perfBank][idx].fetch_add(ns, std::memory_order_relaxed);
 }
 
 static void TempPerfStagePause() {
@@ -185,16 +162,16 @@ static void TempPerfStage(const char* s) {
     if (idx != tl_perfLastIdx) s_perfStageCalls[tl_perfBank][idx].fetch_add(1, std::memory_order_relaxed);
     tl_perfLastIdx = idx;
     tl_perfLastNs = now;
-    if (idx == 3) {  // "draw-top"
+    if (idx == 3) {
         int64_t expectedZero = 0;
         (void)s_perfWinStart.compare_exchange_strong(expectedZero, now, std::memory_order_relaxed);
         const uint32_t d = s_perfDraws.fetch_add(1, std::memory_order_relaxed) + 1u;
         s_perfFrameDraws.fetch_add(1, std::memory_order_relaxed);
         const int64_t winStart = s_perfWinStart.load(std::memory_order_relaxed);
-        if (now - winStart >= 2000000000LL) {  // one row per ~2 s of draws
+        if (now - winStart >= 2000000000LL) {
             s_perfWinStart.store(now, std::memory_order_relaxed);
             s_perfDraws.store(0, std::memory_order_relaxed);
-            // stage=totalMs/calls/avgUs; calls = entries into the stage.
+
             std::string row;
             for (int bank = 0; bank < 2; ++bank) {
                 std::string part;
@@ -235,81 +212,90 @@ static void TempPerfStage(const char* s) {
     }
 }
 
-// PERF-FRAMES: present-to-present histogram, called by D3D12Backend right after Present
-// (MCLA_PERF_STAGES=1 / MCLA_TEMP_PERF_STAGES=1 only). Frames >100 ms get a PERF-SLOW-FRAME
-// row naming the render-thread stage that owned most of that frame.
-void PerfOnPresent() {
+void PerfOnPresent(int64_t executeUs, int64_t presentUs) {
     static int64_t s_last = 0, s_winStart = 0;
     static std::vector<float> s_ms;
     const int64_t now = PerfNowNs();
-    // Close the open stage interval so this frame's buckets are complete (tl_* is only set on the render thread).
+
     if (tl_perfLastIdx >= 0 && tl_perfLastNs != 0) {
         PerfCharge(tl_perfLastIdx, now - tl_perfLastNs);
         tl_perfLastNs = now;
     }
-    int64_t fr[kPerfStageCount];
-    for (size_t i = 0; i < kPerfStageCount; ++i) fr[i] = s_perfFrameNs[i].exchange(0, std::memory_order_relaxed);
+    int64_t frameStages[2][kPerfStageCount];
+    for (size_t bank = 0; bank < 2; ++bank) {
+        for (size_t i = 0; i < kPerfStageCount; ++i) {
+            frameStages[bank][i] = s_perfFrameNs[bank][i].exchange(0, std::memory_order_relaxed);
+        }
+    }
     const uint32_t frDraws = s_perfFrameDraws.exchange(0, std::memory_order_relaxed);
-    if (s_last == 0) { s_last = s_winStart = now; return; }
+    if (s_last == 0) { s_last = s_winStart = now; TempDcFrameRow(false); return; }
     const float ms = static_cast<float>(now - s_last) * 1e-6f;
     s_last = now;
     s_ms.push_back(ms);
-    if (ms > 100.0f) {
+    static const float s_slowMs = [] { const char* e = std::getenv("MCLA_PERF_SLOW_MS"); return e && *e ? static_cast<float>(std::atof(e)) : 100.0f; }();
+    const auto drawCpu = TempDcFrameRow(ms > s_slowMs);
+    if (ms > s_slowMs) {
+        int64_t fr[kPerfStageCount];
+        size_t recordTop = 0, prepTop = 0;
         size_t top = 0;
-        for (size_t i = 1; i < kPerfStageCount; ++i) if (fr[i] > fr[top]) top = i;
-        MCLA_LOG_ERROR("PERF-SLOW-FRAME ms={:.1f} draws={} dominant={} {}ms (idle-wait={}ms derive-pso={}ms translate-vs={}ms tex-loop={}ms drawcall={}ms) {}",
+        for (size_t i = 0; i < kPerfStageCount; ++i) {
+            fr[i] = frameStages[0][i] + frameStages[1][i];
+            if (fr[i] > fr[top]) top = i;
+            if (frameStages[0][i] > frameStages[0][recordTop]) recordTop = i;
+            if (frameStages[1][i] > frameStages[1][prepTop]) prepTop = i;
+        }
+        MCLA_LOG_ERROR("PERF-SLOW-FRAME ms={:.1f} draws={} dominant={} {}ms (idle-wait={}ms derive-pso={}ms translate-vs={}ms tex-loop={}ms drawcall={}ms) record[dominant={} {}us headWait={}us drawWait={}us] prep[dominant={} {}us barrierWait={}us texRead={}us texDecode={}us texEndian={}us] {}{} submit[executeUs={} presentUs={}]",
                        ms, frDraws, kPerfStageNames[top], fr[top] / 1000000, fr[1] / 1000000, fr[9] / 1000000,
-                       fr[8] / 1000000, fr[4] / 1000000, fr[10] / 1000000, mcla::renderer::PerfPsoRow());
+                       fr[8] / 1000000, fr[4] / 1000000, fr[10] / 1000000,
+                       kPerfStageNames[recordTop], frameStages[0][recordTop] / 1000,
+                       frameStages[0][34] / 1000, frameStages[0][35] / 1000,
+                       kPerfStageNames[prepTop], frameStages[1][prepTop] / 1000,
+                       frameStages[1][38] / 1000, frameStages[1][28] / 1000, frameStages[1][29] / 1000, frameStages[1][39] / 1000,
+                       mcla::renderer::PerfPsoRow(), drawCpu, executeUs, presentUs);
     }
     if (now - s_winStart < 2000000000LL) return;
     std::sort(s_ms.begin(), s_ms.end());
     const size_t n = s_ms.size();
     auto pct = [&](double p) { return s_ms[std::min(n - 1, static_cast<size_t>(p * static_cast<double>(n - 1) + 0.5))]; };
     const size_t gt33 = static_cast<size_t>(s_ms.end() - std::upper_bound(s_ms.begin(), s_ms.end(), 33.0f));
+    const size_t gt50 = static_cast<size_t>(s_ms.end() - std::upper_bound(s_ms.begin(), s_ms.end(), 50.0f));
     const size_t gt100 = static_cast<size_t>(s_ms.end() - std::upper_bound(s_ms.begin(), s_ms.end(), 100.0f));
-    MCLA_LOG_ERROR("PERF-FRAMES win={}ms frames={} fps={:.1f} p50={:.1f}ms p90={:.1f}ms p99={:.1f}ms max={:.1f}ms gt33={} gt100={}",
+    MCLA_LOG_ERROR("PERF-FRAMES win={}ms frames={} fps={:.1f} p50={:.1f}ms p90={:.1f}ms p99={:.1f}ms max={:.1f}ms gt33={} gt100={} p95={:.1f}ms gt50={}",
                    (now - s_winStart) / 1000000, n, n * 1e9 / static_cast<double>(now - s_winStart),
-                   pct(0.50), pct(0.90), pct(0.99), s_ms.back(), gt33, gt100);
+                   pct(0.50), pct(0.90), pct(0.99), s_ms.back(), gt33, gt100, pct(0.95), gt50);
     s_ms.clear();
     s_winStart = now;
 }
-// The per-stage timer costs a clock read + map lookup per stamp (~10 per draw); opt-in with MCLA_TEMP_PERF_STAGES=1.
+
 static const bool g_tempPerfStages = [] {
     const char* e = std::getenv("MCLA_TEMP_PERF_STAGES");
     const char* p = std::getenv("MCLA_PERF_STAGES");
     return (e && e[0] == '1') || (p && p[0] == '1');
 }();
-// PERF A/B gates (opt-in until a boot proves them): HLSL hash cached with the translation,
-// translation-cache hits referenced instead of copied.
-static const bool g_psoHlslHash = [] { const char* e = std::getenv("MCLA_PSO_HLSLHASH"); return !(e && e[0] == '0');  /* default ON since tB 2026-11-13 (0 errors, +23% draws/s) */ }();
-static const bool g_psoRefCache = [] { const char* e = std::getenv("MCLA_PSO_REFCACHE"); return !(e && e[0] == '0');  /* default ON since tB 2026-11-13 (0 errors, +23% draws/s) */ }();
-// P5 (problem #5, fullscreen 2K FPS CPU-bound ~14us/draw): EnvelopeKeyHash walks the
-// whole envelope on every draw, but those bytes are immutable inside a VpEnt of the
-// parsed-VS cache and the same VS/PS pair repeats for thousands of draws. Store the
-// hash WITH the exact bytes it was computed from (in the VpEnt), key the reuse on
-// (program shared_ptr identity, cache generation), and recheck both at consume time.
-// This is provably safe: a cleared/rebuilt cache can recycle a heap address, but the
-// hash dies with the entry and a mismatched (ptr,gen) is a MISS (recompute), never a
-// stale hit. Default ON; MCLA_NO_ENV_MEMO=1 restores the per-draw hash for A/B.
+
+static const bool g_psoHlslHash = [] { const char* e = std::getenv("MCLA_PSO_HLSLHASH"); return !(e && e[0] == '0');   }();
+
 static const bool s_envMemoOn = [] { const char* e = std::getenv("MCLA_NO_ENV_MEMO"); return !(e && e[0] == '1'); }();
+static const bool g_p0BlackProbe = [] { const char* e = std::getenv("MCLA_P0_BLACK_PROBE"); return e != nullptr && e[0] == '1'; }();
 static thread_local bool t_isRenderThread = false;
 static std::atomic<uint32_t> g_stage1DrawCount{0};
 static std::atomic<uint64_t> g_wwBurstSeq{1};
-// MCLA_RENDER_2STAGE: the prep thread stores a guest PRESENT's enqNs here as soon as it sees it, so the
-// write-watch harvester starts the covering harvest while the record thread is still recording the backlog.
+
 static std::atomic<int64_t> g_wwKickNs{0};
-static std::mutex g_wwKickMu;               // wakes the harvester at once instead of its 1 ms poll
+static std::mutex g_wwKickMu;
 static std::condition_variable g_wwKickCv;
 static void KickPresentHarvest(int64_t enqNs) {
-    // max, not store: in 2-stage the prep thread may already have kicked a NEWER present than the one the
-    // record thread is presenting, and lowering the kick would stall that newer wait.
+
     int64_t cur = g_wwKickNs.load(std::memory_order_relaxed);
     while (enqNs > cur && !g_wwKickNs.compare_exchange_weak(cur, enqNs, std::memory_order_acq_rel)) {}
     { std::lock_guard<std::mutex> lk(g_wwKickMu); }
     g_wwKickCv.notify_one();
 }
 #define STALL_STAGE(s) \
-    do { if (t_isRenderThread) { if (g_tempPerfStages) TempPerfStage(s); g_consumerStage.store((s), std::memory_order_relaxed); } } while (0)
+    do { \
+        if (g_tempPerfStages && (t_isRenderThread || tl_perfBank != 0)) TempPerfStage(s); \
+        if (t_isRenderThread) g_consumerStage.store((s), std::memory_order_relaxed); \
+    } while (0)
 
 static int64_t NowNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -376,12 +362,6 @@ struct RenderThread::BurstScratch {
     std::vector<uint32_t> guestH;
     std::vector<size_t> mtRun;
     std::vector<uint8_t> mtOk;
-    struct SubBatch {
-        size_t begin = 0;
-        size_t end = 0;
-        bool useMt = false;
-    };
-    std::vector<SubBatch> subBatches;
 
     std::vector<std::thread> workers;
     std::mutex poolMutex;
@@ -499,36 +479,25 @@ bool HarvestWriteWatchForRenderThread(bool force = false, int64_t presentEnqNs =
     if (s_noWriteWatch || !mcla::kernel::g_writeWatchActive.load(std::memory_order_acquire)) {
         return false;
     }
-    // Measured (bisect_no_mt / bisect_no_ww): GetWriteWatch(WRITE_WATCH_FLAG_RESET)
-    // across the 4 GiB guest window costs ~2.4 ms per call (kernel PTE walk + TLB
-    // shootdown). Calling it per-draw (1,000x/1k draws = 2,477 ms) or per-burst
-    // (65x/1k draws = 157 ms) destroys FPS. Harvest once per PRESENT (force=true)
-    // and throttle inter-frame harvests to at most once every 8 ms.
-    // PERF: the 8 ms inter-frame harvest (~2.4 ms each, ~570 ms per 2 s on the render thread) runs on its own
-    // thread at the same cadence; epochs are atomics and the harvest takes its own mutex. Forced (PRESENT)
-    // harvests stay inline. MCLA_NO_WW_THREAD=1 = old inline throttle.
+
     static const bool s_wwThread = [] {
         const char* e = std::getenv("MCLA_NO_WW_THREAD");
         return !(e && e[0] == '1');
     }();
-    // PRESENT-WW-ASYNC: a forced (PRESENT) harvest only has to cover guest writes made before the
-    // present was enqueued (PresentCommand::enqNs). The harvester thread wakes 1 ms after a present is
-    // pushed (s_wwWantNs) and publishes the START time of each completed harvest; the render thread
-    // waits only while no completed harvest started after enqNs (usually zero: queue latency > 3 ms).
-    // MCLA_NO_PRESENT_WW_ASYNC=1 = old inline forced harvest (~2.9 ms on the render thread per present).
+
     static const bool s_presentAsync = [] {
         const char* e = std::getenv("MCLA_NO_PRESENT_WW_ASYNC");
         return !(e && e[0] == '1');
     }();
     struct Harvester {
         std::atomic<bool> stop{false};
-        std::atomic<int64_t> doneStartNs{0}; // start time of the newest completed harvest
+        std::atomic<int64_t> doneStartNs{0};
         std::mutex mu;
         std::condition_variable cv;
         std::thread t{[this] {
             int64_t lastStart = 0;
             while (!stop.load(std::memory_order_relaxed)) {
-                auto wanted = [] { return g_wwKickNs.load(std::memory_order_acquire); };  // newest present enqNs to cover
+                auto wanted = [] { return g_wwKickNs.load(std::memory_order_acquire); };
                 {
                     std::unique_lock<std::mutex> lk(g_wwKickMu);
                     g_wwKickCv.wait_for(lk, std::chrono::milliseconds(1), [&] { return wanted() > lastStart || stop.load(); });
@@ -555,8 +524,10 @@ bool HarvestWriteWatchForRenderThread(bool force = false, int64_t presentEnqNs =
                 return h.doneStartNs.load(std::memory_order_acquire) >= presentEnqNs; })) {
             return true;
         }
-        // shortcut: 50 ms without a covering harvest (harvester starved) -> fall through to inline.
+
     }
+    static std::mutex s_harvestMu;
+    std::lock_guard<std::mutex> harvestLock(s_harvestMu);
     static int64_t s_lastHarvestNs = 0;
     const int64_t nowNs = NowNs();
     if (!force && s_lastHarvestNs != 0 && (nowNs - s_lastHarvestNs) < 8000000LL) {
@@ -579,13 +550,19 @@ D3D12_GPU_VIRTUAL_ADDRESS ResolveOrPromoteR1Geo(
         std::unique_lock<std::shared_mutex> lk(s_r1GeoMutex);
         auto it = s_r1GeoTracker.find(key);
         if (it != s_r1GeoTracker.end() && !it->second.transient && it->second.gpuVa != 0 &&
-            it->second.sizeBytes == sizeBytes &&
-            (contentHash == 0ull || it->second.contentHash == contentHash) &&
-            it->second.pageCount > 0u &&
-            it->second.epochs.size() >= it->second.pageCount &&
-            (epochSnap.empty() || it->second.epochs == epochSnap) &&
-            mcla::kernel::GuestPageRangeMatchesEpochs(
-                it->second.basePage, it->second.pageCount, it->second.epochs.data())) {
+            it->second.sizeBytes == sizeBytes) {
+            const bool strictOk =
+                (contentHash == 0ull || it->second.contentHash == contentHash) &&
+                it->second.pageCount > 0u && it->second.epochs.size() >= it->second.pageCount &&
+                (epochSnap.empty() || it->second.epochs == epochSnap) &&
+                mcla::kernel::GuestPageRangeMatchesEpochs(
+                    it->second.basePage, it->second.pageCount, it->second.epochs.data());
+            if (!strictOk) {
+                static std::atomic<uint32_t> s_kept{0};
+                const uint32_t k = s_kept.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (k <= 8u || (k % 2000u) == 0u)
+                    MCLA_LOG_INFO("R1GEO-CLEANHIT-KEPT #{} key={:016X} bytes={}", k, key, sizeBytes);
+            }
             ++it->second.cleanHits;
             return it->second.gpuVa;
         }
@@ -596,8 +573,7 @@ D3D12_GPU_VIRTUAL_ADDRESS ResolveOrPromoteR1Geo(
         std::unique_lock<std::shared_mutex> lk(s_r1GeoMutex);
         auto it = s_r1GeoTracker.find(key);
         if (it == s_r1GeoTracker.end()) {
-            // Defer GPU promotion until a second draw confirms identical contentHash,
-            // so single-frame dynamic ring buffers never waste CreateCommittedResource calls.
+
             if (s_r1GeoTracker.size() < 32768u) {
                 R1GeoTrackEnt& ent = s_r1GeoTracker[key];
                 ent.basePage = basePage;
@@ -647,8 +623,10 @@ D3D12_GPU_VIRTUAL_ADDRESS ResolveOrPromoteR1Geo(
             if (it->second.gpuVa != 0) {
                 return it->second.gpuVa;
             }
-            // Fall through to promote on confirmed repeat match (seenMatches >= 2).
+
         } else {
+            const bool hadResident = it->second.gpuVa != 0;
+            it->second.gpuVa = 0;
             ++it->second.dirtyMisses;
             it->second.contentHash = contentHash;
             it->second.sizeBytes = sizeBytes;
@@ -660,25 +638,30 @@ D3D12_GPU_VIRTUAL_ADDRESS ResolveOrPromoteR1Geo(
             it->second.seenMatches = 1u;
             if (it->second.dirtyMisses >= 4u && it->second.cleanHits == 0u) {
                 it->second.transient = true;
-                it->second.gpuVa = 0;
                 it->second.seenMatches = 0u;
-                lk.unlock();
+            }
+            lk.unlock();
+            if (hadResident) {
                 backend.ReleasePersistentGeo(key);
-                return 0;
+                static StatCtr<uint32_t> s_invalidations{0};
+                const uint32_t n = s_invalidations.fetch_add(1, std::memory_order_relaxed) + 1u;
+                if (n <= 12u || (n % 1000u) == 0u) {
+                    MCLA_LOG_INFO("RESIDENT-GEO-INVALIDATE #{} kind={} key={:016X} bytes={}",
+                                  n, stride == 0u ? "index" : "vertex", key, sizeBytes);
+                }
             }
             return 0;
         }
     }
     D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0;
     std::vector<uint64_t> evictedKeys;
-    if (!backend.UploadPersistentGeo(key, contentHash, data, sizeBytes, targetState, gpuVa, &evictedKeys) ||
-        gpuVa == 0) {
-        return 0;
-    }
+    const bool uploaded = backend.UploadPersistentGeo(key, contentHash, data, sizeBytes,
+                                                      targetState, gpuVa, &evictedKeys);
     std::unique_lock<std::shared_mutex> lk(s_r1GeoMutex);
     for (uint64_t ek : evictedKeys) {
         s_r1GeoTracker.erase(ek);
     }
+    if (!uploaded || gpuVa == 0) return 0;
     R1GeoTrackEnt& ent = s_r1GeoTracker[key];
     ent.basePage = basePage;
     ent.pageCount = pageCount;
@@ -747,10 +730,10 @@ inline bool FindClearAttrOffsetBytes(const std::vector<mcla::renderer::VertexInp
 
 inline uint32_t DxgiFloatCompCount(uint32_t dxgi) {
     switch (dxgi) {
-    case 2u:  return 4u;  // R32G32B32A32_FLOAT
-    case 6u:  return 3u;  // R32G32B32_FLOAT
-    case 16u: return 2u;  // R32G32_FLOAT
-    case 41u: return 1u;  // R32_FLOAT
+    case 2u:  return 4u;
+    case 6u:  return 3u;
+    case 16u: return 2u;
+    case 41u: return 1u;
     default:  return 0u;
     }
 }
@@ -804,56 +787,18 @@ inline bool EvalClearChannel(const mcla::renderer::ClearChannelExpr& expr,
     outVal = v;
     return true;
 }
-}  // namespace
+}
 
 RenderThread g_renderThread;
 CommandQueue g_commandQueue;
 
-// ---------------------------------------------------------------------------
-// MCLA_RENDER_2STAGE: two-stage render pipeline (prep thread A -> record thread B).
-//
-// A ("render-prep") takes g_commandQueue in order with peek_next() (in place, no 10 KB copy, nothing popped)
-// and, per command, runs AdmitCommand (shed policy) and then, for DRAW_CAPTURED, the write-watch harvest +
-// PrepareDrawStage1: layout, texture-set resolve/decode/untile/memo, constant-bank build + hash, shader
-// translation, PSO key derivation + PipelineCache lookup/compile, viewport/scissor/state derivation. The
-// result lands in a slot of an SPSC ring (PreparedDraw + DrawStage1Meta + the queue pointer).
-// B (the existing render thread, owner of the device and every command list) consumes slots in order:
-// draws -> RecordPreparedDraw (R1 geometry promote, texture bind/upload, constants, PSO+state, draw,
-// accounting), non-draws -> processCommand, then pop_done() so the queue frees slots oldest-first.
-//
-// ORDER: there is one stream. Every non-draw (PRESENT, RESOLVE_GUEST, CLEAR_GUEST, QUERY_OP, RESIZE,
-// INIT_D3D12, markers) is published into the ring like a draw, so B records all earlier draws before it.
-// A non-draw whose effects stage 1 can observe (RESOLVE_GUEST, QUERY_OP, RESIZE, INIT_D3D12, unknown) makes
-// A BARRIER (wait until B has finished it) before preparing the next draw; the rest only touch B-owned
-// state and flow through without a barrier (list in PrepThreadMain). Guest PRESENT: A itself waits for the
-// forced write-watch harvest covering it, so later draws see the same epochs as in the serial path.
-//
-// Shared state touched by stage 1, and the decision per item:
-//  - texture data: stage 1 only reads guest memory into prep-owned buffers / the untile cache (its own
-//    shared_mutex); every GPU upload, the backend texture cache, descriptor heaps, SRV tables and the
-//    resolved-texture tables (m_resolved*, GetResolvedTexture) are touched only by B  -> stays on B.
-//  - write-watch: the per-draw harvest runs on A (stage 1 consumes the epochs); the forced PRESENT
-//    harvest runs on B while A is parked in the PRESENT barrier -> never concurrent.
-//  - render-scale resolve bases (XuvRsMask), occlusion-query set, width/height, presented-frame count:
-//    written only by non-draws, which A barriers on -> snapshot-by-ordering, no lock needed.
-//  - R1 geometry tracker: shared_mutex already (A reads, B promotes); a draw whose buffer B has not yet
-//    promoted just takes the copy path, as in MCLA_MT_PREP.
-//  - PipelineCache: internally locked (map/queue/inflight mutexes); A compiles/looks up, B only binds.
-//  - shader-translation / PSO / vertex-layout memo caches: stage-1-local statics or thread_local -> owned
-//    by A alone (one thread, so they stay warm, unlike MT_PREP's cold per-worker caches).
-//  - PreparedDraw desc pointers: FinalizeDescPointers points every desc buffer at the slot's own storage,
-//    so a slot is self-contained until B resets it.
-//  - live CP register reads in stage 1 (SQ_PROGRAM_CNTL, RT info, native constants by frameId) were already
-//    racing the guest producer in the serial path; A reads them earlier, i.e. closer to capture.
-//  - perf stages: per-thread banks (tl_perfBank), A prints as prepA[...] in PERF-STAGES.
-// Off-switch / opt-in: MCLA_RENDER_2STAGE (see threadMain). Needs the queue ring (MCLA_NO_QUEUE_RING unset).
-// ---------------------------------------------------------------------------
 struct RenderThread::TwoStageRing {
-    static constexpr uint64_t kSlots = 128;
+    static constexpr uint64_t kSlots = 256;
     enum Kind : uint8_t { kStop, kSkip, kDraw, kCmd };
     struct Slot {
         RenderCommand* cmd = nullptr;
         Kind kind = kStop;
+        std::atomic<uint32_t> ready{0};
         D3D12Backend::PreparedDraw prep;
         DrawStage1Meta meta;
     };
@@ -862,9 +807,31 @@ struct RenderThread::TwoStageRing {
         std::atomic<uint64_t> v{0};
         std::atomic<bool> sleeping{false};
     };
-    Seq head;  // slots published by A
-    Seq tail;  // slots finished by B
-    // Spin briefly, then sleep on the address; Publish only notifies when the waiter declared it sleeps.
+    Seq head;
+    Seq tail;
+    alignas(64) std::atomic<bool> readyWaiter{false};
+
+    static bool EarlyPublish() {
+        static const bool on = [] { const char* e = std::getenv("MCLA_NO_PREP_EARLY_PUBLISH"); return !(e && e[0] == '1'); }();
+        return on;
+    }
+    void MarkReady(Slot& s) {
+        s.ready.store(1u, std::memory_order_seq_cst);
+        if (readyWaiter.load(std::memory_order_seq_cst)) s.ready.notify_all();
+    }
+    void WaitReady(Slot& s) {
+        for (int i = 0; i < 2048; ++i) {
+            if (s.ready.load(std::memory_order_acquire) != 0u) return;
+            _mm_pause();
+        }
+        for (;;) {
+            readyWaiter.store(true, std::memory_order_seq_cst);
+            if (s.ready.load(std::memory_order_seq_cst) != 0u) break;
+            s.ready.wait(0u, std::memory_order_acquire);
+        }
+        readyWaiter.store(false, std::memory_order_relaxed);
+    }
+
     static void WaitAtLeast(Seq& s, uint64_t want) {
         for (int i = 0; i < 512; ++i) {
             if (s.v.load(std::memory_order_acquire) >= want) return;
@@ -889,6 +856,8 @@ RenderThread::RenderThread() : running_(false), shouldStop_(false) {}
 RenderThread::~RenderThread() {
     stop();
 }
+
+static void StopStreamTexLookaheadWorkers();
 
 void RenderThread::SetWindowParams(void* hwnd, uint32_t width, uint32_t height) {
     pendingHwnd_ = hwnd;
@@ -918,6 +887,8 @@ void RenderThread::stop() {
         thread_.join();
     }
 
+    StopStreamTexLookaheadWorkers();
+
     if (d3d12Initialized_) {
         backend_.GetPipelineCache().StopWorker();
         backend_.Shutdown();
@@ -928,16 +899,10 @@ void RenderThread::stop() {
     MCLA_LOG_INFO("RenderThread: stopped");
 }
 
-// Queue-depth monitoring, QUEUE-SHED logging and the consumer-side shed of sheddable commands.
-// false = drop this command. Runs on whichever thread takes commands off g_commandQueue.
 bool RenderThread::AdmitCommand(const RenderCommand& cmd) {
-    // Queue depth monitoring
+
     const size_t qDepth = g_commandQueue.size();
 
-    // F-610: the producer no longer blocks, so everything it discarded has
-    // to be visible here or a shed frame is indistinguishable from a guest
-    // that stopped drawing. Logged on change, then bounded (first 3, then
-    // every 200th change) so a long stall cannot flood the soak.
     {
         const ShedCounters shed = g_commandQueue.Shed();
         const uint64_t shedTotal = shed.depth();
@@ -956,24 +921,14 @@ bool RenderThread::AdmitCommand(const RenderCommand& cmd) {
     }
 
     if (qDepth >= kQueueDepthDrop) {
-        // Queue dangerously deep — skip non-critical commands. F-610: the
-        // list is now IsSheddable() from render_queue.h, the same six types
-        // as before PLUS the two it was missing: DRAW_MARKER and the
-        // heartbeat PRESENT. Those two are why a marker/heartbeat flood
-        // could keep a stalled queue full while the consumer was already
-        // refusing everything else. INIT, RESIZE, DRAW_CAPTURED and guest
-        // PRESENT are never dropped.
+
         if (IsSheddable(cmd)) {
             static std::atomic<uint32_t> dropCount{0};
             const uint32_t n = dropCount.fetch_add(1) + 1;
             if (n <= 5 || (n % 100) == 0)
                 MCLA_LOG_WARN("RenderThread: DROPPED cmd type={} queueDepth={} (total dropped={})",
                               static_cast<int>(cmd.type), qDepth, n);
-            // F-610: fold consumer-side drops into the same QUEUE-SHED
-            // accounting as the producer's, so one number answers "how much
-            // work did the pipeline throw away" no matter which side
-            // decided. Read-modify-write races between the two writers can
-            // lose a count, which is acceptable for a lossy tally.
+
             g_commandQueue.NoteConsumerDrop();
             return false;
         }
@@ -992,7 +947,6 @@ void RenderThread::threadMain() {
     mcla::diag::NameThisThread("render"); mcla::diag::StartDiagThreads();
     MCLA_LOG_INFO("RenderThread: entering command loop");
 
-    // TEMP-SAMPLER (MCLA_TEMP_SAMPLER=1): 1 kHz RIP sampler of this thread; top RVAs every 10 s. Resolve with tools/host_rva_resolve.py.
     std::atomic<bool> samplerStop{false};
     std::thread samplerThread;
     if (const char* e = std::getenv("MCLA_TEMP_SAMPLER"); e && e[0] == '1') {
@@ -1015,7 +969,7 @@ void RenderThread::threadMain() {
                         { std::lock_guard<std::mutex> lk(modMu); modNames[hsh] = std::string(w.begin() + (sl == std::wstring::npos ? 0 : sl + 1), w.end()); }
                         key = (0xF0000000ull << 32) | (static_cast<uint64_t>(hsh) << 24 >> 0 & 0x0FFFFFFFFF000000ull) | ((ctx.Rip - reinterpret_cast<uintptr_t>(hm)) & 0xFFFFFF);
                     }
-                    if ((key >> 60) == 0xF) {  // outside mcla.exe: also bucket the nearest return address into the exe found on the stack
+                    if ((key >> 60) == 0xF) {
                         uint64_t stk[400]; SIZE_T got = 0;
                         ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(ctx.Rsp), stk, sizeof stk, &got);
                         const uint64_t imgEnd = base + 0x3B15000ull;
@@ -1023,7 +977,7 @@ void RenderThread::threadMain() {
                             if (stk[k] > base && stk[k] < imgEnd) { ++hist[(0xEull << 60) | (stk[k] - base)]; break; }
                         }
                     }
-                    if ((key >> 60) == 0) {  // exe sample: also bucket (rip, return address at [rsp]) so memcpy/memset callers can be named offline
+                    if ((key >> 60) == 0) {
                         uint64_t stk6[6] = {}; uint64_t top = 0; SIZE_T got2 = 0;
                         ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(ctx.Rsp), stk6, sizeof stk6, &got2);
                         const uintptr_t imgEnd2 = base + 0x3B15000ull;
@@ -1056,64 +1010,22 @@ void RenderThread::threadMain() {
             d3d12Initialized_ = true;
             MCLA_LOG_INFO("RenderThread: D3D12 initialized on thread start ({}x{})",
                           pendingWidth_, pendingHeight_);
-            // F-899: the guest draws its frame as a BURST and swaps once.
-            // Batching must be enabled HERE (thread start), not in the
-            // INIT_D3D12 command case, because D3D12 is initialized on thread
-            // start and INIT_D3D12 never runs (measured: g920.log has 0
-            // "INIT_D3D12" rows and 0 "D3D12-DRAW-BATCH" rows despite the call
-            // sitting at render_thread.cpp:1286).
+
             backend_.SetBatchDrawFrames(true);
-            // Start the pipeline cache async compilation worker
+
             backend_.GetPipelineCache().StartWorker(
                 backend_.GetDevice(), backend_.GetRootSignature());
             MCLA_LOG_INFO("RenderThread: PipelineCache worker started");
             if (!burstScratch_) {
                 burstScratch_ = std::make_unique<BurstScratch>();
             }
-            // F-610: SYNTHETIC startup content, one shot, before any guest frame.
-            // REMOVAL TRIGGER: delete this block and the heartbeat below once a
-            // soak shows "PRESENT-BLIT #1 ... va=<non-zero>" — i.e. the guest's
-            // own NATIVE-PRESENT produced a real blit. Until then a synthetic
-            // frame is the only thing separating "window is alive" from "window
-            // is black because nothing works", which is the ambiguity this
-            // exists to remove. It fires once per Initialize(), so it can never
-            // paint over a guest frame — the guest-content latch in the PRESENT
-            // case below is what guarantees that.
+
             if (backend_.BeginFrame()) {
                 backend_.ClearAndPresent(0.0f, 0.0f, 0.0f, 1.0f);
                 backend_.AbandonFrame("startup-clear");
                 MCLA_LOG_INFO("RenderThread: initial clear+present (pure black)");
             }
-            // F-758: THE W6 ONE-SHOT GRADIENT IS DELETED too. It is the same
-            // synthetic image as the fallback that stood at :1733, painted once at
-            // startup, and F-609 forbids it for the same reason. It survived the
-            // first deletion precisely because it is a DIFFERENT site: its own
-            // comment said "Same removal trigger as the clear above", which was
-            // never a trigger anyone evaluated. Two synthetics existed and one
-            // deletion would have left the other painting.
-            //
-            // MEASURED in build/w713.log: `PRESENT-BLIT-SYNTH ok 1280x720
-            // (gradient)`, 1 row, and it SUCCEEDS -- so it is the one frame the
-            // user saw a gradient on before the fallback took over.
-            //
-            // WHAT REPLACES IT: nothing. The startup clear immediately above is
-            // retained -- it presents a real colour the code chose deliberately and
-            // says so in its own log line -- and after this the frame loop reports
-            // PRESENT-SURFACE-UNREADABLE rather than painting over the guest.
-            // REMOVAL TRIGGER: none.
-            // F-610: heartbeat. A heartbeat PRESENT is a clear-only frame, so
-            // firing one while the guest is already presenting real frames both
-            // halves the guest's effective framerate and spends a vsync slot on
-            // a clear. POLICY (stated, not guessed): SKIP the beat when
-            //   (a) a guest (non-heartbeat) PRESENT was consumed within the last
-            //       kHeartbeatGuestSuppressMs, or
-            //   (b) the queue is at or past kQueueDepthWarning (the consumer is
-            //       already behind; a liveness ping is not worth depth).
-            // Skipping loses nothing: the beat is idempotent, and the first beat
-            // after the window closes restores liveness within <=500 ms. The old
-            // unconditional 30 Hz version raced a guest-presenting soak and made
-            // the soak's PRESENT count measure our timer instead of the guest.
-            // REMOVAL TRIGGER: kHeartbeatIntervalMs (see the constant).
+
             heartbeat_ = std::thread([this]() {  mcla::diag::NameThisThread("render-heartbeat");
                 const auto kInterval = std::chrono::milliseconds(kHeartbeatIntervalMs);
                 const int64_t kSuppressNs =
@@ -1127,9 +1039,7 @@ void RenderThread::threadMain() {
                     const int64_t now = NowNs();
                     const int64_t lastGuest =
                         g_lastGuestPresentNs.load(std::memory_order_relaxed);
-                    // GNH-P2: native draws trickle in at guest pace (PM4's come in
-                    // CP bursts that keep depth >= kQueueDepthWarning), so a beat
-                    // would ClearAndPresent over the open batch. Native mode only.
+
                     const int64_t lastDraw =
                         g_consumerDrawNs.load(std::memory_order_relaxed);
                     const bool guestFresh =
@@ -1144,10 +1054,7 @@ void RenderThread::threadMain() {
                                           "guestFresh={} depth={}",
                                           skipped, ticks,
                                           static_cast<int>(guestFresh), depth);
-                        // F-902 STALL-WATCHDOG report (inside the already-gated
-                        // skip branch, so no new log volume): if the consumer
-                        // has not stamped a draw in > 10 s while commands are
-                        // pending, it is STUCK (not idle, not slow).
+
                         {
                             static uint64_t s_lastWatchSeq = 0;
                             static int64_t s_lastWatchNs = 0;
@@ -1179,9 +1086,7 @@ void RenderThread::threadMain() {
                         }
                         continue;
                     }
-                    // push() is non-blocking and refuses sheddable commands past
-                    // CommandQueue::kShedDepth, so a stalled backend can neither
-                    // block this thread nor grow the backlog from here.
+
                     RenderCommand cmd;
                     cmd.type = RenderCommand::PRESENT;
                     auto& p = cmd.data.emplace<PresentCommand>();
@@ -1197,9 +1102,8 @@ void RenderThread::threadMain() {
         }
     }
 
-    // MCLA_RENDER_2STAGE=1: prep thread + record thread (TwoStageRing). Needs the queue's ring storage.
     static const bool s_twoStage = [] {
-        // Default ON (2026-11-24: lean producer + 2STAGE s0x9 29.2 vs serial 26.2 fps, 14/14 runs clean). MCLA_NO_RENDER_2STAGE=1 = serial.
+
         const char* off = std::getenv("MCLA_NO_RENDER_2STAGE");
         const char* e = std::getenv("MCLA_RENDER_2STAGE");
         const bool want = !(off && off[0] == '1') && !(e && e[0] == '0');
@@ -1211,14 +1115,14 @@ void RenderThread::threadMain() {
         static const bool s_fpsOn = [] { const char* e = std::getenv("MCLA_TEMP_FPS"); return e && e[0] == '1'; }();
         static int64_t s_fpsT0 = 0, s_fpsIdle = 0, s_fpsPop0 = 0; static uint64_t s_fpsF0 = 0, s_fpsD0 = 0;
         if (s_fpsOn) s_fpsPop0 = NowNs();
-        RenderCommand* const cmdp = g_commandQueue.pop_ref();   // in place: no 10 KB copy out of the queue
+        RenderCommand* const cmdp = g_commandQueue.pop_ref();
         if (!cmdp) {
             break;
         }
-        STALL_STAGE("stage2");  // TEMP: split pop_ref wait from the loop prefix
+        STALL_STAGE("stage2");
         struct PopDone { bool on = true; void release() { if (on) { on = false; g_commandQueue.pop_done(); } } ~PopDone() { release(); } } popDone;
         RenderCommand& cmd = *cmdp;
-        if (s_fpsOn) {  // TEMP-FPS (opt-in): error-level so it prints at the default log level; idle = time blocked in pop()
+        if (s_fpsOn) {
             const int64_t now = NowNs(); s_fpsIdle += now - s_fpsPop0;
             if (s_fpsT0 == 0) s_fpsT0 = now;
             if (now - s_fpsT0 >= 2000000000LL) {
@@ -1232,11 +1136,6 @@ void RenderThread::threadMain() {
 
         if (!AdmitCommand(cmd)) continue;
 
-        // Measured (w2_perf_auto4_nomt vs w2_perf_auto4_default): single-thread
-        // in-place pop_ref() + L1-hot s_serialPrep ran 3.2x faster per 1k draws
-        // (19.0 ms vs 61.0 ms wall, 23.5 vs 22.5 steady FPS, 3.1x draw throughput)
-        // by avoiding 10 KB RenderCommand burst copies, mutex contention, and
-        // mid-frame command-list flushes. Keep MT burst prep opt-in via MCLA_MT_PREP=1.
         static const bool s_mtPrepOptIn = [] {
             const char* e = std::getenv("MCLA_MT_PREP");
             const char* off = std::getenv("MCLA_NO_MT_PREP");
@@ -1249,7 +1148,7 @@ void RenderThread::threadMain() {
             }
             burstScratch_->cmds.clear();
             burstScratch_->cmds.push_back(std::move(cmd));
-            popDone.release();   // front must be the NEXT command before the burst drains
+            popDone.release();
             g_commandQueue.pop_draw_burst(burstScratch_->cmds, 256);
             ExecuteDrawBurst(burstScratch_->cmds);
             continue;
@@ -1257,8 +1156,7 @@ void RenderThread::threadMain() {
 
         if (cmd.type != RenderCommand::DRAW_CAPTURED) {
             STALL_STAGE("other-cmd");
-            // CMDCOUNT (gated, log-only): census of non-draw commands to find what
-            // dominates the 7.3ms/1k-draw "other-cmd" stage.
+
             static const bool s_cmdCount = [] { const char* e = std::getenv("MCLA_CMDCOUNT"); return e && e[0] == '1'; }();
             if (s_cmdCount) {
                 static std::atomic<uint64_t> cc[16] = {};
@@ -1268,7 +1166,7 @@ void RenderThread::threadMain() {
             }
         }
         if (g_tempPerfStages && cmd.type != RenderCommand::DRAW_CAPTURED) {
-            // PERF-STAGES ocT: other-cmd wall time per command type (which non-draw costs ~100 us).
+
             const unsigned ty = unsigned(cmd.type) & 15u;
             const int64_t t0 = PerfNowNs();
             processCommand(cmd);
@@ -1290,76 +1188,10 @@ void RenderThread::threadMain() {
     MCLA_LOG_INFO("RenderThread: exiting command loop");
 }
 
-// ---------------------------------------------------------------------------
-// Shader container reader: reads a Xenos .fxc container from guest memory.
-// Returns the raw container bytes. Returns empty on failure.
-// ---------------------------------------------------------------------------
-static std::vector<uint8_t> ReadShaderContainer(mcla::kernel::GuestMemoryHeap& mem,
-                                                 uint32_t guestAddr) {
-    if (guestAddr == 0) return {};
-
-    uint32_t header[9] = {};
-    if (!mem.IsValid(guestAddr, 36) ||
-        !mem.ReadBytes(guestAddr, header, 36)) {
-        return {};
-    }
-
-    // Validate container header: flags field must have (flags & 0xFFFFFF00) == 0x102A1100
-    const uint32_t flags = mcla::renderer::AssembleBE32(
-        reinterpret_cast<const uint8_t*>(header));
-    if ((flags & 0xFFFFFF00) != 0x102A1100) {
-        return {};
-    }
-
-    const uint32_t vsize = mcla::renderer::AssembleBE32(
-        reinterpret_cast<const uint8_t*>(&header[1]));
-    const uint32_t psize = mcla::renderer::AssembleBE32(
-        reinterpret_cast<const uint8_t*>(header + 2));
-    if (vsize + psize < vsize || vsize + psize < psize) {
-        return {};
-    }
-
-    const uint32_t totalSize = 36 + vsize + psize;  // header(36) + virtual + physical
-    std::vector<uint8_t> container(totalSize);
-    // Copy the already-read header
-    std::memcpy(container.data(), header, 36);
-    // Read the rest
-    if (!mem.ReadBytes(guestAddr + 36, container.data() + 36, totalSize - 36)) {
-        return {};
-    }
-
-    return container;
-}
-
-// ---------------------------------------------------------------------------
-// PSO lookup stats
-// ---------------------------------------------------------------------------
 static std::atomic<uint32_t> s_psoCacheHits{0};
 static std::atomic<uint32_t> s_psoCacheMisses{0};
 static StatCtr<uint32_t> s_psoTranslateFailures{0};
 
-// ---------------------------------------------------------------------------
-// F-611: Xenos index-stream transcode.
-//
-// A PM4 index buffer is a big-endian guest byte stream that the hardware
-// reorders per VGT_DMA_SIZE.swap_mode (registers.h:301-309, xenos::Endian at
-// xenos.h:193-198), and D3D12 accepts only R16_UINT / R32_UINT. So the bytes
-// come out of the checked ReadBytes helper and are assembled BY HAND, element
-// by element, in the order the swap mode dictates. There is deliberately no
-// reinterpret_cast over guest memory and no assumption about host endianness:
-// the only byte order in this function is the one spelled out in b0..b3, and it
-// is big-endian because the guest is.
-//
-// An unhandled swap mode is a refusal, never a guess - a coin flip on byte
-// order is a silently wrong draw, which is the failure mode this whole file is
-// being rebuilt to avoid.
-//
-// Buffers are reused across draws: the render thread is the only writer and the
-// draw path must not allocate per frame.
-// ---------------------------------------------------------------------------
-// Hot-path helpers (render-thread perf): 8-lane FNV-style content hash (one dependent multiply chain per
-// lane instead of one for the whole texture) and SSE2 vertex byte swaps. Hash VALUES differ from the old
-// single-chain FNV; they are only ever compared with other values from this function, so nothing else cares.
 static inline uint64_t HashBlock8(uint64_t seed, const uint8_t* d, size_t n) {
     constexpr uint64_t P = 0x100000001b3ull;
     uint64_t h[8];
@@ -1376,18 +1208,11 @@ static inline uint64_t HashBlock8(uint64_t seed, const uint8_t* d, size_t n) {
     for (; i < n; ++i) r = (r ^ d[i]) * P;
     return r;
 }
-// Same hash over LIVE guest memory (no staging copy); a faulting page reports failure instead of crashing.
-// Pedestrians/drivers/player car draw RGB-only (mask 7, blend off) and leave scene alpha untouched; the host scene RT is
-// never colour-cleared in gameplay, so that alpha is 0 and post pass 5F7073CB... darkens those pixels to black. Measured
-// 2026-11-17 (reg_a1/oa1b: alpha forced to 1 -> pedestrians correctly coloured, minimap/glass unchanged). These draws
-// write alpha = 1. MITIGATION: on hardware the EDRAM alpha under them holds earlier writes we do not model.
-// MCLA_NO_OPAQUE_ALPHA1=1 restores the old behaviour.
+
 static bool OpaqueAlpha1On() { static const bool on = [] { const char* e = std::getenv("MCLA_NO_OPAQUE_ALPHA1"); return !(e && e[0] == '1'); }(); return on; }
-// CHARBLEND (log-only): dedup census of colour-writing draws' blend states, to name the
-// in-engine cutscene character draws instead of guessing their mask/blend configuration.
+
 static const bool s_charBlend = [] { const char* e = std::getenv("MCLA_CHARBLEND"); return e && e[0] == '1'; }();
-// CHARPROBE (log-only, gated): name the skinned 3D draws in the in-engine cutscene so the
-// torn-face draw can be identified by its VS/PS hashes instead of guessed.
+
 static const bool s_charProbe = [] { const char* e = std::getenv("MCLA_CHARPROBE"); return e && e[0] == '1'; }();
 static bool CharProbeSkinned(const std::string& hlsl) {
     int n = 0;
@@ -1401,7 +1226,723 @@ static bool HashGuestRangeSeh(uint64_t seed, const uint8_t* p, size_t n, uint64_
     __try { *out = HashBlock8(seed, p, n); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
-// In-place endian swaps over whole dwords (mode 1 = swap bytes in each halfword, 2 = swap halfwords, 3 = both = bswap32).
+
+struct StreamTexLookaheadId {
+    uint8_t ukey[32] = {};
+    uint32_t poolVa = 0;
+    uint32_t mipVa = 0;
+    uint32_t tiledSize = 0;
+    uint32_t storedPitch = 0;
+    uint32_t storedRows = 0;
+    uint32_t inputPitch = 0;
+    uint32_t inputHeight = 0;
+    uint32_t blocksX = 0;
+    uint32_t blocksY = 0;
+    uint32_t bpb = 0;
+    uint32_t xenosFormat = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t pitchTexels = 0;
+    uint32_t endianness = 0;
+    uint32_t depthOrArraySize = 0;
+    uint32_t depth = 0;
+    uint32_t mipMinLevel = 0;
+    uint32_t mipMaxLevel = 0;
+    uint32_t baseAddress = 0;
+    uint32_t mipAddress = 0;
+    uint32_t descriptorIndex = 0;
+    uint32_t dimension = 0;
+    uint32_t planMode = 0;
+    uint32_t planBlockWidth = 0;
+    uint32_t planBlockHeight = 0;
+    uint32_t planTexelBytes = 0;
+    uint32_t planBlockBytes = 0;
+    uint32_t planPackedOffsetX = 0;
+    uint32_t planPackedOffsetY = 0;
+    uint32_t planBlocksX = 0;
+    uint32_t planBlocksY = 0;
+    uint32_t planArraySize = 0;
+    uint32_t planMipCount = 0;
+    uint32_t planLinearBytes = 0;
+    uint8_t tiled = 0;
+    uint8_t packedMips = 0;
+    uint8_t stacked = 0;
+    uint8_t hasBase = 0;
+    uint8_t planBlockCompressed = 0;
+    uint8_t planNeedsByteSwap = 0;
+    uint8_t planResolvable = 0;
+    uint8_t reserved = 0;
+
+    bool SameAs(const StreamTexLookaheadId& o) const {
+        return std::memcmp(ukey, o.ukey, 32) == 0 &&
+               poolVa == o.poolVa && mipVa == o.mipVa && tiledSize == o.tiledSize &&
+               storedPitch == o.storedPitch && storedRows == o.storedRows &&
+               inputPitch == o.inputPitch && inputHeight == o.inputHeight &&
+               blocksX == o.blocksX && blocksY == o.blocksY && bpb == o.bpb &&
+               xenosFormat == o.xenosFormat && width == o.width && height == o.height &&
+               pitchTexels == o.pitchTexels && endianness == o.endianness &&
+               depthOrArraySize == o.depthOrArraySize && depth == o.depth &&
+               mipMinLevel == o.mipMinLevel && mipMaxLevel == o.mipMaxLevel &&
+               baseAddress == o.baseAddress && mipAddress == o.mipAddress &&
+               descriptorIndex == o.descriptorIndex && dimension == o.dimension &&
+               planMode == o.planMode && planBlockWidth == o.planBlockWidth &&
+               planBlockHeight == o.planBlockHeight && planTexelBytes == o.planTexelBytes &&
+               planBlockBytes == o.planBlockBytes &&
+               planPackedOffsetX == o.planPackedOffsetX &&
+               planPackedOffsetY == o.planPackedOffsetY &&
+               planBlocksX == o.planBlocksX && planBlocksY == o.planBlocksY &&
+               planArraySize == o.planArraySize && planMipCount == o.planMipCount &&
+               planLinearBytes == o.planLinearBytes &&
+               tiled == o.tiled && packedMips == o.packedMips && stacked == o.stacked &&
+               hasBase == o.hasBase && planBlockCompressed == o.planBlockCompressed &&
+               planNeedsByteSwap == o.planNeedsByteSwap &&
+               planResolvable == o.planResolvable;
+    }
+};
+
+static uint64_t StreamTexLookaheadKeyHash(const uint8_t* k) {
+    uint64_t w[4];
+    std::memcpy(w, k, 32);
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (uint64_t x : w) {
+        h = (h ^ x) * 0x100000001b3ull;
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+static bool StreamTexLookaheadDecode(const StreamTexLookaheadId& id, const uint8_t* tiled,
+                                     size_t tiledBytes, std::vector<uint8_t>* lin,
+                                     uint64_t* outSourceHash, uint64_t* outLinearHash) {
+    if (!tiled || !lin || tiledBytes < id.tiledSize || id.tiledSize == 0u) return false;
+    if (id.planLinearBytes == 0u) return false;
+    lin->assign(id.planLinearBytes, 0u);
+    TextureUntileInfo info{};
+    info.format = GetTextureFormatInfo(id.xenosFormat);
+    if (!info.format) return false;
+    info.offsetX = id.planPackedOffsetX;
+    info.offsetY = id.planPackedOffsetY;
+    info.width = id.planBlocksX;
+    info.height = id.planBlocksY;
+    info.inputPitch = id.inputPitch;
+    info.inputHeight = id.inputHeight;
+    info.outputPitch = id.planBlocksX;
+    info.srcBytes = id.tiledSize;
+    info.dstBytes = id.planLinearBytes;
+    info.compactOutput = true;
+    TextureUntileRefusal refusal = TextureUntileRefusal::None;
+    UntileTexture2D(tiled, lin->data(), info, &refusal);
+    if (refusal != TextureUntileRefusal::None) return false;
+    if (!ConvertTextureEndianness(id.endianness, lin->data(), id.planLinearBytes,
+                                  id.planTexelBytes)) {
+        return false;
+    }
+    if (outSourceHash)
+        *outSourceHash = HashBlock8(0xcbf29ce484222325ull, tiled, id.tiledSize);
+    if (outLinearHash)
+        *outLinearHash = HashBlock8(0xcbf29ce484222325ull, lin->data(), lin->size());
+    return true;
+}
+
+struct StreamTexLookaheadJob {
+    enum : uint32_t { kQueued = 0, kRunning = 1, kDone = 2, kCancelled = 3, kFailed = 4 };
+    std::atomic<uint32_t> state{kQueued};
+    StreamTexLookaheadId id;
+    std::vector<uint8_t> snap;
+    std::shared_ptr<std::vector<uint8_t>> lin;
+    std::vector<uint32_t> pageEpochs;
+    uint64_t sourceHash = 0;
+    uint64_t linearHash = 0;
+    uint64_t heldBytes = 0;
+    uint64_t gen = 0;
+    uint64_t offerSeq = 0;
+    int64_t offerFrame = 0;
+    uint64_t runNs = 0;
+    uint32_t basePage = 0;
+    uint32_t pageCount = 0;
+    bool wwSnapshot = false;
+    bool untileRefused = false;
+};
+
+class StreamTexLookaheadPool {
+public:
+    enum : uint32_t { kNone = 0, kReady = 1, kLate = 2, kRejected = 3 };
+    struct TakeResult {
+        std::shared_ptr<std::vector<uint8_t>> lin;
+        uint64_t linearHash = 0;
+        uint64_t sourceHash = 0;
+        uint32_t state = kNone;
+        const char* why = "none";
+    };
+
+    StreamTexLookaheadPool() {
+        on_ = [] {
+            const char* e = std::getenv("MCLA_STREAM_TEX_LOOKAHEAD");
+            return e && e[0] == '1';
+        }();
+        maxJobs_ = [] {
+            const char* e = std::getenv("MCLA_STREAM_TEX_LOOKAHEAD_MAX_JOBS");
+            const unsigned long v = e ? std::strtoul(e, nullptr, 10) : 0ul;
+            if (v == 0ul) return 24u;
+            return static_cast<uint32_t>(v > 64ul ? 64ul : v);
+        }();
+        maxBytes_ = [] {
+            const char* e = std::getenv("MCLA_STREAM_TEX_LOOKAHEAD_MAX_BYTES");
+            const unsigned long long v = e ? std::strtoull(e, nullptr, 10) : 0ull;
+            return v ? v : (96ull << 20);
+        }();
+        maxJobBytes_ = [] {
+            const char* e = std::getenv("MCLA_STREAM_TEX_LOOKAHEAD_MAX_JOB_BYTES");
+            const unsigned long long v = e ? std::strtoull(e, nullptr, 10) : 0ull;
+            return v ? v : (24ull << 20);
+        }();
+        threadCount_ = [] {
+            const char* e = std::getenv("MCLA_STREAM_TEX_LOOKAHEAD_THREADS");
+            const unsigned long v = e ? std::strtoul(e, nullptr, 10) : 0ul;
+            if (v == 0ul) return 2u;
+            return static_cast<uint32_t>(v > 4ul ? 4ul : v);
+        }();
+        sampleLimit_ = [] {
+            const char* e = std::getenv("MCLA_STREAM_TEX_LOOKAHEAD_SAMPLE");
+            const unsigned long v = e ? std::strtoul(e, nullptr, 10) : 0ul;
+            return static_cast<uint32_t>(v ? (v > 256ul ? 256ul : v) : 0ul);
+        }();
+    }
+
+    ~StreamTexLookaheadPool() { Stop(false); }
+
+    bool On() const { return on_; }
+    uint32_t SampleLimit() const { return sampleLimit_; }
+    uint64_t Generation() const { return gen_.load(std::memory_order_acquire); }
+
+    bool Fits(uint64_t bytes) {
+        if (!on_) return false;
+        if (bytes == 0ull || bytes > maxJobBytes_) {
+            refusedSize_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        if (jobs_.size() >= maxJobs_ || heldBytes_ + runningBytes_ + bytes > maxBytes_) {
+            refusedBudget_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        return true;
+    }
+
+    bool Submit(const std::shared_ptr<StreamTexLookaheadJob>& job) {
+        if (!on_ || !job) return false;
+        EnsureStarted();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_ || workers_.empty()) {
+                refusedNoWorker_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            for (const auto& j : jobs_) {
+                if (j->gen == gen_.load(std::memory_order_relaxed) &&
+                    std::memcmp(j->id.ukey, job->id.ukey, 32) == 0) {
+                    refusedDup_.fetch_add(1, std::memory_order_relaxed);
+                    return false;
+                }
+            }
+            if (jobs_.size() >= maxJobs_ || heldBytes_ + runningBytes_ + job->heldBytes > maxBytes_) {
+                refusedBudget_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+            job->gen = gen_.load(std::memory_order_relaxed);
+            jobs_.push_back(job);
+            queue_.push_back(job);
+            heldBytes_ += job->heldBytes;
+            const uint64_t peak = peakHeldBytes_.load(std::memory_order_relaxed);
+            if (heldBytes_ > peak) peakHeldBytes_.store(heldBytes_, std::memory_order_relaxed);
+            bytesOffered_.fetch_add(job->heldBytes, std::memory_order_relaxed);
+        }
+        cv_.notify_one();
+        const uint64_t n = offered_.fetch_add(1, std::memory_order_relaxed) + 1ull;
+        if ((n % 128ull) == 0ull) MaybeLogCensus(false);
+        return true;
+    }
+
+    TakeResult Take(const StreamTexLookaheadId& id, uint64_t liveSourceHash, bool wwNow) {
+        TakeResult r;
+        std::shared_ptr<StreamTexLookaheadJob> taken;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            const uint64_t g = gen_.load(std::memory_order_relaxed);
+            size_t match = jobs_.size();
+            for (size_t i = 0; i < jobs_.size(); ++i) {
+                if (jobs_[i]->gen == g &&
+                    std::memcmp(jobs_[i]->id.ukey, id.ukey, 32) == 0) {
+                    match = i;
+                    break;
+                }
+            }
+            if (match == jobs_.size()) {
+                r.why = "absent";
+                return r;
+            }
+            const std::shared_ptr<StreamTexLookaheadJob> job = jobs_[match];
+            const uint32_t st = job->state.load(std::memory_order_acquire);
+            if (st == StreamTexLookaheadJob::kQueued || st == StreamTexLookaheadJob::kRunning) {
+                late_.fetch_add(1, std::memory_order_relaxed);
+                r.state = kLate;
+                r.why = "pending";
+                return r;
+            }
+            if (st != StreamTexLookaheadJob::kDone || !job->lin) {
+                failed_.fetch_add(1, std::memory_order_relaxed);
+                const bool untileFail = job->untileRefused;
+                RemoveLocked(match);
+                r.state = kRejected;
+                r.why = untileFail ? "untile" : "failed";
+                return r;
+            }
+            if (!job->id.SameAs(id)) {
+                RemoveLocked(match);
+                invalidId_.fetch_add(1, std::memory_order_relaxed);
+                r.state = kRejected;
+                r.why = "identity";
+                return r;
+            }
+            if (job->sourceHash != liveSourceHash) {
+                RemoveLocked(match);
+                invalidHash_.fetch_add(1, std::memory_order_relaxed);
+                r.state = kRejected;
+                r.why = "hash";
+                return r;
+            }
+            if (job->wwSnapshot && wwNow && job->pageCount > 0u &&
+                !mcla::kernel::GuestPageRangeMatchesEpochs(job->basePage, job->pageCount,
+                                                           job->pageEpochs.data())) {
+                RemoveLocked(match);
+                invalidPage_.fetch_add(1, std::memory_order_relaxed);
+                r.state = kRejected;
+                r.why = "pages";
+                return r;
+            }
+            taken = job;
+            RemoveLocked(match);
+            ready_.fetch_add(1, std::memory_order_relaxed);
+            bytesServed_.fetch_add(job->id.planLinearBytes, std::memory_order_relaxed);
+            r.lin = job->lin;
+            r.linearHash = job->linearHash;
+            r.sourceHash = job->sourceHash;
+            r.state = kReady;
+            r.why = "ready";
+        }
+        if (taken && !SampleReady(*taken, id)) {
+            r.lin.reset();
+            r.state = kRejected;
+            r.why = "sample";
+            return r;
+        }
+        if (taken) NoteProduced(id.ukey);
+        return r;
+    }
+
+    void EndSegment() {
+        if (!on_) return;
+        uint64_t retired = 0;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            gen_.fetch_add(1, std::memory_order_acq_rel);
+            retired = jobs_.size();
+            queue_.clear();
+            jobs_.clear();
+            heldBytes_ = 0;
+        }
+        droppedEnd_.fetch_add(retired, std::memory_order_relaxed);
+        MaybeLogCensus(false);
+    }
+
+    bool SeenPrefix(const uint8_t* prefix28) {
+        if (!on_) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        const uint64_t g = gen_.load(std::memory_order_relaxed);
+        for (const auto& j : jobs_) {
+            if (j->gen == g && std::memcmp(j->id.ukey, prefix28, 28) == 0) return true;
+        }
+        uint8_t probe[32] = {};
+        std::memcpy(probe, prefix28, 28);
+        return produced_.count(StreamTexLookaheadKeyHash(probe)) != 0u;
+    }
+
+    void Stop(bool logCensus = true) {
+        if (!on_) return;
+        std::vector<std::thread> join;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (stop_ && workers_.empty()) return;
+            stop_ = true;
+            gen_.fetch_add(1, std::memory_order_acq_rel);
+            jobs_.clear();
+            queue_.clear();
+            heldBytes_ = 0;
+            join.swap(workers_);
+        }
+        cv_.notify_all();
+        for (auto& t : join) {
+            if (t.joinable()) t.join();
+        }
+        runningBytes_ = 0;
+        if (logCensus) MaybeLogCensus(true);
+    }
+
+    void MaybeLogCensus(bool force) {
+        const uint64_t n = offered_.load(std::memory_order_relaxed);
+        if (!force && n == censusLogged_.load(std::memory_order_relaxed)) return;
+        censusLogged_.store(n, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(mu_);
+        MCLA_LOG_INFO(
+            "STREAM-TEX-LOOKAHEAD gen={} held={} peak={} jobs={} offered={} ready={} late={} "
+            "failed={} invalid(id={} hash={} page={}) refused(dup={} budget={} size={} "
+            "noworker={}) droppedEnd={} ran={} stale={} bytes(offered={} served={}) "
+            "sample(ok={} bad={}) runUs(avg={} max={})",
+            gen_.load(std::memory_order_relaxed), heldBytes_ + runningBytes_,
+            peakHeldBytes_.load(std::memory_order_relaxed), jobs_.size(),
+            n, ready_.load(std::memory_order_relaxed), late_.load(std::memory_order_relaxed),
+            failed_.load(std::memory_order_relaxed), invalidId_.load(std::memory_order_relaxed),
+            invalidHash_.load(std::memory_order_relaxed), invalidPage_.load(std::memory_order_relaxed),
+            refusedDup_.load(std::memory_order_relaxed), refusedBudget_.load(std::memory_order_relaxed),
+            refusedSize_.load(std::memory_order_relaxed), refusedNoWorker_.load(std::memory_order_relaxed),
+            droppedEnd_.load(std::memory_order_relaxed), ran_.load(std::memory_order_relaxed),
+            staleRan_.load(std::memory_order_relaxed), bytesOffered_.load(std::memory_order_relaxed),
+            bytesServed_.load(std::memory_order_relaxed), sampleOk_.load(std::memory_order_relaxed),
+            sampleBad_.load(std::memory_order_relaxed),
+            ran_.load(std::memory_order_relaxed)
+                ? ranNs_.load(std::memory_order_relaxed) /
+                      (ran_.load(std::memory_order_relaxed) * 1000ull)
+                : 0ull,
+            maxRunNs_.load(std::memory_order_relaxed) / 1000ull);
+    }
+
+    bool SampleReady(const StreamTexLookaheadJob& job, const StreamTexLookaheadId& id) {
+        if (sampleLimit_ == 0u) return true;
+        const uint32_t n = sampleTaken_.fetch_add(1, std::memory_order_relaxed);
+        if (n >= sampleLimit_) return true;
+        std::vector<uint8_t> snap(id.tiledSize);
+        auto& guestMem = mcla::kernel::GuestMemoryHeap::Instance();
+        if (!guestMem.ReadBytes(id.poolVa, snap.data(), id.tiledSize)) {
+            sampleBad_.fetch_add(1, std::memory_order_relaxed);
+            MCLA_LOG_ERROR("STREAM-TEX-LOOKAHEAD-SAMPLE base={:08X} bytes={} read=failed",
+                           id.poolVa, id.tiledSize);
+            return false;
+        }
+        std::vector<uint8_t> lin;
+        uint64_t srcHash = 0, linHash = 0;
+        if (!StreamTexLookaheadDecode(id, snap.data(), snap.size(), &lin, &srcHash, &linHash)) {
+            sampleBad_.fetch_add(1, std::memory_order_relaxed);
+            MCLA_LOG_ERROR("STREAM-TEX-LOOKAHEAD-SAMPLE base={:08X} bytes={} decode=failed",
+                           id.poolVa, id.tiledSize);
+            return false;
+        }
+        const bool same = job.lin && lin.size() == job.lin->size() && srcHash == job.sourceHash &&
+                          linHash == job.linearHash &&
+                          std::memcmp(lin.data(), job.lin->data(), lin.size()) == 0;
+        if (!same) {
+            sampleBad_.fetch_add(1, std::memory_order_relaxed);
+            MCLA_LOG_ERROR(
+                "STREAM-TEX-LOOKAHEAD-SAMPLE-MISMATCH base={:08X} fmt={} {}x{} bytes={} "
+                "jobSrc={:016X} liveSrc={:016X} jobLin={:016X} liveLin={:016X}",
+                id.poolVa, id.xenosFormat, id.width, id.height, id.planLinearBytes,
+                job.sourceHash, srcHash, job.linearHash, linHash);
+            return false;
+        }
+        sampleOk_.fetch_add(1, std::memory_order_relaxed);
+        MCLA_LOG_INFO(
+            "STREAM-TEX-LOOKAHEAD-SAMPLE ok base={:08X} fmt={} {}x{} bytes={} src={:016X} lin={:016X}",
+            id.poolVa, id.xenosFormat, id.width, id.height, id.planLinearBytes,
+            job.sourceHash, job.linearHash);
+        return true;
+    }
+
+private:
+    void EnsureStarted() {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_ || !workers_.empty()) return;
+        const uint32_t n = threadCount_ ? threadCount_ : 1u;
+        for (uint32_t i = 0; i < n; ++i) {
+            workers_.emplace_back([this]() { WorkerMain(); });
+        }
+    }
+
+    void RemoveLocked(size_t index) {
+        if (index >= jobs_.size()) return;
+        heldBytes_ -= jobs_[index]->heldBytes;
+        jobs_.erase(jobs_.begin() + static_cast<std::ptrdiff_t>(index));
+    }
+
+    void RemoveLocked(StreamTexLookaheadJob* job) {
+        for (size_t i = 0; i < jobs_.size(); ++i) {
+            if (jobs_[i].get() == job) {
+                RemoveLocked(i);
+                return;
+            }
+        }
+    }
+
+    void NoteProduced(const uint8_t* ukey) {
+        uint8_t probe[32] = {};
+        std::memcpy(probe, ukey, 28);
+        const uint64_t k = StreamTexLookaheadKeyHash(probe);
+        std::lock_guard<std::mutex> lk(mu_);
+        if (produced_.count(k) != 0u) return;
+        produced_.insert(k);
+        producedOrder_.push_back(k);
+        while (producedOrder_.size() > 1024u) {
+            produced_.erase(producedOrder_.front());
+            producedOrder_.pop_front();
+        }
+    }
+
+    void WorkerMain() {
+        mcla::diag::NameThisThread("tex-decode");
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        for (;;) {
+            std::shared_ptr<StreamTexLookaheadJob> job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return stop_ || !queue_.empty(); });
+                if (queue_.empty()) return;
+                job = queue_.front();
+                queue_.pop_front();
+                runningBytes_ += job->heldBytes;
+            }
+            uint32_t expect = StreamTexLookaheadJob::kQueued;
+            if (!job->state.compare_exchange_strong(expect, StreamTexLookaheadJob::kRunning)) {
+                std::lock_guard<std::mutex> lk(mu_);
+                runningBytes_ -= job->heldBytes;
+                continue;
+            }
+            const int64_t t0 = PerfNowNs();
+            std::vector<uint8_t> lin;
+            uint64_t srcHash = 0, linHash = 0;
+            const bool ok = StreamTexLookaheadDecode(job->id, job->snap.data(), job->snap.size(),
+                                                    &lin, &srcHash, &linHash);
+            job->runNs = static_cast<uint64_t>(PerfNowNs() - t0);
+            if (ok) {
+                job->sourceHash = srcHash;
+                job->linearHash = linHash;
+                job->lin = std::make_shared<std::vector<uint8_t>>(std::move(lin));
+                std::vector<uint8_t>().swap(job->snap);
+                ran_.fetch_add(1, std::memory_order_relaxed);
+                ranNs_.fetch_add(job->runNs, std::memory_order_relaxed);
+                uint64_t prevMax = maxRunNs_.load(std::memory_order_relaxed);
+                while (job->runNs > prevMax &&
+                       !maxRunNs_.compare_exchange_weak(prevMax, job->runNs,
+                                                        std::memory_order_relaxed)) {
+                }
+            } else {
+                job->untileRefused = true;
+            }
+            job->state.store(ok ? StreamTexLookaheadJob::kDone : StreamTexLookaheadJob::kFailed,
+                             std::memory_order_release);
+            bool stale = false;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                runningBytes_ -= job->heldBytes;
+                stale = (job->gen != gen_.load(std::memory_order_relaxed));
+                if (stale || !ok) RemoveLocked(job.get());
+            }
+            if (stale) staleRan_.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    bool on_ = false;
+    uint32_t maxJobs_ = 24;
+    uint64_t maxBytes_ = 96ull << 20;
+    uint64_t maxJobBytes_ = 24ull << 20;
+    uint32_t threadCount_ = 2;
+    uint32_t sampleLimit_ = 0;
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::vector<std::thread> workers_;
+    std::deque<std::shared_ptr<StreamTexLookaheadJob>> queue_;
+    std::vector<std::shared_ptr<StreamTexLookaheadJob>> jobs_;
+    std::unordered_set<uint64_t> produced_;
+    std::deque<uint64_t> producedOrder_;
+    uint64_t heldBytes_ = 0;
+    uint64_t runningBytes_ = 0;
+    bool stop_ = false;
+    std::atomic<uint64_t> gen_{1};
+
+    std::atomic<uint64_t> offered_{0}, ready_{0}, late_{0}, failed_{0};
+    std::atomic<uint64_t> invalidId_{0}, invalidHash_{0}, invalidPage_{0};
+    std::atomic<uint64_t> refusedDup_{0}, refusedBudget_{0}, refusedSize_{0}, refusedNoWorker_{0};
+    std::atomic<uint64_t> droppedEnd_{0}, ran_{0}, staleRan_{0};
+    std::atomic<uint64_t> ranNs_{0}, maxRunNs_{0};
+    std::atomic<uint64_t> bytesOffered_{0}, bytesServed_{0};
+    std::atomic<uint64_t> peakHeldBytes_{0};
+    std::atomic<uint32_t> sampleTaken_{0}, sampleOk_{0}, sampleBad_{0};
+    std::atomic<uint64_t> censusLogged_{0};
+};
+
+static StreamTexLookaheadPool& StreamTexLookahead() {
+    static StreamTexLookaheadPool pool;
+    return pool;
+}
+
+static void StopStreamTexLookaheadWorkers() {
+    StreamTexLookahead().Stop();
+}
+
+static void OfferStreamTexLookahead(const DrawCapturedCommand& dc, int64_t presFrame,
+                                    uint32_t drawSeq) {
+    StreamTexLookaheadPool& pool = StreamTexLookahead();
+    if (!pool.On()) return;
+    static const bool s_noWin = [] {
+        const char* e = std::getenv("MCLA_TEMP_NO_UNTILE_WINDOW");
+        return e && e[0] == '1';
+    }();
+    if (s_noWin) return;
+    static const uint32_t s_minBytes = [] {
+        const char* e = std::getenv("MCLA_STREAM_TEX_LOOKAHEAD_MIN_BYTES");
+        const unsigned long long v = e ? std::strtoull(e, nullptr, 10) : 0ull;
+        return static_cast<uint32_t>(v ? v : (256ull << 10));
+    }();
+    static const bool s_noWw = [] {
+        const char* e = std::getenv("MCLA_NO_WRITE_WATCH");
+        return e && e[0] == '1';
+    }();
+    const bool wwActive = !s_noWw &&
+        mcla::kernel::g_writeWatchActive.load(std::memory_order_acquire);
+    const uint32_t texCount =
+        std::min<uint32_t>(dc.textureCount, static_cast<uint32_t>(kCpMaxTextureDescriptors));
+    if (texCount == 0u) return;
+    auto& guestMem = mcla::kernel::GuestMemoryHeap::Instance();
+    auto align32 = [](uint32_t v) { return (v + 31u) & ~31u; };
+    for (uint32_t ti = 0; ti < texCount; ++ti) {
+        GuestTextureDesc gtd{};
+        if (!DecodeGuestTextureDescriptor(dc.textureDescriptorBytes[ti], gtd) || !gtd.valid)
+            continue;
+        if (gtd.dimension != GuestTextureDimension::TwoDOrStacked) continue;
+        if (gtd.stacked || gtd.depthOrArraySize != 1u || gtd.depth != 1u) continue;
+        if (!gtd.tiled || gtd.packedMips) continue;
+        if (gtd.mipMinLevel != 0u) continue;
+        if (!gtd.hasBase || gtd.baseAddress == 0u) continue;
+        const uint32_t poolVa = dc.texturePoolVa[ti];
+        if (poolVa == 0u) continue;
+        uint8_t probe[28] = {};
+        std::memcpy(probe, dc.textureDescriptorBytes[ti], 24);
+        std::memcpy(probe + 24, &poolVa, 4);
+        if (pool.SeenPrefix(probe)) continue;
+        const TextureImportPlan plan = PlanTextureImport(
+            gtd.xenosFormat, gtd.width, gtd.height, gtd.depthOrArraySize, gtd.mipMaxLevel,
+            gtd.endianness, gtd.tiled, gtd.packedMips, false, false);
+        if (!plan.ok || plan.mode == TextureUploadMode::CpuExpand) continue;
+        if (plan.arraySize != 1u) continue;
+        if (plan.linearByteSize < s_minBytes) continue;
+        const uint32_t bpb = plan.blockBytes ? plan.blockBytes
+                                             : GetTextureBytesPerBlock(gtd.xenosFormat);
+        if (bpb == 0u || plan.blockWidth == 0u || plan.blockHeight == 0u) continue;
+        const uint32_t mipVa = (gtd.mipAddress != 0u) ? dc.texturePoolVaMip[ti] : 0u;
+        if (plan.mipCount > 1u && mipVa != 0u && mipVa != poolVa) {
+            TextureMipChain chain{};
+            if (BuildGuestMipChain(gtd, chain) && chain.levelCount == plan.mipCount &&
+                chain.levels[0].linearBytes == plan.linearByteSize && chain.totalBytes > 0u &&
+                chain.totalBytes <= 67108864ull && guestMem.IsValid(mipVa, chain.totalBytes)) {
+                continue;
+            }
+        }
+        const uint32_t blocksX = (gtd.width + plan.blockWidth - 1u) / plan.blockWidth;
+        const uint32_t blocksY = (gtd.height + plan.blockHeight - 1u) / plan.blockHeight;
+        uint32_t inputPitch = (gtd.pitchTexels > 0u)
+            ? ((gtd.pitchTexels + plan.blockWidth - 1u) / plan.blockWidth)
+            : blocksX;
+        if (inputPitch < blocksX) inputPitch = blocksX;
+        uint32_t inputHeight = (gtd.height > 0u)
+            ? ((gtd.height + plan.blockHeight - 1u) / plan.blockHeight)
+            : blocksY;
+        const uint32_t storedPitch = align32(inputPitch);
+        const uint32_t storedRows = align32(inputHeight);
+        inputPitch = storedPitch;
+        inputHeight = storedRows;
+        uint32_t tiledSize = storedPitch * storedRows * bpb;
+        if (tiledSize == 0u) tiledSize = plan.linearByteSize;
+        const uint32_t alignedReal = storedPitch * align32(blocksY) * bpb;
+        const uint32_t tiledCap = std::max(plan.linearByteSize * 4u, alignedReal);
+        if (tiledSize > tiledCap) tiledSize = tiledCap;
+        if (gtd.width > 16384u || gtd.height > 16384u || gtd.pitchTexels > 16384u) continue;
+        if (plan.linearByteSize > 67108864ull || tiledSize > 268435456u) continue;
+        if (!guestMem.IsValid(poolVa, tiledSize)) continue;
+        StreamTexLookaheadId id{};
+        std::memcpy(id.ukey, dc.textureDescriptorBytes[ti], 24);
+        std::memcpy(id.ukey + 24, &poolVa, 4);
+        std::memcpy(id.ukey + 28, &tiledSize, 4);
+        if (!pool.Fits(uint64_t(tiledSize) + plan.linearByteSize)) continue;
+        auto job = std::make_shared<StreamTexLookaheadJob>();
+        job->snap.resize(tiledSize);
+        if (!guestMem.ReadBytes(poolVa, job->snap.data(), tiledSize)) continue;
+        std::vector<uint32_t> epochs;
+        uint32_t basePage = 0, pageCount = 0;
+        if (wwActive) {
+            mcla::kernel::SnapshotGuestPageEpochs(poolVa, tiledSize, epochs, &basePage,
+                                                 &pageCount);
+            if (pageCount == 0u || epochs.size() < pageCount) continue;
+        }
+        id.poolVa = poolVa;
+        id.mipVa = mipVa;
+        id.tiledSize = tiledSize;
+        id.storedPitch = storedPitch;
+        id.storedRows = storedRows;
+        id.inputPitch = inputPitch;
+        id.inputHeight = inputHeight;
+        id.blocksX = blocksX;
+        id.blocksY = blocksY;
+        id.bpb = bpb;
+        id.xenosFormat = gtd.xenosFormat;
+        id.width = gtd.width;
+        id.height = gtd.height;
+        id.pitchTexels = gtd.pitchTexels;
+        id.endianness = gtd.endianness;
+        id.depthOrArraySize = gtd.depthOrArraySize;
+        id.depth = gtd.depth;
+        id.mipMinLevel = gtd.mipMinLevel;
+        id.mipMaxLevel = gtd.mipMaxLevel;
+        id.baseAddress = gtd.baseAddress;
+        id.mipAddress = gtd.mipAddress;
+        id.descriptorIndex = dc.textureFetchSlot[ti];
+        id.dimension = static_cast<uint32_t>(gtd.dimension);
+        id.planMode = static_cast<uint32_t>(plan.mode);
+        id.planBlockWidth = plan.blockWidth;
+        id.planBlockHeight = plan.blockHeight;
+        id.planTexelBytes = plan.texelBytes;
+        id.planBlockBytes = plan.blockBytes;
+        id.planPackedOffsetX = plan.packedOffsetX;
+        id.planPackedOffsetY = plan.packedOffsetY;
+        id.planBlocksX = plan.blocksX;
+        id.planBlocksY = plan.blocksY;
+        id.planArraySize = plan.arraySize;
+        id.planMipCount = plan.mipCount;
+        id.planLinearBytes = plan.linearByteSize;
+        id.tiled = gtd.tiled ? 1u : 0u;
+        id.packedMips = gtd.packedMips ? 1u : 0u;
+        id.stacked = gtd.stacked ? 1u : 0u;
+        id.hasBase = gtd.hasBase ? 1u : 0u;
+        id.planBlockCompressed = plan.isBlockCompressed ? 1u : 0u;
+        id.planNeedsByteSwap = plan.needsByteSwap ? 1u : 0u;
+        id.planResolvable = plan.isResolvable ? 1u : 0u;
+        job->id = id;
+        job->heldBytes = uint64_t(tiledSize) + plan.linearByteSize;
+        job->wwSnapshot = wwActive;
+        job->basePage = basePage;
+        job->pageCount = pageCount;
+        job->pageEpochs = std::move(epochs);
+        job->offerSeq = g_wwBurstSeq.load(std::memory_order_acquire);
+        job->offerFrame = presFrame;
+        if (pool.Submit(job)) {
+            static std::atomic<uint32_t> s_offerRows{0};
+            if (s_offerRows.fetch_add(1, std::memory_order_relaxed) < 8u)
+                MCLA_LOG_INFO(
+                    "STREAM-TEX-LOOKAHEAD-OFFER seq={} base={:08X} fmt={} {}x{} pitch={} "
+                    "tiled={} linear={} pages={}",
+                    drawSeq, poolVa, gtd.xenosFormat, gtd.width, gtd.height, gtd.pitchTexels,
+                    tiledSize, plan.linearByteSize, pageCount);
+        }
+    }
+}
+
 static void VbSwapDwords(uint8_t* p, uint32_t dwords, int mode) {
     uint32_t i = 0;
     for (; i + 4 <= dwords; i += 4) {
@@ -1426,17 +1967,13 @@ struct IndexTranscode {
     uint32_t maxIndex = 0;
 };
 
-// Byte stride of one element in the RAW guest stream, and whether the value
-// needs 32 bits. False for a swap mode with no D3D12 element equivalent.
-// Exposed separately because the caller must size-check num_indices*stride
-// against ibSize BEFORE reading anything.
 bool XenosIndexElement(uint32_t swap, uint32_t& stride, bool& wide) {
     switch (swap) {
-    case 0: stride = 2; wide = false; return true; // kNone   - 16-bit BE
-    case 1: stride = 2; wide = false; return true; // k8in16  - halfword swapped
-    case 2: stride = 4; wide = true;  return true; // k8in32  - word swapped
-    case 3: stride = 4; wide = false; return true; // k16in32 - 16-bit in the
-                                                   //           high halfword
+    case 0: stride = 2; wide = false; return true;
+    case 1: stride = 2; wide = false; return true;
+    case 2: stride = 4; wide = true;  return true;
+    case 3: stride = 4; wide = false; return true;
+
     default: return false;
     }
 }
@@ -1446,17 +1983,14 @@ bool TranscodeXenosIndices(const uint8_t* raw, uint32_t numIndices, uint32_t swa
     uint32_t stride = 0;
     bool wide = false;
     if (!XenosIndexElement(swap, stride, wide)) return false;
-    // Byte offsets of the value's bytes inside one element, most significant
-    // first. This table IS the endianness model.
+
     uint32_t b0 = 0, b1 = 0, b2 = 0, b3 = 0;
     switch (swap) {
-    // The GPU reads the index words little-endian and then applies the swap mode; the PPC wrote them
-    // big-endian. So kNone = LE value, k8in16 / k8in32 = the BE value. These were inverted, which turned
-    // index 1 into 256 (RenderDoc world.rdc: IB 0,256,512,... on a 288-vertex VB) -> shattered 3D.
+
     case 0: b0 = 1; b1 = 0; break;
     case 1: b0 = 0; b1 = 1; break;
     case 2: b0 = 0; b1 = 1; b2 = 2; b3 = 3; break;
-    default: b0 = 2; b1 = 3; break; // swap == 3
+    default: b0 = 2; b1 = 3; break;
     }
     out.isWide = wide;
     out.count = numIndices;
@@ -1465,7 +1999,7 @@ bool TranscodeXenosIndices(const uint8_t* raw, uint32_t numIndices, uint32_t swa
     if (wide) {
         if (out.wide.size() < numIndices) out.wide.resize(numIndices);
         uint32_t* o = out.wide.data();
-        if (swap == 2) {   // BE value of the dword
+        if (swap == 2) {
             for (uint32_t i = 0; i < numIndices; ++i) { uint32_t v; std::memcpy(&v, raw + size_t(i) * 4u, 4); v = _byteswap_ulong(v); o[i] = v; mx = v > mx ? v : mx; }
         } else {
             for (uint32_t i = 0; i < numIndices; ++i) {
@@ -1478,9 +2012,9 @@ bool TranscodeXenosIndices(const uint8_t* raw, uint32_t numIndices, uint32_t swa
     } else {
         if (out.narrow.size() < numIndices) out.narrow.resize(numIndices);
         uint16_t* o = out.narrow.data();
-        if (swap == 0) {        // LE halfword
+        if (swap == 0) {
             for (uint32_t i = 0; i < numIndices; ++i) { uint16_t v; std::memcpy(&v, raw + size_t(i) * 2u, 2); o[i] = v; mx = v > mx ? v : mx; }
-        } else if (swap == 1) { // BE halfword
+        } else if (swap == 1) {
             for (uint32_t i = 0; i < numIndices; ++i) { uint16_t v; std::memcpy(&v, raw + size_t(i) * 2u, 2); v = _byteswap_ushort(v); o[i] = v; mx = v > mx ? v : mx; }
         } else {
             for (uint32_t i = 0; i < numIndices; ++i) {
@@ -1494,96 +2028,46 @@ bool TranscodeXenosIndices(const uint8_t* raw, uint32_t numIndices, uint32_t swa
     return true;
 }
 
-// F-723: the XENOS ColorRenderTargetFormat -> DXGI_FORMAT table.
-//
-// THE VALUE SPACE IS SPARSE, AND THAT IS THE WHOLE POINT OF THIS FUNCTION.
-// `color_format` is 4 bits wide (registers.h:745, xenos.h:409
-// kColorRenderTargetFormatBits) but the architected enum assigns only 0-7, 10,
-// 12, 14, 15 (.research/xenia/src/xenia/gpu/xenos.h:299-319). Codes 8, 9, 11
-// and 13 are UNASSIGNED - they are not "reserved for later", they are values no
-// hardware produces. So a default arm here would not be a convenience, it would
-// be a fabrication: it would hand the guest a render target format the guest
-// never asked for, and the PSO built from it would render into a format that
-// disagrees with the RTV it is used with (pipeline_cache.cpp:1726-1729 names
-// exactly that failure). There is therefore NO default arm, and the caller
-// REFUSES on DXGI_FORMAT_UNKNOWN.
-//
-// The mapping is the reference's, not a guess. Xenia resolves a colour format to
-// a host format in two steps: GetColorDrawDXGIFormat
-// (d3d12_render_target_cache.cc:1719-1737) handles the formats whose DRAW
-// representation differs from their RESOURCE representation, and defers
-// everything else to GetColorResourceDXGIFormat (:1680-1716). Both are cited
-// per code below. That two-step shape is reproduced here because collapsing it
-// would pick the wrong format for six of the thirteen assigned codes.
-//
-// ONE DEVIATION, STATED: k_8_8_8_8_GAMMA (code 1) is conditional in the
-// reference -- GetColorResourceDXGIFormat returns R16G16B16A16_UNORM or
-// R8G8B8A8_UNORM depending on the runtime cvar
-// `gamma_render_target_as_unorm16` (d3d12_render_target_cache.cc:1687-1689;
-// the field defaults to false at d3d12_render_target_cache.h:715, and Xenia
-// only ever RAISES it when the device supports R16G16B16A16_UNORM blending,
-// :486). This host has no such cvar, so it takes the reference's DEFAULT arm,
-// R8G8B8A8_UNORM. That is the same value the reference itself produces with
-// its default configuration; it is a stated host-capability choice, not a
-// guest-fact guess. The alternative - refusing every gamma target - would
-// refuse the single most common render target on the hardware.
-//
-// RETURNS: a DXGI_FORMAT as a uint32_t, or DXGI_FORMAT_UNKNOWN (0) for every
-// code with no measured mapping. 0 is the right sentinel here because the
-// consumer chain treats 0 as absent by construction: pipeline_cache.cpp:841-842
-// copies colorFormats[] into targetFormats[] verbatim and :1731-1733 counts
-// `RTVFormats[i] != DXGI_FORMAT_UNKNOWN`, so a 0 is counted as "no render
-// target" rather than silently becoming slot 0 of the PSO.
 uint32_t MapXenosColorFormatToDxgi(uint32_t colorFormat) {
     switch (colorFormat) {
-        // --- GetColorDrawDXGIFormat: format differs between draw and resource ---
-        // d3d12_render_target_cache.cc:1722-1723
-        case 4:  // k_16_16
+
+        case 4:
             return DXGI_FORMAT_R16G16_SNORM;
-        // :1724-1725
-        case 5:  // k_16_16_16_16
+
+        case 5:
             return DXGI_FORMAT_R16G16B16A16_SNORM;
-        // :1726-1727
-        case 6:  // k_16_16_FLOAT
+
+        case 6:
             return DXGI_FORMAT_R16G16_FLOAT;
-        // :1728-1729
-        case 7:  // k_16_16_16_16_FLOAT
+
+        case 7:
             return DXGI_FORMAT_R16G16B16A16_FLOAT;
-        // :1730-1731
-        case 14:  // k_32_FLOAT
+
+        case 14:
             return DXGI_FORMAT_R32_FLOAT;
-        // :1732-1733
-        case 15:  // k_32_32_FLOAT
+
+        case 15:
             return DXGI_FORMAT_R32G32_FLOAT;
-        // --- GetColorResourceDXGIFormat: draw == resource ---
-        // :1685-1686
-        case 0:  // k_8_8_8_8
+
+        case 0:
             return DXGI_FORMAT_R8G8B8A8_UNORM;
-        // :1687-1689 -- conditional in the reference on the gamma cvar; this
-        // host takes the cvar's DEFAULT arm. See the note above.
-        case 1:  // k_8_8_8_8_GAMMA
+
+        case 1:
             return DXGI_FORMAT_R8G8B8A8_UNORM;
-        // :1690-1692 -- both codes share the arm
-        case 2:   // k_2_10_10_10
-        case 10:  // k_2_10_10_10_AS_10_10_10_10
+
+        case 2:
+        case 10:
             return DXGI_FORMAT_R10G10B10A2_UNORM;
-        // :1693-1695 -- both codes share the arm
-        case 3:   // k_2_10_10_10_FLOAT
-        case 12:  // k_2_10_10_10_FLOAT_AS_16_16_16_16
+
+        case 3:
+        case 12:
             return DXGI_FORMAT_R16G16B16A16_FLOAT;
         default:
-            // 8, 9, 11, 13 (unassigned in xenos.h:299-319) and 16+ (not
-            // representable in the 4-bit field). The reference asserts here
-            // (d3d12_render_target_cache.cc:1713-1715); this host refuses
-            // instead of crashing, because an assert in a draw loop would take
-            // the process down on a guest value rather than refusing the draw.
+
             return DXGI_FORMAT_UNKNOWN;
     }
 }
 
-// F-611: DRAW_CAPTURED gate census. One counter per named refusal, so a soak
-// reports WHICH piece is missing rather than only that something was. All of
-// them are logged bounded (n <= 8 || n % 200 == 0).
 StatCtr<uint32_t> s_cpRefuseSrc{0};
 StatCtr<uint32_t> s_cpRefuseIbEmpty{0};
 StatCtr<uint32_t> s_cpRefuseIbWrap{0};
@@ -1592,78 +2076,29 @@ StatCtr<uint32_t> s_cpRefuseSwap{0};
 StatCtr<uint32_t> s_cpRefuseIbShort{0};
 StatCtr<uint32_t> s_cpRefuseIbUnreadable{0};
 StatCtr<uint32_t> s_cpRefuseVbMissing{0};
-// F-648: the vertex-format and primitive-type refusals. Separate counters, not
-// folds into s_cpRefuseVbMissing, because each answers a different question and
-// a soak has to be able to tell "the format did not decode" from "the format and
-// the stride disagree" from "the guest drew rectangles".
-// F-720: s_cpRefuseVbElemOutOfRange is the vbElementCount bound check, kept as
-// its OWN counter rather than folded into vb-fmt-unmapped because it answers a
-// different question: "the captured element table and the array holding it
-// disagree" is not "a format failed to decode", and a soak that cannot tell them
-// apart cannot tell a decode bug from a producer bug. It is deliberately NOT a
-// field on DRAW-CP-CENSUS: that row's format is consumed, and every refusal name
-// is already countable from DRAW-CP-REFUSE's `what=`, which is where this one is
-// named. So no marker's format changes anywhere in this change.
-StatCtr<uint32_t> s_cpRefuseVbElemOutOfRange{0};  // vbElementCount > the array
-StatCtr<uint32_t> s_cpRefuseVbFmtUnmapped{0};  // format never mapped to a size
-StatCtr<uint32_t> s_cpRefuseVbFmtStride{0};    // stride < format: impossible
-StatCtr<uint32_t> s_cpRefuseVbFmtShort{0};     // numIdx * formatBytes > vbSize
-// F-648: the pre-existing `vb-short` check (num_indices * vbStride > vbSize)
-// keeps its original s_cpRefuseVbMissing bump - that tracker is shared with
-// vb-missing and vb-unreadable and its meaning is not mine to change - and
-// ALSO bumps this one, purely so vb-short is separately countable in
-// DRAW-CP-CENSUS. Additive: no existing counter changes meaning.
+
+StatCtr<uint32_t> s_cpRefuseVbElemOutOfRange{0};
+StatCtr<uint32_t> s_cpRefuseVbFmtUnmapped{0};
+StatCtr<uint32_t> s_cpRefuseVbFmtStride{0};
+StatCtr<uint32_t> s_cpRefuseVbFmtShort{0};
+
 StatCtr<uint32_t> s_cpRefuseVbShortRefused{0};
-// F-751: the vertex-stream byte-order refusals. Three counters, not one, on the
-// same reasoning as the four above (F-720): each answers a DIFFERENT question,
-// and a soak that cannot tell them apart cannot tell a producer bug from a
-// consumer bug. Deliberately NOT fields on DRAW-CP-CENSUS - that row's format is
-// consumed - so each is named only through DRAW-CP-REFUSE's `what=`, which is
-// where the existing element-bound refusal is named too. No marker's format
-// changes in this change.
-//   absent : the command carries NO vertex element, so there is no fetch
-//            constant on it and therefore no selector. Not "assume no swap".
-//   unknown: an element carries a selector outside the four architected values.
-//            The guest field is 2 bits (xenos.h:1122), so this cannot be a
-//            guest fact - it can only be a producer bug, and it is NOT rounded,
-//            masked or clamped into 0..3.
-//   split  : two elements of the SAME command disagree. There is exactly ONE
-//            copy of the stream (one vbBase/vbSize pair) and therefore only one
-//            transform that can be applied to it, so a disagreement has no
-//            single correct answer to pick.
-StatCtr<uint32_t> s_cpRefuseVbEndianAbsent{0};   // no element -> no selector
-StatCtr<uint32_t> s_cpRefuseVbEndianUnknown{0};  // selector outside 0..3
-StatCtr<uint32_t> s_cpRefuseVbEndianSplit{0};    // elements disagree
-StatCtr<uint32_t> s_cpRefusePrimRect{0};       // prim_type 0x08 kRectangleList
-StatCtr<uint32_t> s_cpRefusePrimOther{0};      // any other unmappable prim_type
-// Indexed-quad floor expansion: the %4 remainder that is counted but NOT
-// refused (the floor quads still draw). Separate from prim-rect-list because
-// it answers a different question: "the guest sent a partial quad at the end
-// of the stream" vs "unknown topology".
-StatCtr<uint32_t> s_cpRefusePrimQuadRemainder{0}; // prim-quad-remainder (non-breaking)
-// Indexed-quad OOB guard: maxIndex >= vertexCount. Separate from ib-short
-// because the buffer LENGTH was sufficient; the VALUES are out of range.
-StatCtr<uint32_t> s_cpRefuseIbMaxIndex{0}; // ib-maxindex
+
+StatCtr<uint32_t> s_cpRefuseVbEndianAbsent{0};
+StatCtr<uint32_t> s_cpRefuseVbEndianUnknown{0};
+StatCtr<uint32_t> s_cpRefuseVbEndianSplit{0};
+StatCtr<uint32_t> s_cpRefusePrimRect{0};
+StatCtr<uint32_t> s_cpRefusePrimOther{0};
+
+StatCtr<uint32_t> s_cpRefusePrimQuadRemainder{0};
+
+StatCtr<uint32_t> s_cpRefuseIbMaxIndex{0};
 StatCtr<uint32_t> s_cpIndexMeasured{0};
-// s_cpDrawn: draws whose DRAW CALL WAS RECORDED -- the backend's own
-// m_stats.drawsIssued advanced across DrawDynamicMeshWithPipeline -- and
-// nothing else. 2026-10-02: this counter used to be bumped unconditionally at
-// the draw site, outside the BeginFrame gate, so it counted commands that
-// REACHED the site rather than draws that happened, and because
-// DRAW-CP-CENSUS prints it as `drawn=` it made a skipped path read as a
-// success. It is now gated on the draw call, which is also what its own
-// adjacent comment at s_cpTopologyAssigned below always claimed it meant.
-// The count it used to carry is not lost: it is s_cpDrawnSkipped.
+
 StatCtr<uint32_t> s_cpDrawn{0};
-// s_cpDrawnSkipped: commands that reached the draw site and recorded NO draw
-// call. The complement of s_cpDrawn, on its own counter, so that "the draw was
-// refused" and "the draw was never attempted" remain two different numbers and
-// a reader can divide one by the other to get the real pass rate. Backs the
-// new DRAW-CP-DRAWN-SKIPPED row; nothing existing is renamed or removed.
+
 StatCtr<uint32_t> s_cpDrawnSkipped{0};
-// F-648: draws that reached the draw call, i.e. the denominator of the
-// topology/format gate. Without it a soak sees refusals but cannot tell whether
-// the draws that DID issue were correctly shaped or merely few.
+
 StatCtr<uint32_t> s_cpTopologyAssigned{0};
 
 static StatCtr<uint32_t> s_1sConsumed[16] = {};
@@ -1718,145 +2153,44 @@ static void MaybeLogRender1s(int64_t now = NowNs()) {
                    g_fenceWaitCalls.exchange(0, std::memory_order_relaxed));
 }
 
-
-
-// ---------------------------------------------------------------------------
-// F-652: pipeline-state DERIVATION, counted on the live path.
-// ---------------------------------------------------------------------------
-// DerivePipelineState (renderer/pipeline_cache.h:541) had NO caller anywhere in
-// src/ before this: the whole guest-register -> blend/depth/cull/topology mapping
-// was unreachable code that read as alive. It is called below, on the live
-// DRAW_CAPTURED path, and its outcome is counted THREE ways, because the whole
-// point of the exercise is that a soak must be able to tell these apart:
-//
-//   s_deriveAttempted  - DerivePipelineState was entered. THE gate: this is what
-//                        distinguishes "no pipeline was ever requested" from
-//                        "every pipeline was refused". Both read as zero today.
-//   s_deriveOk         - it returned a state with refuseMask == kRefuseNone.
-//   s_deriveRefused    - it returned refuseMask != 0.
-//
-// And the refusal is NEVER an unnamed code. s_deriveRefusedByBit is indexed by
-// the bit in renderer::PipelineRefusal (pipeline_cache.h:157-194), so a soak
-// reads a per-reason TOTAL and never has to parse a log line; the NAME for each
-// bit comes from FormatPipelineRefusal (pipeline_cache.h:202), the one owner of
-// the name table (pipeline_cache.cpp:196-252). One named reason at a time is
-// NOT enough here: a single mask can carry four, and a histogram that collapsed
-// them would lose exactly the attribution this is for.
-//
-// This is not hypothetical defensiveness. pipeline_cache.cpp:226-234 records a
-// guard that sat BEFORE its loop, tested an always-zero variable, and made every
-// refusal in the file render as "unnamed-0x%08X"; two agents were misled by
-// hex-only reasons. So the histogram is filled per bit from the enum, and the
-// bounded row prints the formatted names alongside it.
 StatCtr<uint32_t> s_deriveAttempted{0};
 StatCtr<uint32_t> s_deriveOk{0};
 StatCtr<uint32_t> s_deriveRefused{0};
 StatCtr<uint32_t> s_deriveRefusedByBit[32] = {};
-// The run-wide OR of every refusal mask seen, so the PC-DERIVE row can name the
-// reasons the WHOLE run produced rather than only the last draw's. Paired with
-// the histogram above: the histogram is exact per reason, this is what lets a
-// row render names at all.
+
 StatCtr<uint32_t> s_deriveMaskOr{0};
-// Refusals that are NOT a pipeline-state derivation failure: the draw was
-// refused AFTER a successful derivation, for a reason about the program rather
-// than the state. Kept apart from s_deriveRefused so "the state was wrong" and
-// "the state was right and there is still no shader" cannot be conflated.
-StatCtr<uint32_t> s_deriveNoVsProgram{0};   // no vertex program for this draw
-StatCtr<uint32_t> s_deriveNoPsProgram{0};   // no pixel program for this draw
-StatCtr<uint32_t> s_deriveNoTranslatedPso{0};  // state derived, no PSO to bind
-// The refusal COUNTERS for those three, so DRAW-CP-CENSUS names each one
-// without borrowing a vertex-buffer counter whose meaning it has nothing to do
-// with (s_cpRefuseVbMissing counts missing geometry, not missing shaders).
+
+StatCtr<uint32_t> s_deriveNoVsProgram{0};
+StatCtr<uint32_t> s_deriveNoPsProgram{0};
+StatCtr<uint32_t> s_deriveNoTranslatedPso{0};
+
 StatCtr<uint32_t> s_cpRefuseNoVsProgram{0};
 StatCtr<uint32_t> s_cpRefuseNoPsProgram{0};
 StatCtr<uint32_t> s_cpRefuseNoPso{0};
-// A DerivePipelineState refusal on a prim_type that IS a geometry type - so not
-// the rectangle list and not the "unmappable topology" family. Distinct from
-// s_cpRefusePrimOther (which means "D3D12 has no topology for this prim_type"):
-// that column would otherwise absorb a rasteriser refusal and make the two
-// questions indistinguishable.
+
 StatCtr<uint32_t> s_cpRefuseStateRefused{0};
-// F-723: the colour-format refusals. Three SEPARATE counters, because "the
-// guest never presented RB_COLOR_INFO" and "the guest presented a code with no
-// DXGI equivalent" are different facts and a soak must be able to tell them
-// apart -- collapsing them would make a future fix for the second look like a
-// success on the first.
-//   noColorInfo     - RB_COLOR_INFO 0x2001 was NOT in the snapshot's
-//                     presentMask: the guest never wrote it before this draw.
-//                     A REFUSAL, not a zero format (see render_queue.h's
-//                     kCpSnapColorInfo note on why code 0 is legal).
-//   colorFmtUnmapped- RB_COLOR_INFO WAS presented and its 4-bit color_format is
-//                     a code with no DXGI_FORMAT (8/9/11/13 unassigned).
-//                     NOT defaulted; see MapXenosColorFormatToDxgi.
+
 StatCtr<uint32_t> s_cpRefuseNoColorInfo{0};
 StatCtr<uint32_t> s_cpRefuseColorFmtUnmapped{0};
-// F-652: the program census, counted CONSUMER-side from the command's own
-// fields so it reports what the draw really carried. Distinct from the
-// producer's identical census in CP-DRAW-CENSUS on purpose: the producer row
-// counts what was enqueued, this row counts what survived the queue's shed and
-// eviction policies, and a gap between them is a queue defect neither row can
-// see alone.
-StatCtr<uint32_t> s_cpProgVsAddr{0};     // draw carried a vertex program ADDRESS
-StatCtr<uint32_t> s_cpProgPsAddr{0};     // draw carried a pixel program ADDRESS
-StatCtr<uint32_t> s_cpProgVsAbsent{0};   // no vertex program: a refusal
-StatCtr<uint32_t> s_cpProgPsAbsent{0};   // no pixel program: a refusal
-// Raster-state COVERAGE of what was consumed: one total per register that
-// matters to the derivation, plus the all-three case that sets haveRegisters.
-// These are TOTALS, never "the value": a missing register must be visible as a
-// missing register.
+
+StatCtr<uint32_t> s_cpProgVsAddr{0};
+StatCtr<uint32_t> s_cpProgPsAddr{0};
+StatCtr<uint32_t> s_cpProgVsAbsent{0};
+StatCtr<uint32_t> s_cpProgPsAbsent{0};
+
 StatCtr<uint32_t> s_cpRsCovPaClipCntl{0};
 StatCtr<uint32_t> s_cpRsCovPaSuScModeCntl{0};
 StatCtr<uint32_t> s_cpRsCovPaClVteCntl{0};
 StatCtr<uint32_t> s_cpRsAll3{0};
-// F-652: the rectangle-list expansion decision. `expanded` is 0 on every build
-// that refuses; it exists as a counter so the refusal and a future expansion
-// are the same column and a soak can see the gate flip rather than infer it from
-// a marker's disappearance. `refused` keeps its own reason named on the row.
+
 StatCtr<uint32_t> s_rectListExpanded{0};
 StatCtr<uint32_t> s_rectListRefused{0};
 
-// ---------------------------------------------------------------------------
-// step 4: the vertex INPUT LAYOUT, counted on the live DRAW_CAPTURED path.
-// ---------------------------------------------------------------------------
-// Four totals, so a soak can tell four DIFFERENT failures apart instead of
-// reading one "no layout" that could mean any of them:
-//   s_layoutBuilt        - a real D3D12_INPUT_ELEMENT_DESC list came out of the
-//                          authoritative builder. This is the only one of the
-//                          four that means pixels are possible.
-//   s_layoutNoDecl       - the draw carried no grcFvf declaration at all. THIS
-//                          is the measured state of every draw in w682.log.
-//   s_layoutDeclRefused  - a declaration WAS carried and the builder refused it
-//                          (unknown channel, or fvfSize disagreeing with the
-//                          computed stride, pipeline_cache.cpp:1247-1251).
-//   s_layoutLogged       - rows PRINTED. Bounded like every other row here, so
-//                          it is not a census; the three above are.
-//
-// `s_layoutDeclRefused` is currently unreachable, and it is kept anyway for the
-// same reason s_rectListExpanded is kept: a gate and its own "it worked" total
-// have to exist together or a soak can only ever infer the flip.
 StatCtr<uint32_t> s_layoutBuilt{0};
 StatCtr<uint32_t> s_layoutNoDecl{0};
 StatCtr<uint32_t> s_layoutDeclRefused{0};
 StatCtr<uint32_t> s_layoutLogged{0};
 
-// ---------------------------------------------------------------------------
-// F-716: the program -> pipeline chain's own census, one counter per gate, so a
-// soak can read how far a captured draw got instead of inferring it from the
-// absence of a pixel. Uncapped, process-lifetime; the ROW is bounded.
-//
-//   s_pipeVsCode / s_pipePsCode   -- the stage's OWN bytes were recovered
-//   s_pipeEnvelopeBuilt           -- the host-side envelope wrapped them
-//   s_pipeParsed                  -- ParseShaderProgram accepted the envelope
-//   s_pipeTranslatedVs/Ps         -- TranslateShaderPinned produced HLSL
-//   s_pipeLayoutFromVertexElements-- a semantic came from the program's OWN
-//                                    element table, not from a fallback
-//   s_pipeLayoutNoVertexElements  -- the element table was empty, so every
-//                                    semantic would be the POSITION fallback
-//   s_pipePsoRequested / s_pipePsoNull -- GetOrCompile asked / refused
-//   s_pipePsoCarriesGeomStage     -- a returned PSO is known to have the
-//                                    expansion stage bound (cache hit on a
-//                                    rectangle key; see pipeline_cache.h)
-//   s_pipeLogged                  -- rows PRINTED
 StatCtr<uint32_t> s_pipeVsCode{0};
 StatCtr<uint32_t> s_pipePsCode{0};
 StatCtr<uint32_t> s_pipeEnvelopeBuilt{0};
@@ -1869,176 +2203,22 @@ StatCtr<uint32_t> s_pipePsoRequested{0};
 StatCtr<uint32_t> s_pipePsoNull{0};
 StatCtr<uint32_t> s_pipePsoCarriesGeomStage{0};
 StatCtr<uint32_t> s_pipeLogged{0};
-// 2026-10-02: rows PRINTED by the new `DRAW-CP-ISSUED` row, which is the
-// only place a draw's own outcome is reported (BeginFrame, whether the draw
-// call was made, what it returned, and the guest's RB_COLOR_INFO colour_format
-// the PSO's RTVFormats[0] was built from). Its own counter, NOT s_pipeLogged:
-// DRAW-CP-PIPE is a tracked marker and sharing a budget with a new row would
-// let either one suppress the other.
+
 StatCtr<uint32_t> s_cpIssuedLogged{0};
 
-// ---------------------------------------------------------------------------
-// F-647: the Xenos constant bank, produced here and ONLY here.
-// ---------------------------------------------------------------------------
-// d3d12_backend.cpp:2645-2646 already states the division of labour: "The
-// producer (render_thread) owns the guest read, because that layer has the
-// validity check; this layer only consumes host bytes." This is that read.
-// Before it, D3D12Backend::DynamicMeshDesc::guestConstBytes stayed nullptr for
-// every draw, so the backend took its `else` branch and memset a ZERO bank
-// (d3d12_backend.cpp:2656). Measured in build/w661.log: 8 rows, all
-// `CONST-BANK #N src=ZEROS regs=0 guestBytes=0 zeroFilled=0 truncated=0 ok=0`.
-// A zero bank is not a neutral default -- it is a specific wrong answer a
-// translated shader consumes silently.
-//
-// WHERE THE ADDRESS COMES FROM, and why it is the register file: the brief said
-// "sqVsConst / sqPsConst are captured into the draw packet", and that is true of
-// native::DrawPacket (src/renderer/trace_types.h:96,98), but that packet is
-// built by DrawPacketAccumulator::OnDrawBuild in src/capture_hooks.cpp, which
-// is a file this stream does not own, and it feeds the frame-trace writer, not
-// this command loop. Neither draw command carries the field either:
-// DrawIndexedCommand and DrawCapturedCommand (src/render_queue.h:12-35,
-// :108-137) have no constant-bank member, and render_queue.h is likewise not
-// this stream's to edit. The one producer that DOES hold these values and is
-// reachable from here is the CP register file: SQ_VS_CONST is register 0x2307
-// and SQ_PS_CONST is 0x2308 (.research/xenia/src/xenia/gpu/register_table.inc:
-// 578-579), both poked by the same TYPE-0 traffic that writes 0x2204..0x2206.
-// So the address is read by index through F-647's export.
-//
-// MEASURED, and this is a real limit not an assumption: `r2307` and `r2308`
-// have ZERO occurrences in build/w660.log and build/w661.log. That is NOT proof
-// the guest never writes them -- CP-DRAW-REGS is a 64-entry ring printed for the
-// first 3 draws only and it skips zero values, so absence there is absence of
-// evidence, not evidence of absence. What it does establish is that this read
-// will most likely report `absent` for a while, and that must be a COUNTED
-// refusal, not a silent zero-fill. The marker below is how a soak tells the
-// two apart.
-//
-// BUFFER STRATEGY -- a fixed-size function-local `static` array, NOT a vector
-// and NOT a ring, and the reason is that the size is a compile-time constant:
-// kShaderConstantBankBytes is 256 * 16 = 4096 (renderer/pipeline_cache.h:73),
-// which is exactly the 1,024-word Xenos float4 bank the task describes. A
-// std::array of that size is allocated ONCE, on first use, and never again: the
-// render path performs no per-frame allocation at all, which is the constraint
-// the previous stream was given explicitly and the one that `static std::vector
-// vb;` / `static std::vector ibRaw;` above already honour by growing only when
-// a bigger capture arrives. A ring would be wrong here for a second reason: the
-// bytes are consumed by MapUpload inside the backend call on this very stack
-// frame, so a ring would have to be sized to the in-flight depth for no benefit
-// over one buffer. Thread-safety: processCommand runs on the single render
-// thread (RenderThread::threadMain), so one static buffer with no lock is
-// correct -- same assumption the existing `static std::vector vb` relies on.
-//
-// BYTE ORDER, end to end: SQ_VS_CONST is a 32-bit GUEST VA. It is read with
-// mem.IsValid (checked, no reinterpret_cast) and then mem.ReadBytes, which is
-// the checked bulk read (kernel/memory.cpp: IsValid + __try/__except memcpy).
-// ReadBytes performs NO byte swapping -- it is a verbatim copy of the guest's
-// bytes out of the guest window -- so what lands in the buffer is still
-// BIG-ENDIAN Xenos data, which is exactly what renderer::PackXenosConstantBank
-// documents that it expects (pipeline_cache.h:550-554, and the BE assembly at
-// pipeline_cache.cpp:989-993). This producer therefore does NO byte assembly
-// and adds NO second endian site: the swap happens once, inside the packer, at
-// the point that owns it. ReadBytes is chosen over a ReadU32BE loop precisely
-// because a loop would make this file look like a second endian site.
-//
-// ALL-OR-NOTHING: either the whole 4,096-byte bank is built and both descriptor
-// fields are set, or the build is abandoned, the reason is counted, and BOTH
-// fields are left at their zero-initialised value (nullptr / 0) so the backend
-// takes its existing no-bank path and reports `src=ZEROS`. A half-filled bank is
-// worse than a zero one because it is partly right, so the packer is called by
-// the backend with a size this function chose; the size is either the full
-// kShaderConstantBankBytes or zero, never something in between.
-//
-// SOURCE, CORRECTED 2026-10-27. The bank is BUILT from the Xenos ALU
-// register-file array (registers 0x4000..0x47FF), not read from guest memory:
-// SQ_VS_CONST/SQ_PS_CONST are (base,size) pairs, and the previous producer's
-// guest-memory read at the raw register value (w842: vsVa=000FF000) handed
-// shaders arbitrary bytes as constants. See FillGuestConstantBank below and
-// gpu_cp.h:240-302 for the console model the builder implements.
-
-// MEM-CACHES (d3d12_backend.cpp Present): host cache sizes the backend cannot see.
 std::atomic<size_t> g_memUntileBytes{0}, g_memVsCache{0}, g_memPsCache{0};
 
-// Per-thread constant bank staging buffers (eliminates shared static races across Stage 1 workers).
-static thread_local std::array<uint8_t, mcla::renderer::kShaderConstantBankBytes>
-    s_constBank{};
-static thread_local std::array<uint8_t, mcla::renderer::kShaderConstantBankBytes>
-    s_constBankPs{};  // F-932: the pixel stage's bank
-static thread_local uint32_t s_nativeBankId = 0;
-
-// F-647 census: attempts and each named outcome, counted separately so a soak
-// can read "the producer never ran" and "the producer ran and the guest address
-// was not written" as two different facts.
 StatCtr<uint32_t> s_constBankAttempts{0};
 StatCtr<uint32_t> s_constBankFilled{0};
-StatCtr<uint32_t> s_constBankRefNoRegister{0};  // 0x2307 not present in the CP file
-StatCtr<uint32_t> s_constBankRefNoAddr{0};      // present, value == 0
-StatCtr<uint32_t> s_constBankRefWrap{0};        // va + 4096 leaves the 4 GiB window
-StatCtr<uint32_t> s_constBankRefUnmapped{0};    // IsValid() false
-StatCtr<uint32_t> s_constBankRefReadFailed{0};  // ReadBytes() failed
-// F-647: the descriptor can carry ONE bank (DynamicMeshDesc has a single
-// guestConstBytes/guestConstBytesSize pair, d3d12_backend.h:88-89, and the root
-// signature binds ONE b0 CBV, d3d12_backend.cpp:2676). So the pixel bank is
-// read and REPORTED but not handed over, and this counter is how a soak proves
-// that is a deliberate single-slot decision rather than the pixel bank being
-// invisible. It is not a claim that VS is the correct choice -- it is the only
-// one the descriptor can express.
+StatCtr<uint32_t> s_constBankRefNoRegister{0};
+StatCtr<uint32_t> s_constBankRefNoAddr{0};
+StatCtr<uint32_t> s_constBankRefWrap{0};
+StatCtr<uint32_t> s_constBankRefUnmapped{0};
+StatCtr<uint32_t> s_constBankRefReadFailed{0};
+
 StatCtr<uint32_t> s_constBankPsPresent{0};
 StatCtr<uint32_t> s_constBankPsDroppedNoSlot{0};
 
-// ---------------------------------------------------------------------------
-// F-716 STEP 2, THE INTERPOLATOR REGISTER STATE -- the ONE piece of SQ_PROGRAM_CNTL
-// the pixel interpolant count reads.
-//
-// THE CAPTURE END, CITED. src/gpu_cp.cpp:1170 `CpRegPoke(target, v)` stores every
-// guest TYPE-0/REGISTER write into g_xenosReg[] (gpu_cp.cpp:1043-1061), and
-// src/gpu_cp.cpp:658-661 `CpRegPeek` reads it back; the file's own marker prints
-// the write at gpu_cp.cpp:1179-1182. SQ_PROGRAM_CNTL is register 0x2180
-// (.research/xenia/src/xenia/gpu/register_table.inc:523), and MEASURED on the live
-// boot in build/w704.log:
-//
-//   CP-REG-T0 #17 op=IB base=2180 n=2 written=2 val=1000000E writes=26
-//
-// so the guest DOES write it and it IS captured. Decoded against
-// .research/xenia/src/xenia/gpu/registers.h:127-150 (each *_num_reg is stored
-// MINUS 1): vs_num_reg = 0xE = 14 -> 15 GPRs, ps_num_reg = (val>>8)&0x3F = 0 -> 1
-// GPR, vs_export_count = (val>>20)&0xF = 0 -> 1 interpolator output.
-//
-// 2026-10-05 CORRECTION. That line read "= 1 -> 2 interpolator outputs".
-// Both numbers were wrong, and hand arithmetic catches it: the guest wrote
-// 0x1000000E (CP-REG-T0 #17 base=2180 writes=26, and CP-DRAW-REGS #1 [24/57]
-// r2180=1000000E), so (val>>20)&0xF is 0, not 1 -- the only set bit above
-// bit 19 is bit 28. And registers.h:127-150 documents the field as
-// "Interpolator output count minus 1", so 0 means ONE output.
-//
-// NOT A BEHAVIOURAL DEFECT: vs_export_count appears in this tree only in
-// COMMENTS -- render_thread.cpp, gpu_mmio.h and render_queue.h, zero code
-// reads it. Corrected because a false decode sitting next to a real one is
-// how the next reader repeats it.
-//
-// A CORRECTION WORTH RECORDING, because the obvious index is the wrong one. The
-// name SQ_PGM_RESOURCES_PS = 0x2301 in src/gpu_mmio.h (the enum moved to
-// :79 on 2026-10-05 when a census comment was added above it) is NOT
-// SQ_PROGRAM_CNTL:
-// .research/xenia/src/xenia/gpu/register_table.inc:572 puts 0x2301 at PA_SC_AA_CONFIG
-// and :571 puts 0x2300 at PA_SC_LINE_CNTL, while SQ_PROGRAM_CNTL is 0x2180. The
-// w704 row `CP-REG-T0 #519000 op=IB base=2301 n=1 written=1 val=0000C003` is real
-// and captured, but it is a PA_SC_AA_CONFIG write and its value must not be read as
-// ps_num_reg. src/gpu_mmio.h is not this file's to correct; the note belongs here so
-// the next reader does not repeat it.
-//
-// THE READ END, CITED. CpReadGuestRegisters (declared src/gpu_cp.h:107, defined
-// src/gpu_cp.cpp:5920-5947) is the file's sanctioned read-only, presence-reporting
-// export of that same array; this file already uses it for the constant banks
-// (:830-841). `present == 0` means the guest never wrote the register and the value
-// MUST be treated as meaningless, so this returns 0 -- which is the INITIALISER and
-// NOT "the guest said zero" (see ShaderProgram::psNumReg). Returning 0 there is
-// safe because GetDynamicAddressableRegisterCount ignores ps_num_reg entirely for a
-// program that does not use register dynamic addressing
-// (.research/xenia/src/xenia/gpu/shader.h:938-945).
-//
-// NOT A NEW MARKER. The plumbing is observable on the existing SHADER-UNWRITTEN-REG-
-// READ row's appended `seedRule=` clause, which carries psNumReg and the two masks,
-// so a new marker here would be a second place to census the same fact.
 static uint32_t ReadPsNumRegField() {
     using mcla::gpu::CpReadGuestRegisters;
     constexpr uint32_t kRegSqProgramCntl = 0x2180u;
@@ -2046,24 +2226,10 @@ static uint32_t ReadPsNumRegField() {
     uint32_t val[1] = {0};
     uint32_t pres[1] = {0};
     (void)CpReadGuestRegisters(kIdx, 1u, val, pres);
-    // ps_num_reg occupies bits 8-13 (registers.h:136) and is stored MINUS 1.
+
     return pres[0] ? ((val[0] >> 8) & 0x3Fu) : 0u;
 }
 
-// Fills `out` (a DynamicMeshDesc) with the Xenos constant bank, or leaves it
-// untouched. Returns true when a bank was handed over.
-//
-// THE CONSOLE MODEL (gpu_cp.h:240-302). SQ_VS_CONST (0x2307) / SQ_PS_CONST
-// (0x2308) are (base,size) PAIRS, not addresses: base = bits 0..8, size = bits
-// 12..20 (vec4 count MINUS ONE). A shader's `cN` reads the ALU register-file
-// array at 0x4000 + 4*(base+N), zeros outside the stage's window. The producer
-// is therefore CpBuildShaderConstantBank -- the builder that implements exactly
-// that model -- and NOT a guest-memory read. The previous producer read 4096
-// bytes of guest memory at the RAW register value (w842: vsVa=000FF000), which
-// is not a constant bank at all; shaders consumed arbitrary guest bytes as
-// constants. The builder writes BIG-ENDIAN float4, which is what the backend's
-// single endian site (PackXenosConstantBank, pipeline_cache.cpp:1341-1348)
-// expects and swaps.
 static bool FillGuestConstantBankTo(uint8_t* vsDst, uint8_t* psDst, uint32_t kBankBytes,
                                     D3D12Backend::DynamicMeshDesc& out) {
     using mcla::gpu::CpReadGuestRegisters;
@@ -2073,8 +2239,6 @@ static bool FillGuestConstantBankTo(uint8_t* vsDst, uint8_t* psDst, uint32_t kBa
     using mcla::gpu::kCpRegSqVsConst;
     using mcla::gpu::kCpRegSqPsConst;
 
-    // Both banks' addresses in ONE export call, so the marker and the CP-REGS-
-    // EXPORT row agree on the same snapshot. VS is the one we can hand over.
     static constexpr uint32_t kIdx[2] = {kCpRegSqVsConst, kCpRegSqPsConst};
     uint32_t val[2] = {0, 0};
     uint32_t pres[2] = {0, 0};
@@ -2136,11 +2300,9 @@ static bool FillGuestConstantBankTo(uint8_t* vsDst, uint8_t* psDst, uint32_t kBa
         return false;
     }
 
-    // The only success path. Both fields are set together or neither is, so the
-    // backend can never see a pointer without its size.
     out.guestConstBytes = vsDst;
     out.guestConstBytesSize = kBankBytes;
-    // F-932: build and deliver the pixel stage's bank with the same builder.
+
     CpShaderConstantInfo psInfo{};
     if (CpBuildShaderConstantBank(CpShaderStage::kPixel, psDst,
                                   kBankBytes, &psInfo)) {
@@ -2173,96 +2335,12 @@ static bool FillGuestConstantBankTo(uint8_t* vsDst, uint8_t* psDst, uint32_t kBa
     return true;
 }
 
-bool FillGuestConstantBank(D3D12Backend::DynamicMeshDesc& out) {
-    s_nativeBankId = 0;   // the CP path overwrites the shared buffers
-    return FillGuestConstantBankTo(s_constBank.data(), s_constBankPs.data(),
-                                   mcla::renderer::kShaderConstantBankBytes, out);
-}
+constexpr uint32_t kEnvMagic        = 0x102A1100u;
+constexpr uint32_t kEnvShaderHdrOff = 36u;
+constexpr uint32_t kEnvShaderHdrLen = 24u;
 
-// ---------------------------------------------------------------------------
-// F-716: program IDENTITY, and the envelope this project's translator needs to
-// read it. Both steps were missing, and the second one is a documented DEVIATION
-// from the reference, so it is spelled out here rather than discovered later.
-// ---------------------------------------------------------------------------
-//
-// STEP 1, IDENTITY. The identity of a program is its own BYTES, and the bytes
-// are already on the command: DrawCapturedCommand carries one CpShaderProgram
-// per stage (render_queue.h:411-412) and that record carries the body itself
-// (render_queue.h:322, `body[kCpShaderBodyDwords]`) plus the dword count the
-// PM4_IM_LOAD packet declared (`dwords`, render_queue.h:307). So identity needs
-// no container, no address and no lookup: `body[0..captured)` IS the program.
-//
-// STEP 2, THE ENVELOPE, AND WHY IT IS NOT A PORT. The reference never has one.
-// Measured, in four places:
-//   * command_processor.cc:1574-1576 -- the embedded form hands LoadShader the
-//     RAW PACKET POINTER plus size_dwords: `LoadShader(shader_type,
-//     uint32_t(reader->read_ptr()), reinterpret_cast<uint32_t*>(
-//     reader->read_ptr()), size_dwords)`;
-//   * command_processor.cc:1542-1544 -- the pointer form is the same shape, and
-//     the guest address is a program ADDRESS, not a container address;
-//   * d3d12/pipeline_cache.cc:846-847 -- the shader's identity is a hash of the
-//     raw dwords alone, `XXH3_64bits(host_address, dword_count * sizeof(uint32_t))`,
-//     with no header, no flags and no metadata-size term;
-//   * shader.cc:27-37 -- `Shader` stores the program as a plain
-//     `std::vector<uint32_t> ucode_data_` of that many dwords. There is no
-//     container object anywhere in the reference's shader path.
-// A container is therefore THIS PROJECT'S TRANSLATOR'S PREMISE, not the
-// hardware's: ParseShaderProgram rejects anything whose first dword does not
-// carry the 0x102A11 magic (xenos_shader_ir.cpp:37), and the entry point this
-// stream is required to use, TranslateShaderPinned, goes through it
-// (shader_translator.cpp:1269 -> :1351).
-//
-// So the envelope below is a HOST-SIDE ADAPTER whose only purpose is to hand
-// the existing entry point the guest's own bytes. Its fields split by provenance
-// and the split is not negotiable:
-//   MEASURED, guest data, byte-for-byte:
-//     * the code bytes. Copied, never regenerated.
-//     * shaderSize = the captured dword count * 4. That count is
-//       `size_dwords = start_size & 0xFFFF` (command_processor.cc:1570), the
-//       same field render_queue.h:307 names.
-//     * flags bit 0 (isVertex), from the stage tag the guest's own packet
-//       carried (xenos::ShaderType, command_processor.cc:1567-1568).
-//   HOST-SIDE LAYOUT, chosen so ParseShaderProgram's own arithmetic resolves the
-// code and NOTHING ELSE resolves:
-//     * virtualSize / physicalSize / `so` / physicalOffset, all below.
-//   ZERO, and this is the part that COSTS:
-//     * the metadata tables. fieldC (the svPos register), field10 and
-//       interpolatorInfo are 0, so out.constants is empty (xenos_shader_ir.cpp
-//       :94-98, cto == 0 skips the table) and out.interpolators is empty
-//       (:180-192, :206-216). The vertex-element table is ABSENT BY GUARD, not
-//       by omission: the guard at :167-168 is
-//       `so + 36 + (veStart + veCount + 32) * 4 <= virtualSize`, and the sizes
-//       below make 72 > 60, so it fails and no element is invented.
-//
-// THE COST, STATED PLAINLY, because it is what stops the draw downstream and a
-// reader must not have to rediscover it: with no vertex-element table the
-// program's `vertexElements` is empty, and ReferencedVertexInputs resolves EVERY
-// fetch to usage 0 = POSITION by its own documented fallback
-// (shader_translator.cpp:68-78 -- it matches against vertexElements, and when
-// that list is empty it returns element [0], which does not exist, so the
-// initialised 0 stands). That is a FALLBACK, not a measurement, and the layout
-// gate below refuses on exactly that condition rather than binding a semantic
-// the guest never declared. On the reference this information does not come
-// from the program at all: the vertex elements are the vertex-FETCH hardware's,
-// and the interpolant set is read from the register file
-// (d3d12/pipeline_cache.cc:882 and :915, `interpolator_mask` from
-// SQ_INTERPOLATOR_CNTL). Neither register is captured by this project, which is
-// the named blocker.
+constexpr uint32_t kEnvVirtualSize  = kEnvShaderHdrOff + kEnvShaderHdrLen;
 
-// Envelope geometry. Internal linkage (const), and each value is either a
-// constant of the format being adapted or arithmetic on measured fields.
-constexpr uint32_t kEnvMagic        = 0x102A1100u;  // ParseShaderProgram's (flags & 0xFFFFFF00)
-constexpr uint32_t kEnvShaderHdrOff = 36u;           // the `so` we hand it
-constexpr uint32_t kEnvShaderHdrLen = 24u;           // xenos_shader_ir.cpp kShaderHeaderSize
-// virtualSize only has to cover the container header plus the shader header, and
-// it MUST stay below the vertex-element guard's threshold (72 bytes) so the
-// element table is skipped rather than invented.
-constexpr uint32_t kEnvVirtualSize  = kEnvShaderHdrOff + kEnvShaderHdrLen;  // 60
-
-// One stage's captured program dwords serialized in the byte order
-// ParseShaderProgram reads (big-endian, ReadBE32 at xenos_shader_ir.cpp:9-11),
-// plus the source form that originally supplied them. Returns 0 and sets
-// `sourceOut` to a refusal reason when this stage has no usable bytes.
 static size_t ResolveStageCode(const CpShaderProgram& p,
                               std::vector<uint8_t>& codeOut,
                               const char*& sourceOut) {
@@ -2271,20 +2349,17 @@ static size_t ResolveStageCode(const CpShaderProgram& p,
         sourceOut = "no-im-load";
         return 0;
     }
-    // `captured` may EXCEED the array (render_queue.h:314-315), so the cap is a
-    // precondition, not a clamp: reading past body[255] is an out-of-bounds read.
+
     if (p.captured == 0u || p.captured > kCpShaderBodyDwords) {
         sourceOut = "captured-out-of-range";
         return 0;
     }
     const size_t useDwords = p.captured;
-    // CpExecImLoad reads both PM4_IM_LOAD forms with ReadU32BE, then
-    // CpSnapshotDrawState carries those host-order dwords with the queued draw.
-    // guestAddr is the packet's physical address and is not necessarily the
-    // readable kernel-VA alias that the producer used.
+    const uint32_t* const body = p.BodyData();
+
     codeOut.resize(useDwords * 4u);
     for (size_t i = 0; i < useDwords; ++i) {
-        const uint32_t v = p.body[i];
+        const uint32_t v = body[i];
         codeOut[i * 4 + 0] = static_cast<uint8_t>(v >> 24);
         codeOut[i * 4 + 1] = static_cast<uint8_t>(v >> 16);
         codeOut[i * 4 + 2] = static_cast<uint8_t>(v >> 8);
@@ -2294,7 +2369,6 @@ static size_t ResolveStageCode(const CpShaderProgram& p,
     return codeOut.size();
 }
 
-// R6: ResolveStageCode's return value and `sourceOut` without materialising the byte vector.
 static size_t StageCodeBytes(const CpShaderProgram& p, const char*& sourceOut) {
     sourceOut = "absent";
     if (p.present == 0u) { sourceOut = "no-im-load"; return 0; }
@@ -2303,8 +2377,6 @@ static size_t StageCodeBytes(const CpShaderProgram& p, const char*& sourceOut) {
     return static_cast<size_t>(p.captured) * 4u;
 }
 
-// Word-wise FNV-1a over an envelope, for in-memory translation-cache keys (translate-vs).
-// shortcut: MCLA_KEY_BYTEWISE=1 restores the byte chain for A/B; delete the gate once SC-2 is measured.
 static uint64_t EnvelopeKeyHashBytes(const uint8_t* p, size_t len, uint64_t h) {
     static const bool s_bytewise = [] { const char* e = std::getenv("MCLA_KEY_BYTEWISE"); return e && e[0] == '1'; }();
     size_t i = 0;
@@ -2326,34 +2398,24 @@ static uint64_t EnvelopeKeyHash(const std::vector<uint8_t>& b, uint64_t h) {
     return EnvelopeKeyHashBytes(b.data(), b.size(), h);
 }
 
-// P5 envelope-key memo observability. Counted at each consume site; first 8 of each
-// kind then every 1000th so a long soak stays bounded. A miss is itself informative:
-// it means the (program, generation) changed and the hash was really recomputed.
 static std::atomic<uint64_t> s_envMemoHits{0}, s_envMemoMisses{0};
 static inline void NoteEnvMemo(bool hit) {
     const uint64_t n = hit ? s_envMemoHits.fetch_add(1, std::memory_order_relaxed) + 1
                            : s_envMemoMisses.fetch_add(1, std::memory_order_relaxed) + 1;
     if (n <= 8 || (n % 1000) == 0) {
-        MCLA_LOG_ERROR("EnvelopeMemo {} #{} hits={} misses={}",
+        MCLA_LOG_DEBUG("EnvelopeMemo {} #{} hits={} misses={}",
                       hit ? "hit" : "miss", n,
                       s_envMemoHits.load(std::memory_order_relaxed),
                       s_envMemoMisses.load(std::memory_order_relaxed));
     }
 }
 
-// Swarm p5 round 2: log-only A/B support. The memo's own cadence log names hits/misses
-// but never the arm, so a TEMP-PERF-STAGES row cannot be attributed to on/off on its own.
-// Printed inside the existing once-per-1000-draws logging block: zero draw-path cost,
-// zero change to memo behaviour (default ON, MCLA_NO_ENV_MEMO=1 off).
 std::string TempEnvMemoRow() {
     return " envMemo=" + std::string(s_envMemoOn ? "on" : "off") +
            " emHits=" + std::to_string(s_envMemoHits.load(std::memory_order_relaxed)) +
            " emMiss=" + std::to_string(s_envMemoMisses.load(std::memory_order_relaxed));
 }
 
-// Wraps guest code bytes in the minimum container ParseShaderProgram accepts.
-// Returns false if the code is empty. `isVertex` comes from the guest's own
-// stage tag; nothing else here is a guest fact.
 static bool BuildProgramEnvelope(const uint8_t* code, size_t codeBytes,
                                  bool isVertex, std::vector<uint8_t>& envOut) {
     if (code == nullptr || codeBytes == 0u) return false;
@@ -2365,73 +2427,25 @@ static bool BuildProgramEnvelope(const uint8_t* code, size_t codeBytes,
         d[off + 2] = static_cast<uint8_t>(v >> 8);
         d[off + 3] = static_cast<uint8_t>(v);
     };
-    put(0,  kEnvMagic | (isVertex ? 1u : 0u));  // bit 0 == isVertex (xenos_shader_ir.cpp:44)
-    put(4,  kEnvVirtualSize);                   // >= so + 24 (guard at :47)
-    put(8,  static_cast<uint32_t>(codeBytes));   // physicalSize; :41 wants vsize+psize <= size
-    // +12/+16/+20 are not read by the parser; 0x10 (cto) must be 0 so the
-    // constant table is skipped rather than read (:94-98).
-    put(24, kEnvShaderHdrOff);                   // `so`
-    put(28, 0);                                  // f1C: must be 0 (:40)
-    put(32, 0);                                  // f20: must be 0 (:40)
-    put(kEnvShaderHdrOff + 0,  0);               // physicalOffset -> code sits at virtualSize
-    put(kEnvShaderHdrOff + 4,  static_cast<uint32_t>(codeBytes));  // shaderSize, MEASURED
-    put(kEnvShaderHdrOff + 8,  0);               // unused by the parser
-    put(kEnvShaderHdrOff + 12, 0);               // fieldC: the svPos register -- NOT MEASURED
-    put(kEnvShaderHdrOff + 16, 0);               // field10 -- NOT MEASURED
-    put(kEnvShaderHdrOff + 20, 0);               // interpolatorInfo: 0 interpolants
+    put(0,  kEnvMagic | (isVertex ? 1u : 0u));
+    put(4,  kEnvVirtualSize);
+    put(8,  static_cast<uint32_t>(codeBytes));
+
+    put(24, kEnvShaderHdrOff);
+    put(28, 0);
+    put(32, 0);
+    put(kEnvShaderHdrOff + 0,  0);
+    put(kEnvShaderHdrOff + 4,  static_cast<uint32_t>(codeBytes));
+    put(kEnvShaderHdrOff + 8,  0);
+    put(kEnvShaderHdrOff + 12, 0);
+    put(kEnvShaderHdrOff + 16, 0);
+    put(kEnvShaderHdrOff + 20, 0);
     std::memcpy(d + kEnvVirtualSize, code, codeBytes);
     return true;
 }
 
-// F-720: how many BYTES one vfetch instruction actually consumes of the vertex,
-// as the reference computes it.
-//
-// WHY THIS IS NOT `CpXenosFormatBytes`. That function IS exported
-// (render_queue.h:785) and it is the right table -- but its signature is
-// `uint32_t(uint32_t fmt)`: ONE argument, NO components. It is therefore
-// GetVertexFormatNeededWords(fmt, 0b1111) * 4, the size for ALL FOUR components,
-// which is NOT what the fetch reads when the destination swizzle selects a
-// subset. The reference does not use the all-components size: it builds
-// `used_result_components` from the destination swizzle FIRST
-// (.research/xenia/src/xenia/gpu/shader_interpreter.cc:1019-1026) and only then
-// asks for the words (:1027-1028). So the components argument this arithmetic
-// needs does not exist in the form available, and the raw-word formula below is
-// used instead, transcribed from xenos.h:648-683 -- as instructed, because
-// recomputing the popcount is the only way to honour the swizzle.
-//
-// WHY NOT `el.fmt.bytes` EITHER, even though it is on the struct already:
-// it is the same all-components number, carried once at the producer
-// (gpu_cp.cpp:3898, `CpXenosFormatBytes(e.formatXenos)`). Using it would make
-// the accounting over-count any swizzle that drops a component, which would
-// understate bytesUnaccounted -- i.e. the check would stop being able to fail.
-//
-// MEASURED (build/w686.log, CP-FETCHVB-DESC #1 / #3, the two live streams):
-//   element 0  vf=57 dstSwizzle=0xA88 -> used=0b0111 -> mask 0b0111 -> 3 -> 12 B
-//   element 1  vf=38 dstSwizzle=0x688 -> used=0b1111 -> mask 0b1111 -> 4 -> 16 B
-//   draw 2 e0  vf=37 dstSwizzle=0xB48 -> used=0b0011 -> mask 0b0011 -> 2 ->  8 B
-// and the same two vfetch words appear verbatim in the guest microcode itself,
-// CP-SHADER-BODY #3 body[9..11] = 30081000 00393A88 00000007 and body[12..14]
-// = 00080000 40263688 00000300, which decode to the same five fields.
-// so draw 1 accounts 12 + 16 = 28 = its stride and draw 2 accounts 8 = its
-// stride, both exactly. For THESE three elements all-components and
-// swizzle-narrowed happen to AGREE (each swizzle selects every component its
-// format carries), so CpXenosFormatBytes would print the same numbers today;
-// over all 16 ids x 4096 swizzles the two disagree on 53.59% of the pairs
-// (e.g. vf=6 swizzle=0x924: 0 B here vs 4 B there), which is why the
-// distinction is a comment and not a bug report.
-//
-// GetVertexFormatNeededWords returns a 4-BIT MASK of needed dwords, NOT a
-// COUNT (xenos.h:665-667 return `0b0010` for two words, and the reference
-// iterates it as a mask at shader_interpreter.cc:1036-1039). The byte count is
-// therefore popcount(mask) * 4. Passing the mask through as a count would give
-// 28 and 60 bytes here, i.e. 7x and 15x the truth.
-//
-// Every id outside the 16 of xenos.h:602-619 (including kUndefined == 0) hits
-// the reference's `default: assert_unhandled_case` arm, so this returns 0 and
-// the CALLER refuses on it rather than inventing a size.
 static uint32_t CpVfetchBytesForSwizzle(uint32_t xenosFormat, uint32_t dstSwizzle) {
-    // used_result_components, shader_interpreter.cc:1020-1026 verbatim: four
-    // 3-bit selectors, each naming a component when its value is <= 3.
+
     uint32_t used = 0u;
     for (uint32_t i = 0u; i < 4u; ++i) {
         const uint32_t sel = (dstSwizzle >> (3u * i)) & 0x7u;
@@ -2439,38 +2453,33 @@ static uint32_t CpVfetchBytesForSwizzle(uint32_t xenosFormat, uint32_t dstSwizzl
             used |= (1u << sel);
         }
     }
-    // xenos.h:651-653 returns 0 for used_components == 0 BEFORE the switch, so
-    // this guard is not cosmetic: without it k_8_8_8_8 / k_2_10_10_10 would
-    // report one dword for a swizzle that selects no component at all. Found by
-    // the differential test over all 16 ids x 4096 swizzles (512 mismatches,
-    // exactly 2 formats x the 256 swizzles whose four selectors are all > 3).
+
     if (used == 0u) {
         return 0u;
     }
-    uint32_t mask = 0u;  // the 4-bit dword mask of xenos.h:648-683
+    uint32_t mask = 0u;
     switch (xenosFormat) {
-        case 6: case 7:                                   // k_8_8_8_8, k_2_10_10_10
+        case 6: case 7:
             mask = 0b0001; break;
-        case 16: case 17:                                 // k_10_11_11, k_11_11_10
+        case 16: case 17:
             mask = (used & 0b0111) ? 0b0001 : 0b0000; break;
-        case 25: case 31:                                 // k_16_16, k_16_16_FLOAT
+        case 25: case 31:
             mask = (used & 0b0011) ? 0b0001 : 0b0000; break;
-        case 26: case 32:                                 // k_16_16_16_16(_FLOAT)
+        case 26: case 32:
             mask = ((used & 0b0011) ? 0b0001 : 0b0000) |
                    ((used & 0b1100) ? 0b0010 : 0b0000); break;
-        case 33: case 36:                                 // k_32, k_32_FLOAT
+        case 33: case 36:
             mask = used & 0b0001; break;
-        case 34: case 37:                                 // k_32_32(_FLOAT)
+        case 34: case 37:
             mask = used & 0b0011; break;
-        case 35: case 38:                                 // k_32_32_32_32(_FLOAT)
+        case 35: case 38:
             mask = used; break;
-        case 57:                                          // k_32_32_32_FLOAT
+        case 57:
             mask = used & 0b0111; break;
         default:
-            return 0u;  // kUndefined and every unnamed id: a refusal, not a size
+            return 0u;
     }
-    // popcount of a 4-bit mask, written out rather than <bit>'s so this file
-    // gains no include.
+
     return ((mask & 1u) + ((mask >> 1) & 1u) + ((mask >> 2) & 1u) +
             ((mask >> 3) & 1u)) * 4u;
 }
@@ -2483,7 +2492,7 @@ void RenderThread::LogPipeRow(const DrawCapturedCommand& dc,
         s_pipeLogged.fetch_add(1, std::memory_order_relaxed) + 1u;
     const uint32_t n = static_cast<uint32_t>(prep.drawSeq);
     auto& guestMem = mcla::kernel::GuestMemoryHeap::Instance();
-    if (pn > 8u && (pn % 20000u) != 0u) return;  // MD-32: was 200
+    if (pn > 8u && (pn % 20000u) != 0u) return;
     MCLA_LOG_WARN(
         "DRAW-CP-PIPE #{} draw={} stop={} | vsSrc={} vsB={} psSrc={} "
         "psB={} | envelope={} parsed={} vsElements={} vsInstrs={} "
@@ -2526,10 +2535,7 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
             if (!d3d12Initialized_) {
                 if (backend_.Initialize(static_cast<HWND>(init.hwnd), init.width, init.height)) {
                     d3d12Initialized_ = true;
-                    // F-899: the guest draws its frame as a BURST and swaps once.
-                    // Batching is what makes the burst land in one command list
-                    // instead of being refused 552,600 times by BeginFrame's
-                    // latch (measured, build/g919.log).
+
                     backend_.SetBatchDrawFrames(true);
                     MCLA_LOG_INFO("RenderThread: D3D12 initialized ({}x{})", init.width, init.height);
                 } else {
@@ -2557,63 +2563,62 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
             const auto& p = std::get<PresentCommand>(cmd.data);
             static StatCtr<uint32_t> presentCount{0};
             const uint32_t n = presentCount.fetch_add(1) + 1;
-            // B4 (T41.4b): the 33 ms heartbeat enqueues exactly
-            // {frameNumber=0, obj=0, swapInfo=0}, so it can be told apart from a
-            // guest PresentKick without guessing. Counting them as PRESENT made
-            // the marker measure our own timer, not the guest (w102: 60 PRESENT
-            // lines, all heartbeat). The heartbeat line deliberately avoids the
-            // substring "PRESENT" because soak_census counts matching LINES
-            // (F-054 discipline): a guest-driven PRESENT count is now real.
-            // F-610: that test is now the single IsHeartbeatPresent() in
-            // render_queue.h, shared with the queue's shed policy so the two
-            // cannot drift and disagree about which PRESENT is which.
+
             const bool heartbeat = IsHeartbeatPresent(cmd);
             if (!heartbeat) {
                 STALL_STAGE("pr-harvest");
                 mcla::native::D3D12Backend::ClearFrameTextures();
                 (void)HarvestWriteWatchForRenderThread(true, p.enqNs);
+                static const int s_ringAt = []() {
+                    const char* e = std::getenv("MCLA_P0_RING_AT");
+                    return e ? std::atoi(e) : 0;
+                }();
+                static const auto s_ringT0 = std::chrono::steady_clock::now();
+                static std::atomic<bool> s_ringDone{false};
+                if (s_ringAt > 0 && !s_ringDone.load(std::memory_order_relaxed) &&
+                    std::chrono::duration_cast<std::chrono::seconds>(
+                        std::chrono::steady_clock::now() - s_ringT0).count() >= s_ringAt) {
+                    s_ringDone.store(true, std::memory_order_relaxed);
+                    mcla::p0ring::Dump("timer");
+                }
+                static const int s_f9ForceAt = []() {
+                    const char* e = std::getenv("MCLA_F9_FORCE_AT");
+                    return e ? std::atoi(e) : 0;
+                }();
+                if (s_f9ForceAt > 0 && backend_.PresentedFrames() >= static_cast<uint64_t>(s_f9ForceAt)) {
+                    static std::atomic<bool> s_f9ForceDone{false};
+                    if (!s_f9ForceDone.exchange(true, std::memory_order_relaxed))
+                        backend_.F9RequestCapture(0.5f, 0.5f);
+                }
             }
-            // F-899: THE GUEST'S SWAP IS WHERE THE FRAME ENDS.
-            //
-            // MEASURED, build/g919.log: CP-DRAW-CENSUS enqueued=553,926 draw
-            // commands, CP: XE_SWAP-EMIT #3400, and the host had presented 500
-            // times in the WHOLE run with `drawn=1` -- because BeginFrame() was
-            // called once per draw and its already-in-frame latch refused
-            // 552,600 of them. The frame never ended, so nothing the guest drew
-            // could reach the window.
-            //
-            // This is the boundary the backend never had: the accumulated list
-            // (every draw since the last swap) is closed, resolved into the
-            // scan-out surface and presented exactly once, HERE, where the
-            // guest itself swaps. A heartbeat present is our own 33 ms timer,
-            // not a guest frame, so it does not end the guest's frame.
-            // F-610: one-way latch, declared ahead of present/blit so the success
-            // path can set it. Once any real guest content has been drawn or blitted,
-            // no synthetic fallback may ever paint again.
+
             static std::atomic<bool> s_guestContentSeen{false};
 
+            bool flushedDraw = false;
             if (!heartbeat) {
                 STALL_STAGE("pr-flush");
-                if (backend_.FlushDrawFrame())
+                if (backend_.FlushDrawFrame()) {
                     s_1sFlushOk.fetch_add(1, std::memory_order_relaxed);
-                else
+                    flushedDraw = true;
+                } else {
                     s_1sFlushEmpty.fetch_add(1, std::memory_order_relaxed);
+                }
                 backend_.PollPendingOcclusionQueries();
-                // Subagent 1 fix: latch guest content seen so subsequent heartbeat
-                // ticks do not paint fallback clears over the drawn frame (ga058).
+
                 s_guestContentSeen.store(true, std::memory_order_relaxed);
             } else {
                 backend_.PollPendingOcclusionQueries();
             }
             MaybeLogRender1s();
+            if (flushedDraw) {
+                g_lastGuestPresentNs.store(NowNs(), std::memory_order_relaxed);
+                break;
+            }
+            if (backend_.PresentedFrames() > 0) {
+                break;
+            }
             if (n <= 10 || (n % 120) == 0) {
-                // T43.18 (2026-10-13): mainwait=* is the TAIL-LIGHT for the
-                // main thread's latest park (published uncapped by the
-                // main-park probes; xdm.h). The probe rows cap at 200 early
-                // in the run, so without this the TAIL of a soak is dark.
-                // mainwait_age_ms = heartbeat-now minus stamp: large age =
-                // stale stamp (thread moved on or died), small age = parked
-                // there now. 0 handle = no main park observed yet.
+
                 const uint32_t mwH =
                     g_mainParkHandle.load(std::memory_order_relaxed);
                 const uint32_t mwLr =
@@ -2633,102 +2638,16 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
                     p.obj, p.swapInfo, p.surfaceVA, mwH, mwLr, mwAge);
             }
 
-            // F-610: stamp a guest present for the heartbeat's suppression
-            // window. Without this the 30 Hz beat competes with a guest that
-            // is already presenting and both are counted as the same signal.
             if (!heartbeat) {
                 g_lastGuestPresentNs.store(NowNs(), std::memory_order_relaxed);
             }
 
-            // F-610: the software per-PRESENT pacer (Sleep to kTargetFrameSeconds
-            // here) is REMOVED. It was the third of three throttles stacked on
-            // one frame: the 33 ms heartbeat thread, this Sleep, and
-            // Present(1,0) in the backend (src/d3d12_backend.cpp:1496, :1922).
-            // Present(1,0) blocks on the real vsync deadline, so the Sleep
-            // could only add up to 33 ms of pure latency per guest frame on top
-            // of a wait that already enforces the frame period. The heartbeat
-            // cadence (kHeartbeatIntervalMs) is now the only software clock, and
-            // the swapchain is the only frame deadline.
-
-            // W5: sample average color for logs. W6: full-viewport blit of
-            // the guest framebuffer when swapInfo is a high guest VA.
-            // W7: if swapInfo is a swap-table slot (C71D81xx family or
-            // samples as near-zero), use the resolved surface VA instead.
             float cr = 0.0f, cg = 0.0f, cb = 0.0f;
             bool blitOk = false;
-            // F-762: set when the whole-surface census refused this VA. It is
-            // separate from blitOk on purpose: blitOk=false means "no guest
-            // pixels reached the buffer", and the block below answers that by
-            // showing the measured clear colour. surfaceRefused means "the
-            // bytes we read are not a surface", and the honest answer to THAT
-            // is to touch nothing at all, so the two must not share a branch.
+
             bool surfaceRefused = false;
             bool coherent = false;
 
-            // F-610: s_guestContentSeen is declared above ahead of FlushDrawFrame.
-
-            // =================================================================
-            // F-XXX (2026-10-21, fix_present2): WHICH SURFACE DOES THE GUEST'S
-            // PRESENT NAME? What was here, and why it was structurally wrong.
-            //
-            // WHAT WAS HERE. `blitVA = p.swapInfo` -- the guest's PresentKick r4
-            // -- behind a swap-table family test (0xC71D8180..0xC71D81E0) that
-            // the guest never satisfies, so EVERY guest present read a 4-byte
-            // flip-timestamp SLOT as a 1280x720 pixel buffer (3,686,400 bytes
-            // out of the guest's heap). The census then refused every one of
-            // them (GUEST-SURFACE-UNCOHERENT-REFUSED: 8 rows in build/w852.log,
-            // 9 in build/w854.log) -- and THAT REFUSAL WAS RIGHT. The ADDRESS
-            // SELECTION was wrong, not the census.
-            //
-            // THE GUEST'S OWN FACTS (measured; none of them inferred):
-            //  * PresentKick's r4 is a swap-table SLOT, not a framebuffer. The
-            //    HOST writes the flip timestamp into it:
-            //    src/gpu_device.cpp:6680-6683 writes
-            //    tableBase + (((queued+k)&7)+16)*4 with the timebase, and the
-            //    guest's own bytes reserve the same two slots per kick.
-            //    MEASURED: SWAP-FILL #3 table=B7AF0040; PRESENT-KICK-CENSUS
-            //    fb=B7AF0080, B7AF0084, ... B7AF009C -- i.e. slot 16+n at
-            //    0xB7AF0040 + (16+n)*4. The old family test looked for
-            //    0xC71D8180..0xC71D81E0, which is not this table at all.
-            //  * The console's own answer to "which surface is displayed" is the
-            //    RB copy destination: RB_COPY_DEST_BASE (Xenos register 0x2319)
-            //    is where the copy unit puts the rendered frame -- xenia
-            //    xenos.h:911-915: "Xenos copies EDRAM contents to a tiled 2D or
-            //    3D texture (resolves) by drawing primitives with the EDRAM mode
-            //    EdramMode::kCopy" -- and the guest's VdSwap publishes that same
-            //    buffer to the display engine (xenia
-            //    xboxkrnl_video.cc:352-360: VdSwap's 8th argument is
-            //    "lpdword_t frontbuffer_ptr, ptr to frontbuffer address", and
-            //    the kernel turns it into the physical address it writes into
-            //    the PM4_XE_SWAP packet at :424-429).
-            //  * The RUNNING value is in the guest's own Xenos register file:
-            //    mcla::gpu::CpGuestRenderTargetInfo() (src/gpu_cp.cpp:6713).
-            //    MEASURED (the GUEST-RT-RESOLVE rows of build/w852.log and
-            //    build/w854.log): RB_COPY_DEST_BASE=17E98000 and 185C8000 (two
-            //    front buffers, alternating), RB_COPY_DEST_PITCH=02D00500 =>
-            //    pitch 1280, height 720 (registers.h:887-897, 14 bits each),
-            //    RB_MODECONTROL=6 (EdramMode::kCopy) or 4 (kColorDepth).
-            //
-            // SO THE BLIT SOURCE IS THE GUEST'S FRONT BUFFER, and its pool byte
-            // comes from the ONE translation this tree has for a console
-            // physical address: mcla::boot::TranslatePhysViewToPoolVa
-            // (src/boot_host.h:222 -> src/boot_host.cpp:312-328), whose rule is
-            // poolVa = kPhysLowRegionVa + pa (0xA0000000 + pa) for every pa in
-            // the console's physical window.
-            //
-            // WHAT THIS DOES NOT CLAIM: it does not make the front buffer hold
-            // a frame. This host does not model the RB copy unit, so the bytes
-            // at RB_COPY_DEST_BASE are whatever the guest's allocator left
-            // there. The census below therefore refuses them (a surface with a
-            // single colour over its whole area is not evidence of a drawn
-            // region -- see the SURFACE-EMPTY refusal), and a refusal touches
-            // no memory.
-            //
-            // THE HEARTBEAT IS NOT A REFUSAL. IsHeartbeatPresent(cmd) is the
-            // tree's single test for "this PRESENT is the host's own 33 ms
-            // heartbeat" (F-610), so the heartbeat keeps its clear-only
-            // behaviour and is NOT counted as a missing surface.
-            // =================================================================
             uint32_t blitVA = 0;
             uint32_t blitPhys = 0;
             const char* blitSrc = "heartbeat-no-guest-present";
@@ -2739,16 +2658,11 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
                 blitPhys = rt.copyDestBase;
                 if (blitPhys != 0) {
                     if (blitPhys >= mcla::kernel::kConsolePhysicalBytes) {
-                        // Outside the console's 512 MiB physical window: no byte
-                        // anywhere in this tree can be this address, and the `|`
-                        // below would corrupt it, so it is refused by name.
+
                         blitSrc = "guest-rb-copy-dest-outside-console-window";
                     } else {
                         uint32_t poolVa = 0;
-                        // Register this site with the F-640 census ONCE, so the
-                        // summary row's `adopted_sites` counts it and a
-                        // `dropped=0` beside it is read as a measurement rather
-                        // than as "nothing was ever routed here" (F-057(6)).
+
                         static const bool kRegistered = [] {
                             mcla::boot::RegisterPhysAliasWriter(
                                 "render_thread.cpp:present-front-buffer");
@@ -2770,11 +2684,7 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
                     }
                 }
                 if (blitVA == 0) {
-                    // No surface could be named. Nothing is blitted and nothing
-                    // is substituted: the back buffer keeps the bytes it already
-                    // holds and the window keeps what it was already showing.
-                    // The row says WHICH of the named reasons applied, so a
-                    // zero here is a counted refusal and not a silence.
+
                     surfaceRefused = true;
                     static StatCtr<uint64_t> noSurface{0};
                     const uint64_t sn = noSurface.fetch_add(1) + 1;
@@ -2793,12 +2703,10 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
                             sn, blitSrc, blitPhys, p.surfaceVA, p.swapInfo, sn);
                 }
             }
-            // Note: the heartbeat leaves blitVA=0 -> clear-only, as before.
 
             if (blitVA != 0) {
                 auto& guestMem = mcla::kernel::GuestMemoryHeap::Instance();
-                // Prefer full 1280x720 linear 32bpp; fall back to 640x360 if
-                // the larger ReadBytes is not valid (page still uncommitted).
+
                 static std::vector<uint8_t> fbBuf;
                 constexpr uint32_t kFullW = 1280, kFullH = 720;
                 constexpr uint32_t kHalfW = 640, kHalfH = 360;
@@ -2817,97 +2725,18 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
                 }
 
                 if (fbW != 0) {
-                    // =================================================================
-                    // F-762: THE GATE. Refusing, by name, a surface whose bytes do
-                    // not describe anything the guest drew.
-                    //
-                    // WHAT WAS HERE AND WHY IT GATED NOTHING. Directly below this
-                    // block sat a 16x16 grid sampler (sampleCount = 16*16 = 256
-                    // points, sx = x * (fbW / 16)). It read 256 of 921600 pixels
-                    // = 0.0278% of the surface, averaged them into cr/cg/cb, and
-                    // from that average derived a boolean named nearBlack. Two
-                    // things are wrong with that and they are separate defects:
-                    //
-                    //   (a) IT GATED NOTHING. nearBlack's only consumer was a log
-                    //       line. The upload call sat outside any test of it, so
-                    //       3,686,400 bytes reached the back buffer on the
-                    //       strength of a number that was only ever printed. The
-                    //       real gate on this path is a frame-OWNERSHIP test
-                    //       further down (does the draw path own the buffer), which
-                    //       is a different question and answered "yes, go ahead".
-                    //   (b) IT COULD NOT HAVE GATED ANYTHING. A mean of 256 points
-                    //       estimates the surface's MODAL value, and the modal
-                    //       value of never-written memory is zero, which is also
-                    //       the modal value of a legitimately black frame. No
-                    //       threshold on a modal estimate separates those two. The
-                    //       measured disagreement is in the block comment on
-                    //       GuestSurfaceCensus in d3d12_backend.h.
-                    //
-                    // WHAT REPLACES IT. A whole-surface census (every pixel, no
-                    // stride, no sampling) and one placement-invariant statistic
-                    // derived from it, because the log records which colours a
-                    // surface holds but not which pixel holds which colour, so a
-                    // geometric test would be answering a question nobody
-                    // measured. rareFraction asks how much of the non-background
-                    // mass sits in colours that occur at most 8 times in the
-                    // whole surface. A drawn region is one colour repeated
-                    // thousands of times and scores 0.000000; allocator debris
-                    // scores 0.388073. Both numbers are read off rows in
-                    // build/w717.log; the derivation and the measured error rate
-                    // are on the struct.
-                    //
-                    // WHAT A REFUSAL DOES. Nothing. Not a substitute colour, not
-                    // a held copy of the last good frame, not a clamp, not the
-                    // placeholder constant -- charter F-609 forbids inventing a
-                    // pixel and the placeholder is the synthetic image F-758
-                    // deleted. surfaceRefused carries that decision past the
-                    // fallback block below so the fallback is skipped entirely:
-                    // the back buffer keeps the bytes it already holds and the
-                    // window keeps what it was already showing, which is the only
-                    // honest state when there is no guest content to put there.
-                    // =================================================================
+
                     STALL_STAGE("pr-census");
                     GuestSurfaceCensus census{};
                     CensusGuestSurface(fbBuf.data(), fbW, fbH, &census);
                     coherent = GuestSurfaceIsCoherent(census);
-                    // F-XXX (2026-10-21, fix_present2): AN EMPTY SURFACE IS NOT
-                    // A SURFACE. GuestSurfaceIsCoherent ACCEPTS a uniform
-                    // surface -- "one single value -> ACCEPT: a uniform
-                    // surface. Black is a measurement, and there is no scattered
-                    // content in it to be wrong about"
-                    // (src/d3d12_backend.h:1684-1686) -- and that was safe
-                    // while the surface being walked was the guest's
-                    // flip-timestamp SLOT (3.7 MB of heap debris, refused for a
-                    // different reason). It is NOT safe now that the source is
-                    // the console's own front buffer: this host does not model
-                    // the RB copy unit, so the bytes at RB_COPY_DEST_BASE are
-                    // UNWRITTEN, the walk sees ONE colour over the whole
-                    // 1280x720 area, the uniform branch would ACCEPT it, and
-                    // the upload would then paint a BLANK surface over the frame
-                    // the draw path had already resolved into the back buffer
-                    // -- and nothing downstream would stop it, because
-                    // PresentBgra RELEASES the draw-path latch for a guest
-                    // PRESENT (src/d3d12_backend.cpp:6110-6118). A blank blit is
-                    // worse than no blit, so the uniform branch REFUSES HERE,
-                    // by name.
-                    //
-                    // FALSIFIER: a GUEST-SURFACE-COHERENT row with distinct=1
-                    // on a surface the guest really drew would refute this. On
-                    // the surfaces this log contains the measured distinct
-                    // values are 2 (the drawn one) and 319 (the refused debris),
-                    // so no MEASURED case changes; the only case that changes is
-                    // the one the census never saw, because the old source was
-                    // not a surface at all.
+
                     const bool emptySurface = (census.distinct <= 1);
                     if (coherent && emptySurface) {
                         coherent = false;
                     }
                     if (coherent) {
-                        // Logged on the accepting side too, and deliberately: the
-                        // threshold is calibrated on the two drawn surfaces this
-                        // log contains and on nothing else, so every acceptance has
-                        // to carry the numbers it was accepted on. A threshold
-                        // moved on evidence needs the evidence in the log.
+
                         static StatCtr<uint64_t> coherentCount{0};
                         const uint64_t cn = coherentCount.fetch_add(1) + 1;
                         if (cn <= 8 || (cn % 120) == 0)
@@ -2932,17 +2761,7 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
                                           kGuestCensusRareCount);
                     } else {
                         surfaceRefused = true;
-                        // F-XXX (2026-10-21, fix_present2): WHY, IN ONE WORD.
-                        // The old prose asserted "scattered bright debris"
-                        // unconditionally, which is FALSE for a surface that
-                        // holds a single colour: that is an EMPTY surface, not
-                        // debris, and the two have different causes and need
-                        // different words. The distinction is MEASURED, not
-                        // asserted: distinct == 1 means one rgba value over the
-                        // whole 1280x720 area, so the bytes hold no region at
-                        // all. That is the guest's front-buffer case on this
-                        // host, because the RB copy unit is not modelled and
-                        // nothing is ever written there.
+
                         const char* why =
                             emptySurface ? "SURFACE-EMPTY" : "SURFACE-DEBRIS";
                         static StatCtr<uint64_t> uncoherentCount{0};
@@ -3004,7 +2823,7 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
                             const uint32_t sx = x * (fbW / 16);
                             const uint32_t sy = y * (fbH / 16);
                             const uint32_t off = (sy * fbW + sx) * 4;
-                            // LE 32bpp in guest memory: treat as RGBA bytes.
+
                             sumR += fbBuf[off + 0];
                             sumG += fbBuf[off + 1];
                             sumB += fbBuf[off + 2];
@@ -3013,13 +2832,7 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
                     cr = static_cast<float>(sumR / sampleCount) / 255.0f;
                     cg = static_cast<float>(sumG / sampleCount) / 255.0f;
                     cb = static_cast<float>(sumB / sampleCount) / 255.0f;
-                    // F-610: the near-black clamp that used to live here
-                    // (0.02 -> dark blue) is REMOVED. It rewrote the measured
-                    // colour, so a genuinely black guest frame and a frame that
-                    // never rendered were reported as the same dark blue, in
-                    // the log AND in the fallback clear. cr/cg/cb now carry the
-                    // sampled value unmodified; near-black is flagged as a
-                    // separate signal instead of being repainted.
+
                     const bool nearBlack = (cr + cg + cb) < 0.02f;
                     if (nearBlack) {
                         static StatCtr<uint32_t> blackCount{0};
@@ -3049,9 +2862,7 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
                     } else {
                         STALL_STAGE("pr-tail");
                         blitOk = true;
-                        // F-610: latch the gradient fallback off for good. From
-                        // here on the fallback path can only clear, never paint
-                        // synthetic pixels over a guest frame.
+
                         s_guestContentSeen.store(true, std::memory_order_relaxed);
                         static StatCtr<uint32_t> blitCount{0};
                         const uint32_t bn = blitCount.fetch_add(1) + 1;
@@ -3063,143 +2874,24 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
                     }
                   }
                 } else if (n <= 8 || (n % 240) == 0) {
-                    // F-762: this arm is reached ONLY when fbW == 0, i.e. the
-                    // guest read itself failed. It used to hang off the same
-                    // condition as the upload, and with the census gate in
-                    // between that would have made a REFUSED surface report
-                    // "read failed" -- a false statement about a read that
-                    // succeeded and returned 3,686,400 bytes. The two are now
-                    // nested so the arm keeps meaning exactly what it says.
+
                     MCLA_LOG_WARN("PRESENT-FB read failed va={:08X} src={} "
                                   "phys={:08X} (fb={:08X})",
                                   blitVA, blitSrc, blitPhys, p.swapInfo);
                 }
             }
 
-            // F-762: surfaceRefused short-circuits this whole block. Everything
-            // below answers "no guest pixels arrived", and its answer is to show
-            // the measured clear colour, which is a SUBSTITUTION for a surface
-            // that was read successfully and found not to be one. For a refusal
-            // there is no measured colour to show and nothing to substitute, so
-            // the frame is left alone: no upload, no clear, no synthetic image,
-            // and the back buffer keeps the bytes it already holds. That is the
-            // same contract the ledger-driven refusal downstream already uses,
-            // for the same reason.
             if (!blitOk && !surfaceRefused) {
-                // F-610: the gradient fallback is GATED on a one-way latch. It
-                // used to run on every present with no blitVA (heartbeat) or a
-                // failed read, which meant a guest frame that was genuinely
-                // black, or a guest frame whose surface read failed, got a
-                // synthetic image painted over it — the one case where a
-                // diagnostic must not be allowed to speak. Now: once ANY real
-                // guest framebuffer has blitted successfully (s_guestContentSeen,
-                // set at the PRESENT-BLIT success below and never cleared), the
-                // gradient is never painted again; the fallback degrades to a
-                // plain clear of the MEASURED colour, so black stays black and a
-                // read failure stays a read failure (already logged as
-                // PRESENT-FB read failed). SYNTHETIC: REMOVAL TRIGGER: delete
-                // this whole block once every present carries a readable
-                // surface VA, i.e. no soak ever hits PRESENT-FB read failed and
-                // blitVA is never 0 outside the heartbeat.
+
                 if (s_guestContentSeen.load(std::memory_order_relaxed)) {
-                    // F-725: THE REDUNDANT FRAME IS GONE, and the measurement is
-                    // structural rather than statistical.
-                    //
-                    // This used to be:
-                    //     if (backend_.BeginFrame()) {
-                    //         backend_.ClearAndPresent(cr, cg, cb, 1.0f);
-                    //         backend_.AbandonFrame("present-fallback-clear");
-                    //     }
-                    //
-                    // ClearAndPresent's FIRST act is MayWriteBackBuffer
-                    // (d3d12_backend.cpp:3918), which is where a clear that loses
-                    // to the draw path is refused and counted. Its BeginFrame()
-                    // is at :3921, i.e. AFTER the refusal test, and it is
-                    // guarded by `if (!m_inFrame)`. So once a draw has presented:
-                    //     outer BeginFrame()   -> succeeds, sets m_inFrame
-                    //     ClearAndPresent()    -> refused at :3918, returns false,
-                    //                            having reached neither its own
-                    //                            BeginFrame nor any command
-                    //     outer AbandonFrame()  -> closes the list, releases the
-                    //                            latch, counts an abandon
-                    // The frame that was opened had no recorded command in it and
-                    // was never executed. It is a pure open/close pair, once per
-                    // heartbeat present, forever.
-                    //
-                    // MEASURED on build/w699.log. FRAME-OWNER REFUSED runs
-                    // #1..#4800 at 30.058/s (05:28:28.696 -> 05:31:08.364,
-                    // 159.668 s) and D3D12-FRAME-ABANDONED #200..#5000 at
-                    // 30.055/s (05:28:34.449 -> 05:31:14.160, 159.711 s). Those
-                    // two rates are the same to three decimal places and the two
-                    // counters are the same magnitude, so one refused clear
-                    // produced exactly one abandon, every time. The `beganFrame`
-                    // field proves the accounting closes: 5381-581 = 4800
-                    // BeginFrame successes across exactly 5000-200 = 4800
-                    // abandons.
-                    //
-                    // The rate is not a spin and does not have to be treated as
-                    // one: it is exactly the heartbeat present cadence
-                    // (kHeartbeatIntervalMs = 33 ms -> 30.3 Hz), one iteration
-                    // per tick, each completing and returning to the timer. So
-                    // this is BENIGN -- it neither livelocks nor starves -- and
-                    // it is also 30 BeginFrame + command-allocator-Reset +
-                    // command-list-Reset + Close round trips per second that
-                    // record nothing. That is the waste being removed.
-                    //
-                    // WHAT IS NOT CHANGED. MayWriteBackBuffer still refuses the
-                    // clear and still counts it, and FRAME-OWNER REFUSED still
-                    // prints on exactly the same occasions with exactly the same
-                    // numbers. Nothing about the precedence between the draw and
-                    // the clear is touched: `writer=clear may not touch the back
-                    // buffer; owner=draw` remains the outcome, and a clear can
-                    // still never destroy a drawn frame. ClearAndPresent opens
-                    // and closes its own frame -- it calls BeginFrame at :3921
-                    // when none is open and PresentOwnedFrame releases
-                    // m_inFrame -- so it never needed a caller-side pair, and
-                    // calling it bare is correct whether the clear is allowed or
-                    // refused.
+
                     if (backend_.ClearAndPresent(cr, cg, cb, 1.0f))
                         s_1sClearOk.fetch_add(1, std::memory_order_relaxed);
                     else
                         s_1sClearRefused.fetch_add(1, std::memory_order_relaxed);
                     break;
                 }
-                // F-758: THE SYNTHETIC GRADIENT IS DELETED, not gated.
-                //
-                // WHAT IT WAS. F-567/F-569 painted a host-generated 1280x720 gradient
-                // ("pre-guest-content only. Proves the display pipeline end-to-end while
-                // the real rendering path is built") into the swapchain on the !blitOk
-                // branch. It is a synthetic image painted over the guest's window, which
-                // charter F-609 forbids in the boot path -- and it was the ONLY thing the
-                // user could see.
-                //
-                // MEASURED in build/w713.log, 150 s soak:
-                //   PRESENT-BLIT-SYNTH ok 1280x720 (gradient)   1 row
-                //   PRESENT-BLIT #                             2 rows
-                //   PRESENT-GRADIENT #1..#4, #240              5 rows = 240 paints
-                //   FRAME-OWNER #1..#6 owner=blit drawn=0     drawn=0 on EVERY row
-                // The guest's draw DID rasterise into the back buffer (DRAW-CP-DRAWN 4, and
-                // the census saw it: distinctRgba=2, changedPx=230400,
-                // changedBox=x0..639, changedCols=640) and was still never shown. The
-                // gradient is what the window displayed.
-                //
-                // F-610 LATCHED THE WRONG BRANCH. Its s_guestContentSeen guard sits at
-                // render_thread.cpp:1671, INSIDE this same `if (!blitOk)` and above this
-                // code, and it breaks. So it only suppresses the gradient once a real
-                // guest blit has SUCCEEDED -- and on this boot that essentially never
-                // happens, so the latch never arms and the gradient runs 240 times. One
-                // fallback was gated and the other left running.
-                //
-                // WHAT REPLACES IT. Nothing synthetic. The fallback presents the MEASURED
-                // colour (cr/cg/cb, sampled from guest memory at :1596-1607 and
-                // deliberately unclamped since F-610), which is exactly what the sibling
-                // branch above already does. Nothing is drawn over the guest's window, and
-                // "no surface was presented" is visible in the log instead of being
-                // papered over with a picture the guest never drew.
-                //
-                // REMOVAL TRIGGER: none. This is a synthetic image standing in for no
-                // guest state at all; restoring it would reintroduce the F-609
-                // violation.
+
                 static StatCtr<uint32_t> noSurface{0};
                 const uint32_t ns = noSurface.fetch_add(1) + 1;
                 if (backend_.BeginFrame()) {
@@ -3207,9 +2899,7 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
                         s_1sClearOk.fetch_add(1, std::memory_order_relaxed);
                     else
                         s_1sClearRefused.fetch_add(1, std::memory_order_relaxed);
-                    // Reached whenever the clear itself is refused, so this is a
-                    // refusal-shaped path and the frame latch must be released on it
-                    // explicitly -- the same reasoning the deleted gradient block gave.
+
                     backend_.AbandonFrame("present-no-surface");
                 }
                 if (ns <= 4 || (ns % 240) == 0) {
@@ -3242,10 +2932,6 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
                 MCLA_LOG_INFO("RenderThread: DRAW-MARKER #{} seq={} prim={} numIdx={}",
                               n, mk.seq, mk.prim, mk.numIdx);
 
-            // Synthetic quad on a 40x23 grid, ~2% cells, hue by seq. Test
-            // layout (POS float3 + COL float4, stride 28) so the test PSO
-            // accepts it. No clear after (T41.8 defect class); no guest
-            // memory touched - SYNTHETIC pipe proof, see DrawMarkerCommand.
             struct MarkerVertex { float pos[3]; float color[4]; };
             const float gx = static_cast<float>(mk.seq % 40u) / 40.0f * 2.0f - 1.0f;
             const float gy = static_cast<float>((mk.seq / 40u) % 23u) / 23.0f * 2.0f - 1.0f;
@@ -3270,15 +2956,15 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
             desc.indexFormat = DXGI_FORMAT_R16_UINT;
             desc.indexCount = 6;
 
-            // F-725: this BeginFrame() and AbandonFrame() pair is REMOVED, and the
-            // measurement for removing them is that neither call has an effect
-            // this path can use.
             backend_.DrawDynamicMesh(desc);
             break;
         }
         case RenderCommand::RESOLVE_GUEST: {
             if (!d3d12Initialized_) break;
-            (void)backend_.ExecuteGuestResolve(std::get<ResolveCommand>(cmd.data));
+            ResolveCommand resolve = std::get<ResolveCommand>(cmd.data);
+            resolve.commandOrder = cmd.commandOrder;
+            (void)backend_.ExecuteGuestResolve(resolve);
+            if (resolve.rbTicket) g_vinylRbDone.store(resolve.rbTicket, std::memory_order_release);
             break;
         }
         case RenderCommand::CLEAR_GUEST: {
@@ -3311,8 +2997,6 @@ void RenderThread::processCommand(const RenderCommand& cmd) {
     }
 }
 
-// Record half of a DRAW_CAPTURED: everything after PrepareDrawStage1 (R1 geometry promote + the D3D12 draw
-// + accounting). Shared by the serial path and the MCLA_RENDER_2STAGE record thread.
 void RenderThread::RecordPreparedDraw(const RenderCommand& cmd, D3D12Backend::PreparedDraw& prep,
                                       DrawStage1Meta& meta) {
     if (prep.valid) {
@@ -3346,6 +3030,7 @@ void RenderThread::RecordPreparedDraw(const RenderCommand& cmd, D3D12Backend::Pr
                         prep.desc.residentVbStride[s] = prep.streamStrides[s];
                     } else if (prep.vbCleanHit[s]) {
                         prep.desc.residentVbGpu[s] = 0;
+                        if (g_p0BlackProbe) g_p0BlackGeoDrop.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
             }
@@ -3388,6 +3073,7 @@ void RenderThread::RecordPreparedDraw(const RenderCommand& cmd, D3D12Backend::Pr
         if (n <= 16 || (n % 500) == 0)
             MCLA_LOG_WARN("OCC-DRAW-DROP #{} why=stage1-invalid (PrepareDrawStage1 left prep.valid=false)", n);
     }
+    if (!prep.valid && g_p0BlackProbe) g_p0BlackStage1Skip.fetch_add(1, std::memory_order_relaxed);
     prep.ResetForReuse();
     meta.Reset();
 }
@@ -3395,15 +3081,11 @@ void RenderThread::RecordPreparedDraw(const RenderCommand& cmd, D3D12Backend::Pr
 void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                      D3D12Backend::PreparedDraw& prep,
                                      DrawStage1Meta& meta) {
-    const uint64_t preSeq = prep.drawSeq;
-    prep.ResetForReuse();
-    if (preSeq != 0u) prep.drawSeq = preSeq;
     prep.commandOrder = cmd.commandOrder;
     prep.desc.commandOrder = cmd.commandOrder;
-    meta.Reset();
     struct Stage1TimerGuard {
         ~Stage1TimerGuard() {
-            if (t_isRenderThread && g_tempPerfStages) TempPerfStagePause();
+            if (g_tempPerfStages && (t_isRenderThread || tl_perfBank != 0)) TempPerfStagePause();
         }
     } stage1TimerGuard;
     do {
@@ -3441,14 +3123,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
 
             auto& guestMem = mcla::kernel::GuestMemoryHeap::Instance();
 
-            // --- F-652: program + raster-state census, before every gate ----
-            // Placed with the rest of the census block, above every refusal
-            // gate, so the row reports the class of the draw that is ABOUT to be
-            // judged and not only of the ones that got far enough to be refused
-            // downstream. Bounding the log (this row prints 4 then every 200th)
-            // must not bound the census, so every number here is a process-
-            // lifetime total that keeps incrementing whether or not this line
-            // ever prints again.
             {
                 const auto& rs = dc.rasterState;
                 const bool vsAddr = (dc.vsProgram.present != 0u &&
@@ -3471,10 +3145,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 if (c0 && c1 && c2) s_cpRsAll3.fetch_add(1, std::memory_order_relaxed);
             }
 
-            // F-611: one bounded, fully identified refusal line per reason.
-            // Never a synthetic fallback - if a field is missing the draw stops
-            // here and says which field, so the next step is obvious and a soak
-            // can count the reason (F-609, native-only charter).
             auto refuse = [&](const char *what, StatCtr<uint32_t> &c,
                               const char *detail) {
                 s_1sSkipped[primSlot].fetch_add(1, std::memory_order_relaxed);
@@ -3491,71 +3161,20 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 }
             };
 
-            // F-900 DISCRIMINATOR (env-gated, default DRAWS): prim=8
-            // rectangle-list draws (draw #1 class: embedded VS, fullscreen?
-            // background). The F-917 mitigation SKIPPED these by default to
-            // hide a black quarter-screen box. With the CPU expansion below
-            // they draw, so the default is now to draw. Set
-            // MCLA_SKIP_PRIM8=1 explicitly to skip them (opt-out).
-            {
-                static const int s_skipPrim8 = [] {
-                    const char* e = std::getenv("MCLA_SKIP_PRIM8");
-                    // Default draws. =1 skips (old F-917 behaviour on demand);
-                    // unset or =0 draws. =0 must not crash: it just draws, the
-                    // same as the default.
-                    return (e && e[0] == '1') ? 1 : 0;
-                }();
-                if (s_skipPrim8 && dc.primitiveTopology == 8u) {
-                    static StatCtr<uint32_t> s_cpRefuseSkipPrim8{0};
-                    refuse("skip-prim8-debug", s_cpRefuseSkipPrim8,
-                           "- MCLA_SKIP_PRIM8=1: prim=8 draw skipped to test "
-                           "whether the rect background covers the quads.");
-                    break;
-                }
-            }
-
-            // F-648: the AUTHORITATIVE total row for this gate. Every counter
-            // the DRAW_CAPTURED path keeps is printed here, including the ones
-            // whose per-reason DRAW-CP-REFUSE line is suppressed.
-            //
-            // Why this row had to be added rather than reusing refuse(): refuse()
-            // prints rows 1..8 and then every 200th, so a reason whose count is
-            // 137 leaves 129 unprinted firings and a reason whose count is 0
-            // leaves none - the log alone cannot tell "never fired" from "fired
-            // an awkward number of times". Bounding a log must not bound a
-            // census. The producer solved exactly this with CP-DRAW-CENSUS
-            // (src/gpu_cp.cpp, "Bounding the log must not bound the census, so
-            // the totals live here and are printed every 200th draw"); this is
-            // the consumer half, which never had one.
-            //
-            // It is placed before every gate so the row reports the class of the
-            // draw that is about to be judged, not only of the ones that got
-            // far enough to reach a later gate.
             static StatCtr<uint32_t> s_cpCensus{0};
             const uint32_t cc = s_cpCensus.fetch_add(1, std::memory_order_relaxed) + 1u;
             if (cc <= 4u || (cc % 200u) == 0u) {
-                // F-652: the PC-DERIVE row is the one that answers "was a
-                // pipeline ever REQUESTED, and what happened to the ones that
-                // were". It is a separate line, not extra columns on this one,
-                // for the same reason F-648 put topologyAssigned next to drawn:
-                // a question about a different stage of the chain must not be
-                // answered by a number about another one. Every refusal bit has
-                // its OWN total (s_deriveRefusedByBit, 32 slots, one per
-                // renderer::PipelineRefusal bit), so this row is a histogram of
-                // named reasons and never a lumped "refused=N".
+
                 uint32_t ds = s_deriveAttempted.load(std::memory_order_relaxed);
                 uint32_t dok = s_deriveOk.load(std::memory_order_relaxed);
                 uint32_t drf = s_deriveRefused.load(std::memory_order_relaxed);
-                // The aggregate refuseMask over the whole run, OR-ed at the
-                // refusal site (lock-free fetch_or), so the row can be formatted
-                // through the ONE owner of the name table and a soak reads real
-                // names even if it kept only the last 200th copy of this line.
+
                 const uint32_t maskSoFar =
                     s_deriveMaskOr.load(std::memory_order_relaxed);
                 char reasons[512] = {};
                 mcla::renderer::FormatPipelineRefusal(maskSoFar, reasons,
                                                       sizeof(reasons));
-                MCLA_LOG_WARN(
+                MCLA_LOG_DEBUG(
                     "PC-DERIVE #{} attempted={} ok={} refused={} "
                     "refusedMaskSoFar=0x{:08X} reasons={} "
                     "|| byReason(stateNotDerived={} emptyHlsl={} noDevice={} "
@@ -3593,10 +3212,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     s_rectListExpanded.load(std::memory_order_relaxed),
                     s_rectListRefused.load(std::memory_order_relaxed));
 
-                // PrimTypeRefusalCount/Total are the backend's OWN per-prim_type
-                // census (d3d12_backend.h:125-126), surfaced here so one line
-                // answers "did the rectangle list get refused, and how often".
-                MCLA_LOG_WARN(
+                MCLA_LOG_DEBUG(
                     "DRAW-CP-CENSUS #{} consumed={} drawn={} topologyAssigned={} "
                     "|| src-unsupported={} ib-empty={} ib-wrap={} numidx-zero={} "
                     "ib-swap-unhandled={} ib-short={} ib-unreadable={} "
@@ -3630,11 +3246,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     s_cpRefuseNoPso.load(std::memory_order_relaxed),
                     D3D12Backend::PrimTypeRefusalCount(0x08u),
                     D3D12Backend::PrimTypeRefusalTotal(),
-                    // F-652: the program census, counted from what the draw
-                    // ACTUALLY carried on the command - not re-derived from a
-                    // register file that may have moved on - and the raster-state
-                    // COVERAGE of what was consumed, per register and for the
-                    // all-three case that gates `haveRegisters`.
+
                     s_cpProgVsAddr.load(std::memory_order_relaxed),
                     s_cpProgPsAddr.load(std::memory_order_relaxed),
                     s_cpProgVsAbsent.load(std::memory_order_relaxed),
@@ -3643,30 +3255,13 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     s_cpRsCovPaSuScModeCntl.load(std::memory_order_relaxed),
                     s_cpRsCovPaClVteCntl.load(std::memory_order_relaxed),
                     s_cpRsAll3.load(std::memory_order_relaxed),
-                    // F-723: appended at the very END of the row. Two separate
-                    // totals because "RB_COLOR_INFO was never presented" and
-                    // "its color_format has no DXGI equivalent" are different
-                    // faults with different fixes, and one lumped number would
-                    // make either fix look like it worked for the other.
+
                     s_cpRefuseNoColorInfo.load(std::memory_order_relaxed),
                     s_cpRefuseColorFmtUnmapped.load(std::memory_order_relaxed));
             }
 
-            // --- index gate, in the order the data is needed ---------------
-            // F-633: source_select=2 (kAutoIndex) is a REAL, NON-INDEXED draw,
-            // not a malformed one. Upstream sets index_buffer_info.guest_base=0
-            // and .length=0 (command_processor.cc:1357-1361), leaves
-            // is_indexed=false (:1308) and calls IssueDraw(prim_type,
-            // num_indices, /*index_buffer=*/nullptr, ...) (:1380-1384): the
-            // indices are implicit 0..num_indices-1. The old gate here refused
-            // every such draw with src-not-dma, which is the same misreading one
-            // hop downstream of the CP bridge and would have kept
-            // DRAW-CP-REFUSE at 100% after that bridge started enqueueing.
-            // So the index gate below is conditioned on `indexed`, and
-            // num_indices becomes the VERTEX count for the non-indexed class -
-            // which is exactly what IssueDraw receives upstream.
             const bool& indexed = meta.indexed;
-            meta.indexed = (dc.sourceSelect == 0u);  // SourceSelect::kDMA
+            meta.indexed = (dc.sourceSelect == 0u);
             if (!indexed && dc.sourceSelect != 2u) {
                 refuse("src-unsupported", s_cpRefuseSrc,
                        "- source_select is kImmediate (1) or the invalid class "
@@ -3690,15 +3285,13 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                        "- index range leaves the 4 GiB guest window; NOT read.");
                 break;
             }
-            // num_indices == 0 is a draw of nothing for BOTH classes: indexed, it
-            // is an empty index stream; non-indexed, an empty vertex stream.
+
             if (dc.numIndices == 0u) {
                 refuse("numidx-zero", s_cpRefuseNumIdx,
                        "- VGT_DRAW_INITIATOR.num_indices == 0: a draw of nothing.");
                 break;
             }
-            // MD-38b: PA_SU_SC_MODE_CNTL cull_front (bit 0) AND cull_back (bit 1) both set rasterizes
-            // nothing; Xenia drops the draw (.research/xenia/src/xenia/gpu/draw_util.cc:59).
+
             {
                 static const bool s_noCullBoth = [] { const char* e = std::getenv("MCLA_NO_CULLBOTH_SKIP"); return e && e[0] == '1'; }();
                 if (!s_noCullBoth && (dc.rasterState.presentMask & (1u << CpSnapshotReg::kCpSnapPaSuScModeCntl)) &&
@@ -3712,12 +3305,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     break;
                 }
             }
-            // F-633: everything from here to the transcode is about the INDEX
-            // buffer, so it is kDMA-only. A non-indexed draw has no index bytes
-            // to bound, swap-transcode or read, and fabricating an implicit
-            // 0..n-1 index buffer here would be exactly the substitution
-            // F-609 forbids - the backend already has a non-indexed path
-            // (DrawInstanced, d3d12_backend.cpp:2701) and it is used below.
+
             static const bool s_noWwGlobal = [] {
                 const char* e = std::getenv("MCLA_NO_WRITE_WATCH");
                 return e && e[0] == '1';
@@ -3757,8 +3345,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                              "refusing rather than guessing a byte order.");
                     break;
                 }
-                // The draw claims more indices than the buffer holds. Upstream
-                // would read past the end; here it is a refusal.
+
                 const uint64_t want = static_cast<uint64_t>(dc.numIndices) *
                                       static_cast<uint64_t>(ibStrideBytes);
                 if (want > static_cast<uint64_t>(dc.ibSize)) {
@@ -3827,10 +3414,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         prep.ibPersistentKey = ibKey;
                     }
                 }
-                // maxIndex is the real vertex count this draw needs, measured
-                // from guest bytes. It is what sizes the missing vertex fetch, so
-                // it is reported on its own line and is deliberately NOT gated on
-                // the vertex decision below.
+
                 {
                     const uint32_t m =
                         s_cpIndexMeasured.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -3843,7 +3427,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 }
             }
 
-            // --- vertex gate: the part that is genuinely missing ------------
             if (dc.vbBase == 0u || dc.vbSize == 0u || dc.vbStride == 0u) {
                 refuse("vb-missing", s_cpRefuseVbMissing,
                        indexed
@@ -3863,78 +3446,17 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 break;
             }
 
-            // --- both halves real -> issue the draw -------------------------
-// --- both halves real -> issue the draw -------------------------
-            // F-747: THIS COPY IS A RAW BYTE COPY AND THE VERTEX STREAM IS
-            // BIG-ENDIAN, so every float the backend reads out of it is
-            // byte-reversed. F-751 IS WHAT CLOSED THAT: the selector now crosses
-            // the queue boundary (CpVertexElement::endianness, render_queue.h),
-            // and the transform is applied to `vb` immediately below - in the
-            // same place the raw copy is made, and before `desc.vertexBytes`
-            // ever points at it.
-            //
-            // MEASURED. build/w708.log, draw #1: the guest's own fetch constant
-            // for this stream carries endianness = 2, xenos::Endian::k8in32
-            // (xenos.h:196, GpuSwap :1061-1064 = a full 32-bit reversal), and
-            // that guest memory image is big-endian - `CP-FETCHVB #1 reg=4800
-            // val=17C8A2BF` is the architected address 0x17C8A2BC OR two endian
-            // bits, read big-endian-correct by src/gpu_cp.cpp:1211-1217; a
-            // host-order read of the same four bytes would print BFA2C817.
-            // MEASURED, TWICE OVER: all 8 CP-FETCHVB-DECODE rows and all 6
-            // CP-FETCHVB-DESC rows in that log carry endian=2, so this is what
-            // EVERY fetch constant in this boot says, not one draw's oddity.
-            //
-            // THE TRANSFORM IS THE REFERENCE'S, NOT AN INVENTED ONE. The
-            // reference does not read the stream through a byte-order-aware
-            // accessor: it takes a RAW host-order dword load
-            // (.research/xenia/src/xenia/gpu/shader_interpreter.cc:1031-1032)
-            // and then applies `xenos::GpuSwap(dword, fetch_constant.endian)` to
-            // EVERY dword it reads (:1048-1049). draw_util.cc:839-849 is the
-            // same shape through the float overload (xenos.h:1071-1079). The
-            // four selectors are transcribed one for one from xenos.h:1052-1069
-            // into mcla::gpu::CpGpuSwap32 (render_queue.h) and are NOT guessed:
-            // the harness in %TEMP%\opencode\bytemark compiles the reference's
-            // own definition next to the shipped one and finds them identical on
-            // all four selectors over 262,144 values.
-            //
-            // (PROVENANCE: .research/xenia has no .git, is gitignored at
-            // .gitignore:14, and has 0 files in HEAD - an untracked snapshot with
-            // NO recorded provenance. Its xenos.h was read at SHA-256
-            // EF00180E1B69A6233AD07161BDD42A9A623CB2EE88C732CE7FE69C611DFD6389.)
-            //
-            // WHAT IT BUYS, ON THE REAL BYTES. Vertex 0 lane 0 is four guest
-            // bytes BF 00 00 00. Read host-order that is 0x000000BF = 2.68e-43, a
-            // denormal no guest writes as a position; read as the guest wrote it
-            // it is 0xBF000000 = -0.5. The probe in the backend prints that row
-            // verbatim, so the next soak answers it directly.
-            // F-899 (2026-10-27): guest texture descriptors, carried from the CP
-            // (dc.textureDescriptorBytes, 24 big-endian bytes per descriptor, up
-            // to kCpMaxTextureDescriptors). For each descriptor we decode it,
-            // plan the import, read the tiled payload from guest memory, untile
-            // it, convert endianness, and hand the linear bytes to the backend
-            // via GuestTextureEntry::mipPayloads[0]. This mirrors the vertex
-            // buffer path (ReadBytes + swap) plus the untile step that the
-            // texture_decode module already implements.
-            //
-            // A failure at any step leaves mipPayloads[0] null, which makes
-            // BindGuestTextures refuse honestly ("no untiled payload from the
-            // producer") and write a null SRV -- the same state the heap
-            // already held, but now the capture census (CP-TEXDESC-CAPTURE) and
-            // the bind-refusal census both move, so the two halves of the gap
-            // are independently observable.
             std::vector<uint8_t>& vb = prep.vb;
             std::vector<mcla::native::D3D12Backend::GuestTextureEntry>&
                 guestTextures = prep.guestTextures;
-            // Per-draw payload buffers, one per texture slot. BindGuestTextures
-            // copies the bytes into the upload heap during the draw call, so a
-            // buffer scoped to prep is sufficient (same lifetime as vb).
+
             std::vector<std::vector<uint8_t>>& texPayloads = prep.texOwnedPayloads;
             static thread_local std::vector<uint32_t> texW;
             static thread_local std::vector<uint32_t> texH;
             guestTextures.clear();
             texPayloads.clear();
-            // G0: per-fetch-constant sampler table (s<N> = fetch constant N); see backend BindGuestSamplerTable.
-            mcla::native::HostSamplerDesc guestSamplerTab[mcla::renderer::kShaderSamplerCount]{};  // MD-10: 32 (VS fetch constants 16..31)
+
+            mcla::native::HostSamplerDesc guestSamplerTab[mcla::renderer::kShaderSamplerCount]{};
             uint32_t guestSamplerMask = 0;
             static const bool s_guestSamplers = []() {
                 const char* e = std::getenv("MCLA_TEMP_GUEST_SAMPLER");
@@ -3949,16 +3471,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
             texW.reserve(texCount);
             texH.reserve(texCount);
 
-
-            // guestMem is already declared at the top of the DRAW_CAPTURED handler
-            // (line ~2199); reuse it rather than re-declaring.
-
-            // TEXSET-MEMO: when every texture of a draw took the per-texture thread-local fast path
-            // (useCached), the whole result is a pure function of (fetch slots, 24-byte descriptors,
-            // pool/mip VAs) under the same freshness witness that path uses (write-watch burst seq, or
-            // presented frame). Replay it for an identical set; payloads are re-locked from weak_ptrs
-            // exactly like the per-texture path, so an evicted/replaced payload is a miss.
-            // MCLA_NO_TEXSET_MEMO=1 opts out.
             struct TexSetMemo {
                 uint32_t n = 0;
                 uint8_t key[kTexSetKeyMax];
@@ -4031,25 +3543,14 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
             for (uint32_t ti = 0; ti < (texSetHit ? 0u : texCount); ++ti) {
                 STALL_STAGE("tex-loop");
                 mcla::native::D3D12Backend::GuestTextureEntry e{};
-                e.descriptorIndex = dc.textureFetchSlot[ti];  // bind refuses >=16
+                e.descriptorIndex = dc.textureFetchSlot[ti];
                 for (uint32_t b = 0; b < 24u; ++b) {
                     e.descriptorBytes[b] = dc.textureDescriptorBytes[ti][b];
                 }
                 e.mipPayloads[0] = nullptr;
                 e.mipBytes[0] = 0;
-                e.mipCount = 0;  // plan.mipCount
+                e.mipCount = 0;
 
-                // TEXDESC-MEMO: content-keyed decode memo (perf: tex-loop is the
-                // #2 controllable CPU stage). DecodeGuestTextureDescriptor
-                // (texture_decode.cpp:1350-1488) reads only be24[0..23] plus the
-                // pure GetTextureFormatInfo lookup table and writes only `out` --
-                // it is a PURE function of the 24 bytes, so a byte-identical hit
-                // is exactly the decode we would otherwise redo. Key = the 24
-                // bytes + descriptorIndex + generation (g_wwBurstSeq, the
-                // guest-memory-change epoch, bumped ~once/present at :399); the
-                // 24 bytes are re-compared with memcmp as a hard witness, so a
-                // stale/rewritten descriptor can never be used. Default ON;
-                // MCLA_NO_TEXDESC_MEMO=1 opts out (A/B, cf. MCLA_NO_ENV_MEMO).
                 struct TexDescMemoKey {
                     uint8_t b[24];
                     uint32_t idx;
@@ -4062,9 +3563,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     mcla::native::GuestTextureDesc desc{};
                 };
                 static thread_local TexDescMemoEnt s_texdescMemo[16];
-                // Measured 2026-11-20 (abtd_on vs abtd_off): ~34% hit rate and
-                // tex-loop got WORSE (2652 vs 2270 us/1k). Default OFF; opt in
-                // only for a future experiment.
+
                 static const bool s_noTexdescMemo = [] {
                     const char* ev = std::getenv("MCLA_TEXDESC_MEMO");
                     return !(ev && ev[0] == '1');
@@ -4081,7 +3580,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     tdSlot = &s_texdescMemo[kh & 15u];
                 }
 
-                // Decode the 24-byte descriptor (or reuse the memoized decode).
                 mcla::native::GuestTextureDesc gtd{};
                 bool decodeOk = false;
                 bool tdHit = false;
@@ -4089,7 +3587,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     tdSlot->key.idx == e.descriptorIndex &&
                     tdSlot->key.gen == tdGen &&
                     std::memcmp(tdSlot->key.b, e.descriptorBytes, 24) == 0) {
-                    gtd = tdSlot->desc;          // memcmp witness: identical bytes => identical decode
+                    gtd = tdSlot->desc;
                     decodeOk = tdSlot->ok;
                     tdHit = true;
                 }
@@ -4134,32 +3632,10 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     }
                 }
 
-                // Bind by the shader's register dimension: t0=1D, t1=2D, t2=3D, t3=cube.
-                // Bind at the guest fetch constant's own slot: the translated PS
-                // declares tex<N> at register(tN), N = the tfetch constIndex.
-                // (e.descriptorIndex already holds dc.textureFetchSlot[ti] from loop start.)
-                // Stage 2 (ResolveGuestTexturesToStaging on RenderThread) checks HasFrameTexture and m_resolved.
-
-                // TEMP DIAGNOSTIC (F-900): the shader picks its t-register from
-                // the FETCH instruction's dimension (t1D=t0, t2D=t1, t3D=t2,
-                // tCube=t3 -- shader_translator.cpp:1296-1299,1309-1311), while
-                // this loop binds at heap slot kTexture2DSlot+descriptorIndex
-                // (= 1 + descriptorIndex). Measured: the dumped PS samples tCube
-                // (t3) yet descriptorIndex=ti=0 lands at slot 1 (t1) -> the
-                // shader reads a NULL SRV -> black. Log the descriptor's own
-                // dimension so the correct descriptorIndex can be derived.
-                //
-                // F-914: unthrottled this row printed once per texture slot per
-                // draw -- 170,136 rows in ga062 (~9% of the log, the #2 marker).
-                // House cadence (d3d12_backend.cpp:263-269: first 8, then every
-                // 200th) keeps the marker firing (a zero would be vacuous, rule
-                // 19) without the flood. The `#{}` argument is now the row
-                // counter; the old format passed `ti`, i.e. `#0` on all 170,136
-                // rows. `drawSeq` still carries `n`, exactly as before.
                 static StatCtr<uint32_t> s_texSlotDecide{0};
                 const uint32_t tsdN =
                     s_texSlotDecide.fetch_add(1, std::memory_order_relaxed) + 1u;
-                if (tsdN <= 8u || (tsdN % 20000u) == 0u) {  // MD-32: was 200
+                if (tsdN <= 8u || (tsdN % 20000u) == 0u) {
                     MCLA_LOG_INFO("TEX-SLOT-DECIDE #{} drawSeq={} ti={} dim={} fmt={} {}x{} "
                                   "curIdx={} curSlot={} poolVa={:08X} needForCube=2",
                                   tsdN, n, ti, static_cast<uint32_t>(gtd.dimension),
@@ -4168,14 +3644,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                   dc.texturePoolVa[ti]);
                 }
 
-                // Block-compressed (DXT) textures on Xenos store their 16-bit
-                // endpoints and lookup tables in guest endianness (typically
-                // k8in16 = 1), which Xenia's load shaders swap via
-                // XeEndianSwap32(..., load_info.endian_32) before unpacking
-                // (.research/xenia/src/xenia/gpu/shaders/texture_load_dxt3_rgba8.cs.xesl:37,
-                // texture_load_dxt5_rgba8.cs.xesl:37). Do NOT zero gtd.endianness
-                // here: ConvertTextureEndianness below performs the k8in16 byte-pair
-                // swap on the untiled linear buffer before DecodeBc1/2/3Block reads it.
                 const bool is3D = (gtd.dimension == mcla::native::GuestTextureDimension::ThreeD);
                 const bool isDS = (gtd.dimension == mcla::native::GuestTextureDimension::TwoDOrStacked &&
                                    gtd.stacked && gtd.depth > 1);
@@ -4250,18 +3718,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     continue;
                 }
 
-                // Compute the tiled surface size (bytes of tiled guest memory).
-                //
-                // 32-BLOCK STORAGE ALIGNMENT (measured): Xenia aligns BOTH the
-                // block pitch and the row count up to 32 blocks before computing
-                // storage (texture_util.cc:324-327 row pitch, :339-342 row
-                // count), and GetTiledOffset2D internally asserts pitch&31==0
-                // (texture_address.h:196). A 320x256 DXT (80 blocks wide) needs
-                // 96*64*8 = 49,152 B of storage but the unaligned math below
-                // would pass 80*64*8 = 40,960 B, silently skipping 512 of 5,120
-                // blocks (white band on the right). 256x256 is already aligned
-                // (64 blocks), so this did not fire on the measured texture --
-                // it is a correctness fix for every other width.
                 const uint32_t bpb = plan.blockBytes ? plan.blockBytes
                                                      : mcla::native::GetTextureBytesPerBlock(gtd.xenosFormat);
                 const uint32_t blocksX = (gtd.width + plan.blockWidth - 1) / plan.blockWidth;
@@ -4273,36 +3729,23 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 uint32_t inputHeight = (gtd.height > 0)
                     ? ((gtd.height + plan.blockHeight - 1) / plan.blockHeight)
                     : blocksY;
-                // Xenia's storage extent: both dimensions 32-block aligned.
+
                 auto align32 = [](uint32_t v) { return (v + 31u) & ~31u; };
                 const uint32_t storedPitch = align32(inputPitch);
                 const uint32_t storedRows = align32(inputHeight);
-                inputPitch = storedPitch;      // the untile guard sees the real grid
+                inputPitch = storedPitch;
                 inputHeight = storedRows;
                 uint32_t tiledSize = storedPitch * storedRows * bpb;
                 if (tiledSize == 0) tiledSize = plan.linearByteSize;
-                // Cap against garbage descriptors, but never below the 32-block-aligned grid of the real size:
-                // a 32x32 DXT5 (8x8 blocks) is stored as 32x32 blocks = 16 KiB, and a 4 KiB cap dropped its lower
-                // half (half loading disc, texture 13AE8000; docs/AUDIT_LOADING_DISC.md section 7).
-                const uint32_t alignedReal = storedPitch * align32(blocksY) * bpb;  // guest pitch (linear rows can be wider than the image)
+
+                const uint32_t alignedReal = storedPitch * align32(blocksY) * bpb;
                 const uint32_t tiledCap = std::max(plan.linearByteSize * 4, alignedReal);
                 if (tiledSize > tiledCap) tiledSize = tiledCap;
-                // F-900 STALL-GUARD (2026-10-28): garbage fetch descriptors
-                // name GB surfaces (measured: consumer stops ~60k draws with a
-                // full queue and no crash/log -- consistent with UntileTexture2D
-                // looping billions of blocks or multi-GB vector zero-fills).
-                // The flat guest window validates almost any range, so IsValid
-                // below cannot catch it. Refuse sizes the host cannot upload:
-                // backend refuses payloads > 64 MiB anyway, so anything bigger
-                // can never bind. Counted; first 4 + every 200th print dims.
+
                 {
                     static StatCtr<uint32_t> s_tsizeRef{0};
                     const uint64_t lin = plan.linearByteSize;
-                    // Extents first: plan math is uint32 and can WRAP garbage
-                    // dims to a small linearByteSize (which would pass the byte
-                    // cap below while info.width/height stay huge and the untile
-                    // loops spin for billions of blocks). Xenos max is 8192;
-                    // 16384 leaves headroom without letting garbage through.
+
                     const bool dimsWild =
                         gtd.width > 16384u || gtd.height > 16384u ||
                         gtd.pitchTexels > 16384u;
@@ -4324,11 +3767,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     }
                 }
 
-                // The pool VA was translated at enqueue time (CpBridgeDraw) and
-                // carried in dc.texturePoolVa[ti]. Use it directly -- the consumer
-                // does not re-translate (the helpers are not declared in headers).
-                // Decode already tracks basePage != 0 as gtd.hasBase: phys=0 in gpu_cp.cpp
-                // maps to RAM page 0, which must never be read as mip 0 when !hasBase.
                 uint32_t poolVa = gtd.hasBase ? dc.texturePoolVa[ti] : 0u;
                 const uint32_t origPoolVa = dc.texturePoolVa[ti];
                 static const bool s_mipMinFix = [] {
@@ -4340,18 +3778,16 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     mipVa = origPoolVa;
                 }
                 if (gtd.mipMinLevel > 0u) {
-                    poolVa = 0u;  // Xenia texture_util.cc:95-97: mips live at mip_address
+                    poolVa = 0u;
                 }
 
-                // Read guest memory.
-                // PERF: untile cache. Measured 9.1 s of 12.2 s per 1000 draws in this
-                // loop (TEMP-PERF-STAGES tex-loop). Key = descriptor+poolVa+size; an
-                // entry checked within the last 16 ms is trusted (one frame of
-                // staleness, shortcut: upgrade to a guest write-watch), older ones are
-                // re-validated by hashing the tiled bytes so a guest rewrite misses.
                 struct UntileEnt {
-                    uint64_t hash = 0;
+                    uint64_t linearHash = 0;
+                    uint64_t sourceHash = 0;
+                    uint32_t sourceMipVa = 0;
+                    uint32_t sourceLevels = 0;
                     int64_t checkedNs = 0;
+                    std::atomic<bool> referenced{false};
                     bool wwValid = false;
                     uint32_t basePage = 0;
                     uint32_t pageCount = 0;
@@ -4363,10 +3799,24 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 };
                 struct UntileKey { uint8_t b[32]; bool operator==(const UntileKey& o) const { return std::memcmp(b, o.b, 32) == 0; } };
                 struct UntileKeyHash { size_t operator()(const UntileKey& k) const { uint64_t w[4]; std::memcpy(w, k.b, 32); uint64_t h = 0xcbf29ce484222325ull; for (uint64_t x : w) { h = (h ^ x) * 0x100000001b3ull; h ^= h >> 29; } return static_cast<size_t>(h); } };
-                static std::unordered_map<UntileKey, UntileEnt, UntileKeyHash> s_untileCache;  // was a std::string key: 2 allocs + 2 string hashes per texture
+                static std::unordered_map<UntileKey, UntileEnt, UntileKeyHash> s_untileCache;
                 static std::shared_mutex s_untileMutex;
                 static size_t s_untileCacheBytes = 0;
-                auto& s_untileHold = prep.texHold;  // keeps this draw's payloads alive across an eviction (cleared in ResetForReuse)
+                static std::deque<UntileKey> s_untileClock;
+                static const bool s_sourceReuse = [] {
+                    const char* value = std::getenv("MCLA_TEXTURE_SOURCE_REUSE");
+                    return !value || std::strcmp(value, "1") == 0;
+                }();
+                static const bool s_shareTextureDecode = [] {
+                    const char* value = std::getenv("MCLA_TEXTURE_SHARE_DECODE");
+                    return value && std::strcmp(value, "1") == 0;
+                }();
+                static const bool s_noDecodeDedup = [] {
+                    const char* value = std::getenv("MCLA_NO_TEXTURE_DECODE_DEDUP");
+                    return value && std::strcmp(value, "1") == 0;
+                }();
+                static std::array<std::mutex, 256> s_textureDecodeLocks;
+                auto& s_untileHold = prep.texHold;
                 static StatCtr<uint32_t> s_uHit{0}, s_uMiss{0};
                 UntileKey ukey;
                 std::memcpy(ukey.b, e.descriptorBytes, 24);
@@ -4374,6 +3824,11 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 std::memcpy(ukey.b + 28, &tiledSize, 4);
                 const int64_t presFrame = static_cast<int64_t>(backend_.PresentedFrames());
                 static const bool s_noWin = [] { const char* e = std::getenv("MCLA_TEMP_NO_UNTILE_WINDOW"); return e && e[0] == '1'; }();
+                static const bool s_coldHashSkip = [] { const char* e = std::getenv("MCLA_TEXTURE_COLD_HASH_SKIP"); return !e || e[0] == '1'; }();
+                static const bool s_streamTex = [] {
+                    const char* e = std::getenv("MCLA_STREAM_TEX_LOOKAHEAD");
+                    return e && e[0] == '1';
+                }();
                 static const bool s_noWwTex = [] { const char* e = std::getenv("MCLA_NO_WRITE_WATCH"); return e && e[0] == '1'; }();
                 const bool wwTexActive = !s_noWwTex && mcla::kernel::g_writeWatchActive.load(std::memory_order_acquire);
                 const uint64_t curBurstSeq = g_wwBurstSeq.load(std::memory_order_acquire);
@@ -4383,7 +3838,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     bool wwActive = false;
                     uint32_t mipVa = 0;
                     uint8_t ukeyBytes[32] = {};
-                    uint64_t hash = 0;
+                    uint64_t linearHash = 0;
                     size_t bytesSnap = 0;
                     uint32_t chainLevels = 1;
                     mcla::native::TextureMipChain chain{};
@@ -4392,6 +3847,23 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 static thread_local ThreadUntileSlot s_tlUntileMemo[128];
                 const size_t uhash = UntileKeyHash{}(ukey);
                 ThreadUntileSlot& tlSlot = s_tlUntileMemo[uhash & 127u];
+                static const bool s_cidDiag = [] {
+                    const char* e = std::getenv("MCLA_CID_DIAG");
+                    return e && e[0] == '1';
+                }();
+                static const bool s_keepUhashCid = [] {
+                    const char* e = std::getenv("MCLA_KEEP_UHASH_CID");
+                    return e && e[0] == '1';
+                }();
+                static std::atomic<uint32_t> s_memoHitRows{0};
+                static std::atomic<uint32_t> s_memoFillRows{0};
+                if (s_cidDiag) {
+                    static std::atomic<uint32_t> s_cidN{0};
+                    const uint32_t q = s_cidN.fetch_add(1) + 1u;
+                    if (q <= 400 || (q % 200) == 0)
+                        MCLA_LOG_INFO("CID-DIAG #{} base={:08X} uhash={:016X} poolVa={:08X} tiledSize={}",
+                                      q, gtd.baseAddress, static_cast<uint64_t>(uhash), poolVa, tiledSize);
+                }
 
                 mcla::native::TextureMipChain chain;
                 uint32_t chainLevels = 1;
@@ -4416,7 +3888,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     texPayloads.push_back({});
                     texW.push_back(gtd.width);
                     texH.push_back(gtd.height);
-                    e.contentId = (cachedHash * 31u + uhash) | 1u;
+                    e.contentId = (cachedHash * 31u + (s_keepUhashCid ? static_cast<uint64_t>(uhash) : 0ull)) | 1u;
                     setChainLevels(e, lin->data(), lin->size(), chainLevels);
                     guestTextures.push_back(e);
                 };
@@ -4429,15 +3901,14 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     if (auto hitLin = tlSlot.weakLin.lock()) {
                         chain = tlSlot.chain;
                         chainLevels = tlSlot.chainLevels;
-                        useCached(hitLin, tlSlot.hash, tlSlot.bytesSnap);
+                        useCached(hitLin, tlSlot.linearHash, tlSlot.bytesSnap);
+                        if (s_cidDiag && s_memoHitRows.fetch_add(1, std::memory_order_relaxed) < 32)
+                            MCLA_LOG_ERROR("TEX-MEMO-CID hit key={:016X} cid={:016X}", uhash, e.contentId);
                         continue;
                     }
                 }
-                // P2a: mip chain decision (both direct and CpuExpand formats now expand
-                // mips 1..N-1 in d3d12_backend.cpp unless MCLA_NO_CPUEXPAND_MIPS=1).
-                // Packed mips and mipMinLevel > 0 build from mip_address via BuildGuestMipChain.
+
                 static thread_local std::vector<uint8_t> mipTiled;
-                mipTiled.clear();
                 uint64_t mipTiledBytes = 0;
                 if (plan.mipCount > 1 &&
                     mipVa != 0 && mipVa != poolVa && mcla::native::BuildGuestMipChain(gtd, chain) &&
@@ -4463,7 +3934,8 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         continue;
                     }
                 }
-                const uint32_t chainLinBytes = chainLevels > 1 ? chain.linearTotal : plan.linearByteSize;
+                const uint32_t requestedLevels = chainLevels;
+                const auto linearBytes = [&] { return chainLevels > 1 ? chain.linearTotal : plan.linearByteSize; };
                 auto recordTlSlot = [&](const std::shared_ptr<const std::vector<uint8_t>>& lin,
                                         uint64_t hVal, size_t bSnap) {
                     if (s_noWin || s_noTexPlanMemo || !lin) return;
@@ -4472,21 +3944,37 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     tlSlot.wwActive = wwTexActive;
                     tlSlot.mipVa = mipVa;
                     std::memcpy(tlSlot.ukeyBytes, ukey.b, 32);
-                    tlSlot.hash = hVal;
+                    tlSlot.linearHash = hVal;
                     tlSlot.bytesSnap = bSnap;
                     tlSlot.chainLevels = chainLevels;
                     tlSlot.chain = chain;
                     tlSlot.weakLin = lin;
                 };
-                STALL_STAGE("tex-cache");
-                {
+                const auto sourceShapeCompatible = [&](const UntileEnt& entry) {
+                    return entry.lin && chainLevels == requestedLevels &&
+                        entry.sourceMipVa == mipVa && entry.sourceLevels == chainLevels &&
+                        entry.lin->size() == linearBytes();
+                };
+                const bool dedupEligible = s_sourceReuse && s_shareTextureDecode &&
+                    linearBytes() >= (1u << 20);
+                const bool serializeDecode = !s_noDecodeDedup && linearBytes() >= (1u << 20);
+                std::unique_lock<std::mutex> decodeLock;
+                bool waitedForDecode = false;
+                const char* publishedMiss = "none";
+                bool lastHashUseful = false;
+                const auto reusePublished = [&]() {
+                    STALL_STAGE("tex-cache");
                     std::shared_ptr<const std::vector<uint8_t>> hitLin;
                     uint64_t hitHash = 0;
+                    uint64_t hitSourceHash = 0;
                     size_t bytesSnap = 0;
                     {
                         std::shared_lock<std::shared_mutex> rlk(s_untileMutex);
                         auto fit = s_untileCache.find(ukey);
-                        if (!s_noWin && fit != s_untileCache.end() && fit->second.lin) {
+                        const bool found = fit != s_untileCache.end();
+                        const bool shapeCompatible = found && sourceShapeCompatible(fit->second);
+                        lastHashUseful = s_sourceReuse && shapeCompatible;
+                        if (!s_noWin && shapeCompatible) {
                             bool epochsClean = false;
                             if (wwTexActive && fit->second.wwValid) {
                                 const bool baseClean = (poolVa == 0u) ||
@@ -4499,23 +3987,53 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                          fit->second.mipBasePage, fit->second.mipPageCount,
                                          fit->second.mipEpochs.data()));
                                 epochsClean = baseClean && mipClean;
-                            } else {
+                            } else if (!dedupEligible) {
                                 epochsClean = (fit->second.checkedNs == presFrame);
                             }
                             if (epochsClean) {
+                                if (!fit->second.referenced.load(std::memory_order_relaxed))
+                                    fit->second.referenced.store(true, std::memory_order_relaxed);
                                 hitLin = fit->second.lin;
-                                hitHash = fit->second.hash;
+                                hitHash = fit->second.linearHash;
+                                hitSourceHash = fit->second.sourceHash;
                                 bytesSnap = s_untileCacheBytes;
+                            } else if (TraceRoadTextureWaits()) {
+                                publishedMiss = wwTexActive && fit->second.wwValid ? "epoch-stale"
+                                    : dedupEligible ? "no-page-epochs" : "frame-stale";
                             }
+                        } else if (TraceRoadTextureWaits()) {
+                            publishedMiss = s_noWin ? "disabled" : fit == s_untileCache.end() ? "key-miss" : "entry-mismatch";
                         }
                     }
                     if (hitLin) {
+                        if (decodeLock.owns_lock()) decodeLock.unlock();
+                        if (waitedForDecode && TraceRoadTextureWaits()) {
+                            static std::atomic<uint32_t> preHitRows{0};
+                            if (preHitRows.fetch_add(1, std::memory_order_relaxed) < 24)
+                                MCLA_LOG_ERROR("TEX-STREAM-SHARED-DECODE present={} order={} base={:08X} mip={:08X} levels={} bytes={} sourceHash={:016X} path=cache",
+                                               presFrame, cmd.commandOrder, poolVa, mipVa, chainLevels, linearBytes(), hitSourceHash);
+                        }
                         recordTlSlot(hitLin, hitHash, bytesSnap);
                         useCached(hitLin, hitHash, bytesSnap);
-                        continue;
+                        return true;
                     }
+                    return false;
+                };
+                if (reusePublished()) continue;
+                if (serializeDecode) {
+                    const size_t decodeBucket =
+                        (UntileKeyHash{}(ukey) ^ static_cast<size_t>(mipVa) ^
+                         static_cast<size_t>(requestedLevels)) % s_textureDecodeLocks.size();
+                    decodeLock = std::unique_lock<std::mutex>(
+                        s_textureDecodeLocks[decodeBucket], std::defer_lock);
+                    waitedForDecode = !decodeLock.try_lock();
+                    if (waitedForDecode) {
+                        STALL_STAGE("tex-cache-wait");
+                        decodeLock.lock();
+                    }
+                    if (reusePublished()) continue;
                 }
-                // R1 Harvest-Before-Read: snapshot page epochs strictly BEFORE hashing or reading guest bytes.
+
                 STALL_STAGE("tex-hash");
                 std::vector<uint32_t> snapPageEpochs, snapMipEpochs;
                 uint32_t snapBasePage = 0, snapPageCount = 0;
@@ -4530,18 +4048,33 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     }
                 }
                 static thread_local std::vector<uint8_t> tiledBuf;
-                // Hash straight from live guest memory (no staging copy); the copy happens below on a cache MISS only.
+
+                const bool lookaheadEligible =
+                    s_streamTex && poolVa != 0u && !is3D && !isDS && gtd.tiled &&
+                    !gtd.packedMips && chainLevels == 1u && requestedLevels == 1u &&
+                    plan.arraySize == 1u &&
+                    plan.mode != mcla::native::TextureUploadMode::CpuExpand &&
+                    linearBytes() == plan.linearByteSize && !s_noWin;
+                const bool skipLiveSourceHash =
+                    s_coldHashSkip && serializeDecode && !lookaheadEligible && !lastHashUseful;
+                static std::atomic<uint32_t> s_slowTextureRows{0};
+                const bool traceMissRow = TraceRoadTextureWaits() &&
+                    s_slowTextureRows.load(std::memory_order_relaxed) < 48;
+                const bool liveHashRuns = !skipLiveSourceHash && (poolVa != 0u || chainLevels > 1);
+                const int64_t liveHashStart = (traceMissRow && liveHashRuns) ? PerfNowNs() : 0;
+
                 uint64_t uh = 0xcbf29ce484222325ull;
                 if (poolVa != 0u &&
                     (!guestMem.IsValid(poolVa, tiledSize) ||
-                     !HashGuestRangeSeh(uh, guestMem.Base() + poolVa, tiledSize, &uh))) {
+                     (!skipLiveSourceHash &&
+                      !HashGuestRangeSeh(uh, guestMem.Base() + poolVa, tiledSize, &uh)))) {
                     guestTextures.push_back(e);
                     texPayloads.push_back({});
                     texW.push_back(0);
                     texH.push_back(0);
                     continue;
                 }
-                if (chainLevels > 1 &&   // the mip tail is part of the identity, so a rewritten mip misses
+                if (!skipLiveSourceHash && chainLevels > 1 &&
                     !HashGuestRangeSeh(uh, guestMem.Base() + mipVa, static_cast<size_t>(mipTiledBytes), &uh)) {
                     if (poolVa == 0u) {
                         guestTextures.push_back(e);
@@ -4552,7 +4085,119 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     }
                     chainLevels = 1;
                 }
-                {
+                const int64_t liveHashNs = liveHashStart ? PerfNowNs() - liveHashStart : 0;
+                using UntileCacheMap = decltype(s_untileCache);
+                struct RetiredUntileEntries {
+                    std::vector<UntileCacheMap::node_type> evicted;
+                    std::shared_ptr<std::vector<uint8_t>> replaced;
+                };
+                auto publishUntile = [&](const std::shared_ptr<std::vector<uint8_t>>& lin,
+                                         uint64_t linHashIn, uint64_t srcHashIn,
+                                         RetiredUntileEntries& retired) -> size_t {
+                    if (!lin) return 0u;
+                    constexpr size_t budget = 384u << 20;
+                    if (lin->size() > budget) return 0;
+                    std::unique_lock<std::shared_mutex> wlk(s_untileMutex);
+                    auto [current, inserted] = s_untileCache.try_emplace(ukey);
+                    auto& slotc = current->second;
+                    if (inserted) s_untileClock.push_back(ukey);
+                    if (slotc.lin) s_untileCacheBytes -= slotc.lin->size();
+                    while (s_untileCacheBytes > budget - lin->size()) {
+                        auto victim = s_untileCache.find(s_untileClock.front());
+                        s_untileClock.pop_front();
+                        if (victim == current || victim->second.referenced.exchange(false, std::memory_order_relaxed)) {
+                            s_untileClock.push_back(victim->first);
+                            continue;
+                        }
+                        s_untileCacheBytes -= victim->second.lin->size();
+                        retired.evicted.push_back(s_untileCache.extract(victim));
+                    }
+                    s_untileCacheBytes += lin->size();
+                    slotc.referenced.store(false, std::memory_order_relaxed);
+                    retired.replaced = std::move(slotc.lin);
+                    slotc.linearHash = linHashIn;
+                    slotc.sourceHash = srcHashIn;
+                    slotc.sourceMipVa = mipVa;
+                    slotc.sourceLevels = chainLevels;
+                    slotc.checkedNs = presFrame;
+                    if (wwTexActive) {
+                        slotc.wwValid = (poolVa == 0u || snapPageCount > 0) &&
+                                        (chainLevels <= 1u || snapMipPageCount > 0);
+                        slotc.basePage = snapBasePage;
+                        slotc.pageCount = snapPageCount;
+                        std::swap(slotc.pageEpochs, snapPageEpochs);
+                        slotc.mipBasePage = snapMipBasePage;
+                        slotc.mipPageCount = snapMipPageCount;
+                        std::swap(slotc.mipEpochs, snapMipEpochs);
+                    } else {
+                        slotc.wwValid = false;
+                    }
+                    slotc.lin = lin;
+                    return s_untileCacheBytes;
+                };
+                if (lookaheadEligible) {
+                    StreamTexLookaheadId laId{};
+                    std::memcpy(laId.ukey, ukey.b, 32);
+                    laId.poolVa = poolVa;
+                    laId.mipVa = mipVa;
+                    laId.tiledSize = tiledSize;
+                    laId.storedPitch = storedPitch;
+                    laId.storedRows = storedRows;
+                    laId.inputPitch = inputPitch;
+                    laId.inputHeight = inputHeight;
+                    laId.blocksX = blocksX;
+                    laId.blocksY = blocksY;
+                    laId.bpb = bpb;
+                    laId.xenosFormat = gtd.xenosFormat;
+                    laId.width = gtd.width;
+                    laId.height = gtd.height;
+                    laId.pitchTexels = gtd.pitchTexels;
+                    laId.endianness = gtd.endianness;
+                    laId.depthOrArraySize = gtd.depthOrArraySize;
+                    laId.depth = gtd.depth;
+                    laId.mipMinLevel = gtd.mipMinLevel;
+                    laId.mipMaxLevel = gtd.mipMaxLevel;
+                    laId.baseAddress = gtd.baseAddress;
+                    laId.mipAddress = gtd.mipAddress;
+                    laId.descriptorIndex = e.descriptorIndex;
+                    laId.dimension = static_cast<uint32_t>(gtd.dimension);
+                    laId.planMode = static_cast<uint32_t>(plan.mode);
+                    laId.planBlockWidth = plan.blockWidth;
+                    laId.planBlockHeight = plan.blockHeight;
+                    laId.planTexelBytes = plan.texelBytes;
+                    laId.planBlockBytes = plan.blockBytes;
+                    laId.planPackedOffsetX = plan.packedOffsetX;
+                    laId.planPackedOffsetY = plan.packedOffsetY;
+                    laId.planBlocksX = plan.blocksX;
+                    laId.planBlocksY = plan.blocksY;
+                    laId.planArraySize = plan.arraySize;
+                    laId.planMipCount = plan.mipCount;
+                    laId.planLinearBytes = plan.linearByteSize;
+                    laId.tiled = gtd.tiled ? 1u : 0u;
+                    laId.packedMips = gtd.packedMips ? 1u : 0u;
+                    laId.stacked = gtd.stacked ? 1u : 0u;
+                    laId.hasBase = gtd.hasBase ? 1u : 0u;
+                    laId.planBlockCompressed = plan.isBlockCompressed ? 1u : 0u;
+                    laId.planNeedsByteSwap = plan.needsByteSwap ? 1u : 0u;
+                    laId.planResolvable = plan.isResolvable ? 1u : 0u;
+                    StreamTexLookaheadPool::TakeResult la =
+                        StreamTexLookahead().Take(laId, uh, wwTexActive);
+                    if (la.state == StreamTexLookaheadPool::kReady && la.lin &&
+                        la.lin->size() == plan.linearByteSize) {
+                        RetiredUntileEntries retired;
+                        const size_t laBytes =
+                            publishUntile(la.lin, la.linearHash, la.sourceHash, retired);
+                        g_memUntileBytes.store(laBytes, std::memory_order_relaxed);
+                        if (decodeLock.owns_lock()) decodeLock.unlock();
+                        recordTlSlot(la.lin, la.linearHash, laBytes);
+                        useCached(la.lin, la.linearHash, laBytes);
+                        continue;
+                    }
+                }
+                const auto matchesSource = [&](const UntileEnt& entry) {
+                    return s_sourceReuse && entry.sourceHash == uh && sourceShapeCompatible(entry);
+                };
+                const auto reuseSource = [&](bool waitedForDecode) {
                     std::shared_ptr<const std::vector<uint8_t>> hitLin;
                     uint64_t hitHash = 0;
                     size_t bytesSnap = 0;
@@ -4560,9 +4205,10 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     {
                         std::shared_lock<std::shared_mutex> rlk(s_untileMutex);
                         auto fit = s_untileCache.find(ukey);
-                        if (fit != s_untileCache.end() && fit->second.hash == uh && fit->second.lin) {
+                        if (fit != s_untileCache.end() && matchesSource(fit->second)) {
+                            fit->second.referenced.store(true, std::memory_order_relaxed);
                             hitLin = fit->second.lin;
-                            hitHash = fit->second.hash;
+                            hitHash = fit->second.linearHash;
                             bytesSnap = s_untileCacheBytes;
                             needStamp = (fit->second.checkedNs != presFrame) || wwTexActive;
                         }
@@ -4571,31 +4217,56 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         if (needStamp) {
                             std::unique_lock<std::shared_mutex> wlk(s_untileMutex);
                             auto fit = s_untileCache.find(ukey);
-                            if (fit != s_untileCache.end() && fit->second.hash == uh) {
+                            if (fit != s_untileCache.end() && fit->second.lin == hitLin && matchesSource(fit->second)) {
                                 fit->second.checkedNs = presFrame;
                                 if (wwTexActive) {
                                     fit->second.wwValid = (poolVa == 0u || snapPageCount > 0) &&
                                                           (chainLevels <= 1u || snapMipPageCount > 0);
                                     fit->second.basePage = snapBasePage;
                                     fit->second.pageCount = snapPageCount;
-                                    fit->second.pageEpochs = std::move(snapPageEpochs);
+                                    std::swap(fit->second.pageEpochs, snapPageEpochs);
                                     fit->second.mipBasePage = snapMipBasePage;
                                     fit->second.mipPageCount = snapMipPageCount;
-                                    fit->second.mipEpochs = std::move(snapMipEpochs);
+                                    std::swap(fit->second.mipEpochs, snapMipEpochs);
                                 }
                             }
                         }
+                        if (decodeLock.owns_lock()) decodeLock.unlock();
+                        if (s_sourceReuse && TraceRoadTextureWaits() && linearBytes() >= (1u << 20)) {
+                            static std::atomic<uint32_t> sourceHitRows{0};
+                            if (sourceHitRows.fetch_add(1, std::memory_order_relaxed) < 24)
+                                MCLA_LOG_ERROR("TEX-STREAM-REUSE present={} order={} base={:08X} mip={:08X} levels={} bytes={} sourceHash={:016X} waitedForDecode={}",
+                                               presFrame, cmd.commandOrder, poolVa, mipVa, chainLevels, linearBytes(), uh, waitedForDecode);
+                        }
                         recordTlSlot(hitLin, hitHash, bytesSnap);
                         useCached(hitLin, hitHash, bytesSnap);
-                        continue;
+                        return true;
                     }
-                }
+                    return false;
+                };
+                if (!skipLiveSourceHash && reuseSource(waitedForDecode)) continue;
                 s_uMiss.fetch_add(1, std::memory_order_relaxed);
-                STALL_STAGE("tex-untile");
-                {   // MISS: stage a private copy and re-hash THAT copy, so the cached hash always describes the bytes untiled below
+                const bool traceTextureMiss = traceMissRow;
+                const int64_t missStart = traceTextureMiss ? PerfNowNs() : 0;
+                STALL_STAGE("tex-read");
+                const bool directLinearRead =
+                    poolVa != 0u && !gtd.tiled && chainLevels == 1u && requestedLevels == 1u &&
+                    storedPitch == blocksX && plan.packedOffsetX == 0u && plan.packedOffsetY == 0u &&
+                    tiledSize != 0u && tiledSize == plan.linearByteSize;
+                std::vector<uint8_t> linearBuf;
+                uint8_t* baseSourceBytes = nullptr;
+                if (directLinearRead) {
+                    linearBuf.resize(tiledSize);
+                    baseSourceBytes = linearBuf.data();
+                }
+                uint64_t baseSourceHash = 0xcbf29ce484222325ull;
+                {
                     if (poolVa != 0u) {
-                        if (tiledBuf.size() < tiledSize) tiledBuf.resize(tiledSize);
-                        if (!guestMem.ReadBytes(poolVa, tiledBuf.data(), tiledSize)) {
+                        if (!baseSourceBytes) {
+                            if (tiledBuf.size() < tiledSize) tiledBuf.resize(tiledSize);
+                            baseSourceBytes = tiledBuf.data();
+                        }
+                        if (!guestMem.ReadBytes(poolVa, baseSourceBytes, tiledSize)) {
                             guestTextures.push_back(e);
                             texPayloads.push_back({});
                             texW.push_back(0);
@@ -4603,8 +4274,8 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                             continue;
                         }
                     }
-                    if (chainLevels > 1) {   // a failed tail read falls back to mip 0 (or refuses if poolVa == 0)
-                        mipTiled.resize(static_cast<size_t>(mipTiledBytes));
+                    if (chainLevels > 1) {
+                        if (mipTiled.size() < mipTiledBytes) mipTiled.resize(static_cast<size_t>(mipTiledBytes));
                         if (!guestMem.ReadBytes(mipVa, mipTiled.data(), static_cast<uint32_t>(mipTiledBytes))) {
                             if (poolVa == 0u) {
                                 guestTextures.push_back(e);
@@ -4616,19 +4287,22 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                             chainLevels = 1;
                         }
                     }
-                    uh = 0xcbf29ce484222325ull;
-                    if (poolVa != 0u) uh = HashBlock8(uh, tiledBuf.data(), tiledSize);
-                    if (chainLevels > 1) uh = HashBlock8(uh, mipTiled.data(), mipTiled.size());
+                    if (poolVa != 0u) baseSourceHash = HashBlock8(baseSourceHash, baseSourceBytes, tiledSize);
+                    uh = baseSourceHash;
+                    if (chainLevels > 1) uh = HashBlock8(uh, mipTiled.data(), static_cast<size_t>(mipTiledBytes));
                 }
 
-                // Untile + convert endianness.
-                std::vector<uint8_t> linearBuf(chainLinBytes, 0);   // mip 0 first, then the chain levels
-                if (poolVa != 0u) {
+                if (decodeLock.owns_lock() && chainLevels != requestedLevels) decodeLock.unlock();
+                const int64_t decodeStart = traceTextureMiss ? PerfNowNs() : 0;
+                STALL_STAGE("tex-decode");
+                if (!directLinearRead) linearBuf.resize(linearBytes());
+                bool fusedSwap = false;
+                if (poolVa != 0u && !directLinearRead) {
                     if (gtd.tiled) {
                         mcla::native::TextureUntileInfo info{};
                         info.format = mcla::native::GetTextureFormatInfo(gtd.xenosFormat);
-                        info.offsetX = 0;
-                        info.offsetY = 0;
+                        info.offsetX = is3D ? 0 : plan.packedOffsetX;
+                        info.offsetY = is3D ? 0 : plan.packedOffsetY;
                         info.width = plan.blocksX;
                         info.height = plan.blocksY;
                         info.inputPitch = inputPitch;
@@ -4636,38 +4310,23 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         info.outputPitch = plan.blocksX;
                         info.srcBytes = tiledSize;
                         info.dstBytes = plan.linearByteSize;
+                        info.compactOutput = !is3D;
                         mcla::native::TextureUntileRefusal refusal = mcla::native::TextureUntileRefusal::None;
-                        if (is3D) {
-                            mcla::native::UntileTexture3D(tiledBuf.data(), linearBuf.data(), info,
-                                                         gtd.depthOrArraySize, &refusal);
-                        } else if (plan.packedOffsetX || plan.packedOffsetY) {
-                            // Base level inside the packed-mip tail: untile the region up to the base's
-                            // far corner, then cut the base out (UntileTexture2D applies offsetX/Y to the
-                            // destination too, so the offset cannot be passed directly).
-                            mcla::native::TextureUntileInfo pi = info;
-                            pi.width = plan.blocksX + plan.packedOffsetX;
-                            pi.height = plan.blocksY + plan.packedOffsetY;
-                            pi.outputPitch = pi.width;
-                            static thread_local std::vector<uint8_t> packedRegion;
-                            packedRegion.assign(size_t(pi.width) * pi.height * bpb, 0u);
-                            pi.dstBytes = static_cast<uint32_t>(packedRegion.size());
-                            mcla::native::UntileTexture2D(tiledBuf.data(), packedRegion.data(), pi, &refusal);
-                            if (refusal == mcla::native::TextureUntileRefusal::None)
-                                for (uint32_t y = 0; y < plan.blocksY; ++y)
-                                    std::memcpy(linearBuf.data() + size_t(y) * plan.blocksX * bpb,
-                                                packedRegion.data() + (size_t(y + plan.packedOffsetY) * pi.width + plan.packedOffsetX) * bpb,
-                                                size_t(plan.blocksX) * bpb);
-                        } else {
-                            mcla::native::UntileTexture2D(tiledBuf.data(), linearBuf.data(), info, &refusal);
+                        if (!is3D && !gtd.stacked && !gtd.packedMips && chainLevels == 1u && requestedLevels == 1u &&
+                            gtd.endianness != 0u) {
+                            fusedSwap = mcla::native::UntileTexture2DAndSwap(
+                                tiledBuf.data(), linearBuf.data(), info, gtd.endianness);
+                        }
+                        if (!fusedSwap) {
+                            if (is3D) {
+                                mcla::native::UntileTexture3D(tiledBuf.data(), linearBuf.data(), info,
+                                                             gtd.depthOrArraySize, &refusal);
+                            } else {
+                                mcla::native::UntileTexture2D(tiledBuf.data(), linearBuf.data(), info, &refusal);
+                            }
                         }
                         if (refusal != mcla::native::TextureUntileRefusal::None) {
-                            // Untile failed -- leave payload null (BindGuestTextures refuses).
-                            // F-902: keep texW/texH ALIGNED with texPayloads (push zeros
-                            // like every other refusal path). Omitting them misaligns
-                            // texW[i]/texH[i] from texPayloads[i] for all later slots,
-                            // and the TEXEL-FLIP probe reads texPayloads[0] at
-                            // texW/H[0]-derived offsets -- a short/empty payload with
-                            // foreign dims AVs the render thread (ga020: parked).
+
                             guestTextures.push_back(e);
                             texPayloads.push_back({});
                             texW.push_back(0);
@@ -4675,10 +4334,9 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                             continue;
                         }
                     } else {
-                        // Linear textures keep the guest row pitch (32-block aligned, Xenia texture_util.cc:324-329);
-                        // copy row by row so a width that is not a multiple of 32 blocks does not shear the image.
+
                         const uint32_t dstRow = blocksX * bpb, srcRow = storedPitch * bpb;
-                        const size_t srcBase = size_t(plan.packedOffsetY) * srcRow + size_t(plan.packedOffsetX) * bpb;  // packed-mip base
+                        const size_t srcBase = size_t(plan.packedOffsetY) * srcRow + size_t(plan.packedOffsetX) * bpb;
                         if ((srcRow > dstRow || srcBase) && plan.linearByteSize == dstRow * blocksY) {
                             for (uint32_t y = 0; y < blocksY && srcBase + size_t(y) * srcRow + dstRow <= tiledSize; ++y)
                                 std::memcpy(linearBuf.data() + size_t(y) * dstRow, tiledBuf.data() + srcBase + size_t(y) * srcRow, dstRow);
@@ -4690,56 +4348,52 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     }
                 }
 
-                // P2a: mips 1..N-1, each its own 32-block-padded tiled grid (or packed tail subrect) cropped to host extent.
+                static const char testMipRefusal = [] {
+                    const char* value = std::getenv("MCLA_TEST_MIP_DECODE_REFUSAL");
+                    return value && (value[0] == '1' || value[0] == '2') ? value[0] : '\0';
+                }();
+                static std::atomic<bool> mipTestInjected{false};
+                static std::atomic<uint64_t> mipTestKey{0};
+                static std::atomic<bool> mipTestRetried{false};
+                bool forceMipRefusal = false;
+                if (testMipRefusal && chainLevels > 1 && (testMipRefusal == '1') == (poolVa != 0u)) {
+                    forceMipRefusal = !mipTestInjected.exchange(true, std::memory_order_relaxed);
+                    if (forceMipRefusal) mipTestKey.store(uhash, std::memory_order_relaxed);
+                }
                 if (chainLevels > 1) {
-                    static thread_local std::vector<uint8_t> mipPackedRegion;
                     for (uint32_t L = 1; L < chainLevels; ++L) {
+                        if (forceMipRefusal) { chainLevels = 1; break; }
                         const auto& m = chain.levels[L];
+                        if (uint64_t(m.guestOffset) + m.byteSize > mipTiledBytes) { chainLevels = 1; break; }
                         mcla::native::TextureUntileInfo li{};
                         li.format = mcla::native::GetTextureFormatInfo(gtd.xenosFormat);
-                        li.inputPitch = m.paddedBlocksX;    // surface = padded grid (texture_extent.cc)
+                        li.inputPitch = m.paddedBlocksX;
                         li.inputHeight = m.paddedBlocksY;
                         li.srcBytes = m.byteSize;
+                        li.offsetX = m.tileOffsetX;
+                        li.offsetY = m.tileOffsetY;
+                        li.width = m.blocksX;
+                        li.height = m.blocksY;
+                        li.outputPitch = m.blocksX;
+                        li.dstBytes = m.linearBytes;
+                        li.compactOutput = true;
                         mcla::native::TextureUntileRefusal r = mcla::native::TextureUntileRefusal::None;
-                        if (m.tileOffsetX != 0u || m.tileOffsetY != 0u) {
-                            li.width = m.tileOffsetX + m.blocksX;
-                            li.height = m.tileOffsetY + m.blocksY;
-                            li.outputPitch = li.width;
-                            mipPackedRegion.assign(size_t(li.width) * li.height * bpb, 0u);
-                            li.dstBytes = static_cast<uint32_t>(mipPackedRegion.size());
-                            mcla::native::UntileTexture2D(mipTiled.data() + m.guestOffset,
-                                                          mipPackedRegion.data(), li, &r);
-                            if (r == mcla::native::TextureUntileRefusal::None) {
-                                for (uint32_t y = 0; y < m.blocksY; ++y) {
-                                    std::memcpy(linearBuf.data() + m.linearOffset + size_t(y) * m.blocksX * bpb,
-                                                mipPackedRegion.data() + (size_t(y + m.tileOffsetY) * li.width + m.tileOffsetX) * bpb,
-                                                size_t(m.blocksX) * bpb);
-                                }
-                            }
-                        } else {
-                            li.width = m.blocksX;           // visible region, top-left of the padded grid
-                            li.height = m.blocksY;
-                            li.outputPitch = m.blocksX;
-                            li.dstBytes = m.linearBytes;
-                            mcla::native::UntileTexture2D(mipTiled.data() + m.guestOffset,
-                                                          linearBuf.data() + m.linearOffset, li, &r);
-                        }
-                        if (r != mcla::native::TextureUntileRefusal::None) { chainLevels = 1; break; }   // mip 0 stays valid
+                        mcla::native::UntileTexture2D(mipTiled.data() + m.guestOffset,
+                                                      linearBuf.data() + m.linearOffset, li, &r);
+                        if (r != mcla::native::TextureUntileRefusal::None) { chainLevels = 1; break; }
                     }
                     if (chainLevels <= 1u && poolVa == 0u) {
-                        if (s_mipMinFix && origPoolVa != 0u && guestMem.IsValid(origPoolVa, plan.linearByteSize)) {
-                            poolVa = origPoolVa;
-                        } else {
-                            guestTextures.push_back(e);
-                            texPayloads.push_back({});
-                            texW.push_back(0);
-                            texH.push_back(0);
-                            continue;
-                        }
+                        if (forceMipRefusal)
+                            MCLA_LOG_ERROR("TEX-MIP-TEST key={:016X} requested={} decoded=0 skipped=true cached=false",
+                                           uhash, requestedLevels);
+                        guestTextures.push_back(e);
+                        texPayloads.push_back({});
+                        texW.push_back(0);
+                        texH.push_back(0);
+                        continue;
                     }
                     if (poolVa == 0u && chainLevels > 1u) {
-                        // Missing mip 0 (!hasBase or mipMinLevel > 0): synthesize subresource 0
-                        // from firstValidMip so D3D12 subresources are initialized.
+
                         const uint32_t firstValidMip = s_mipMinFix
                             ? std::min(std::max(1u, gtd.mipMinLevel), chainLevels - 1u)
                             : 1u;
@@ -4757,7 +4411,17 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         }
                     }
                 }
-                // Convert endianness per mip level (mip 0 at offset 0) so odd-sized sub-word mips do not shift later levels.
+
+                const int64_t endianStart = traceTextureMiss ? PerfNowNs() : 0;
+                STALL_STAGE("tex-endian");
+                const bool completeChain = chainLevels == requestedLevels;
+                if (!completeChain) {
+                    linearBuf.resize(linearBytes());
+                    uh = baseSourceHash;
+                    if (forceMipRefusal)
+                        MCLA_LOG_ERROR("TEX-MIP-TEST key={:016X} requested={} decoded={} bytes={} expected={} cached=false",
+                                       uhash, requestedLevels, chainLevels, linearBuf.size(), plan.linearByteSize);
+                }
                 if (chainLevels > 1u) {
                     mcla::native::ConvertTextureEndianness(gtd.endianness, linearBuf.data(),
                                                            plan.linearByteSize, plan.texelBytes);
@@ -4767,63 +4431,102 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                                                linearBuf.data() + m.linearOffset,
                                                                m.linearBytes, plan.texelBytes);
                     }
-                } else {
+                } else if (!fusedSwap) {
                     mcla::native::ConvertTextureEndianness(gtd.endianness, linearBuf.data(),
-                                                           chainLinBytes, plan.texelBytes);
+                                                           linearBytes(), plan.texelBytes);
                 }
 
-                auto newLin = std::make_shared<std::vector<uint8_t>>(linearBuf);
-                std::vector<std::shared_ptr<std::vector<uint8_t>>> deadLins;
+                const int64_t hashStart = traceTextureMiss ? PerfNowNs() : 0;
+                STALL_STAGE("tex-linear-hash");
+                const uint64_t linHash = (directLinearRead && gtd.endianness == 0u) ? baseSourceHash
+                    : HashBlock8(0xcbf29ce484222325ull, linearBuf.data(), linearBuf.size());
+                if (s_cidDiag) {
+                    static std::atomic<uint32_t> s_linN{0};
+                    const uint32_t q = s_linN.fetch_add(1) + 1u;
+                    if (q <= 400 || (q % 200) == 0)
+                        MCLA_LOG_INFO("LINHASH-DIAG #{} base={:08X} linHash={:016X} uhash={:016X} poolVa={:08X} bytes={}",
+                                      q, gtd.baseAddress, linHash, static_cast<uint64_t>(uhash), poolVa, linearBuf.size());
+                }
+                static const bool s_prepExpand = [] {
+                    const char* e = std::getenv("MCLA_NO_PREP_EXPAND");
+                    return !(e && e[0] == '1');
+                }();
+                auto newLin = s_prepExpand ? std::make_shared<std::vector<uint8_t>>(std::move(linearBuf))
+                                           : std::make_shared<std::vector<uint8_t>>(linearBuf);
+                RetiredUntileEntries retired;
                 size_t cacheBytesAfter = 0;
                 std::shared_ptr<const std::vector<uint8_t>> insertedLin = newLin;
-                {
-                    std::unique_lock<std::shared_mutex> wlk(s_untileMutex);
-                    if (s_untileCacheBytes > (384u << 20)) {  // evict oldest-checked entries down to 3/4 of the cap (was a whole-map clear: a re-untile cliff)
-                        std::vector<std::pair<int64_t, const UntileKey*>> age;
-                        age.reserve(s_untileCache.size());
-                        for (const auto& kv : s_untileCache) age.emplace_back(kv.second.checkedNs, &kv.first);
-                        std::sort(age.begin(), age.end());
-                        std::vector<UntileKey> victims;
-                        size_t bytes = s_untileCacheBytes;
-                        for (const auto& a : age) {
-                            if (bytes <= (288u << 20)) break;
-                            auto entIt = s_untileCache.find(*a.second);
-                            if (entIt == s_untileCache.end()) continue;
-                            bytes -= entIt->second.lin ? entIt->second.lin->size() : 0;
-                            deadLins.push_back(std::move(entIt->second.lin));
-                            victims.push_back(*a.second);
-                        }
-                        for (const auto& k : victims) s_untileCache.erase(k);
-                        s_untileCacheBytes = bytes;
-                    }
-                    auto& slotc = s_untileCache[ukey];
-                    s_untileCacheBytes += newLin->size() - (slotc.lin ? slotc.lin->size() : 0);
-                    if (slotc.lin) deadLins.push_back(std::move(slotc.lin));
-                    slotc.hash = uh;
-                    slotc.checkedNs = presFrame;
-                    if (wwTexActive) {
-                        slotc.wwValid = (poolVa == 0u || snapPageCount > 0) &&
-                                        (chainLevels <= 1u || snapMipPageCount > 0);
-                        slotc.basePage = snapBasePage;
-                        slotc.pageCount = snapPageCount;
-                        slotc.pageEpochs = std::move(snapPageEpochs);
-                        slotc.mipBasePage = snapMipBasePage;
-                        slotc.mipPageCount = snapMipPageCount;
-                        slotc.mipEpochs = std::move(snapMipEpochs);
-                    } else {
-                        slotc.wwValid = false;
-                    }
-                    slotc.lin = std::move(newLin);
-                    cacheBytesAfter = s_untileCacheBytes;
+                if (completeChain) {
+                    STALL_STAGE("tex-cache-publish");
+                    cacheBytesAfter = publishUntile(newLin, linHash, uh, retired);
                 }
-                recordTlSlot(insertedLin, uh, cacheBytesAfter);
-                g_memUntileBytes.store(cacheBytesAfter, std::memory_order_relaxed);
-                e.contentId = (uh * 31u + uhash) | 1u;
-                // Store the untiled, endian-converted bytes.
-                texPayloads.push_back(std::move(linearBuf));
+                if (decodeLock.owns_lock()) decodeLock.unlock();
+                STALL_STAGE("tex-done");
+                if (traceTextureMiss) {
+                    const int64_t elapsed = PerfNowNs() - missStart;
+                    const int64_t measuredColdNs = elapsed + liveHashNs;
+                    if (measuredColdNs >= 4000000 && s_slowTextureRows.fetch_add(1, std::memory_order_relaxed) < 48) {
+                        MCLA_LOG_ERROR("TEX-STREAM-SLOW present={} order={} base={:08X} mip={:08X} fmt={} size={}x{} levels={} bytes={} sourceHash={:016X} readHashUs={} decodeUs={} publishUs={} totalUs={} untileUs={} endianUs={} uhash={:016X} publishedMiss={} liveHashSkipped={} liveHashUs={} measuredColdUs={}",
+                                       presFrame, cmd.commandOrder, poolVa, mipVa, gtd.xenosFormat, gtd.width, gtd.height,
+                                       chainLevels, linearBytes(), uh, (decodeStart - missStart) / 1000,
+                                       (hashStart - decodeStart) / 1000, (elapsed - (hashStart - missStart)) / 1000,
+                                       elapsed / 1000, (endianStart - decodeStart) / 1000, (hashStart - endianStart) / 1000,
+                                       static_cast<uint64_t>(uhash), publishedMiss, skipLiveSourceHash ? 1 : 0,
+                                       liveHashNs / 1000, measuredColdNs / 1000);
+                    }
+                }
+                if (completeChain) {
+                    recordTlSlot(insertedLin, linHash, cacheBytesAfter);
+                    g_memUntileBytes.store(cacheBytesAfter, std::memory_order_relaxed);
+                    if (testMipRefusal && chainLevels > 1 && uhash != 0 &&
+                        mipTestKey.load(std::memory_order_relaxed) == uhash &&
+                        !mipTestRetried.exchange(true, std::memory_order_relaxed)) {
+                        MCLA_LOG_ERROR("TEX-MIP-TEST key={:016X} retry decoded={} bytes={} cached=true",
+                                       uhash, chainLevels, insertedLin->size());
+                    }
+                }
+                e.contentId = (linHash * 31u + (s_keepUhashCid ? static_cast<uint64_t>(uhash) : 0ull)) | 1u;
+                if (completeChain && s_cidDiag && s_memoFillRows.fetch_add(1, std::memory_order_relaxed) < 32)
+                    MCLA_LOG_ERROR("TEX-MEMO-CID fill key={:016X} cid={:016X}", uhash, e.contentId);
+
+                if (!s_prepExpand) {
+                    texPayloads.push_back(std::move(linearBuf));
+                    texW.push_back(gtd.width);
+                    texH.push_back(gtd.height);
+                    setChainLevels(e, texPayloads.back().data(), texPayloads.back().size(), chainLevels);
+                    guestTextures.push_back(e);
+                    continue;
+                }
+                s_untileHold.push_back(insertedLin);
+                texPayloads.push_back({});
                 texW.push_back(gtd.width);
                 texH.push_back(gtd.height);
-                setChainLevels(e, texPayloads.back().data(), texPayloads.back().size(), chainLevels);
+                setChainLevels(e, insertedLin->data(), insertedLin->size(), chainLevels);
+                if (plan.mode == mcla::native::TextureUploadMode::CpuExpand) {
+                    const size_t hold0 = s_untileHold.size();
+                    bool expOk = true;
+                    for (uint32_t L = 0; L < e.mipCount && expOk; ++L) {
+                        mcla::native::TextureImportPlan mp = plan;
+                        if (L > 0u) {
+                            const uint32_t mw = std::max(1u, gtd.width >> L), mh = std::max(1u, gtd.height >> L);
+                            mp.blocksX = plan.blockWidth <= 1u ? mw : (mw + plan.blockWidth - 1u) / plan.blockWidth;
+                            mp.blocksY = plan.blockHeight <= 1u ? mh : (mh + plan.blockHeight - 1u) / plan.blockHeight;
+                            mp.linearByteSize = static_cast<uint32_t>(
+                                uint64_t(mp.blocksX) * mp.blocksY * plan.blockBytes * mp.arraySize);
+                        }
+                        auto ex = std::make_shared<std::vector<uint8_t>>();
+                        expOk = mcla::native::ExpandTextureToImportBytes(mp, e.mipPayloads[L], e.mipBytes[L], *ex, nullptr);
+                        if (expOk) {
+                            e.expPayloads[L] = ex->data();
+                            e.expBytes[L] = static_cast<uint32_t>(ex->size());
+                            s_untileHold.push_back(std::move(ex));
+                        }
+                    }
+                    if (!expOk) {
+                        for (uint32_t L = 0; L < mcla::native::kTextureMaxMips; ++L) { e.expPayloads[L] = nullptr; e.expBytes[L] = 0; }
+                        s_untileHold.resize(hold0);
+                    }
+                }
                 guestTextures.push_back(e);
             }
 
@@ -4879,10 +4582,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 }
             }
 
-            // Non-indexed quad-expanding shaders (e.g. foliage billboards) fetch
-            // via floor(SV_VertexID * 0.25) placed in r0.y/r0.z (srcSwizzle != 0).
-            // IA mode leaves r0.x=1.0 and advances 1:1 per corner; XE_RAWVB evaluates
-            // the guest fetch GPR via SV_VertexID.
             bool vsUsesNonZeroSrcFetch = false;
             for (uint32_t fe = 0u; fe < dc.vbElementCount &&
                                     fe < mcla::native::kCpVertexElementMax; ++fe) {
@@ -4894,7 +4593,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 }
             }
 
-            // RAWVB check before multi-stream VB read (rawVb binds only stream 0 SRV).
             uint32_t vertexCount = dc.vbSize / dc.vbStride;
             bool rawVbDraw = false;
             if (!indexed) {
@@ -4927,6 +4625,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
 
             bool vbAborted = false;
             bool uvRewritten = false;
+            int immWhy0 = -1;
             for (uint32_t s = 0u; s < streamCount; ++s) {
                 const auto& st = streams[s];
                 prep.streamStrides[s] = st.vbStride;
@@ -5002,8 +4701,24 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     ((!indexed && dc.primitiveTopology == 8u) ||
                      (s_stride36UvDiv && hasColorAt24 && st.vbStride == 36u && !texW.empty() && !texH.empty()) ||
                      s_vbDumpEnabled);
+                static thread_local std::unique_ptr<uint8_t[]> t_immSnapBuf;
+                static thread_local uint32_t t_immSnapCap = 0;
+                int immWhy = -1;
+                uint32_t immOff = 0u;
+                uint32_t immLen = 0u;
+                if (st.slotIndex == 95u) {
+                    if (st.vbSize > t_immSnapCap) {
+                        t_immSnapBuf.reset(new uint8_t[st.vbSize]);
+                        t_immSnapCap = st.vbSize;
+                    }
+                    immWhy = mcla::gnh::FillNativeImmVertexRange(
+                        dc.cpSeq, st.vbBase, t_immSnapBuf.get(), st.vbSize, immOff, immLen);
+                }
+                if (s == 0u) immWhy0 = immWhy;
+                uint8_t* const t_immSnap = t_immSnapBuf.get();
                 const bool vbCanPersist = wwActive && !s_noPersistentGeo &&
-                                          !stream0NeedsCpuBytes && st.vbSize >= 256u;
+                                          !stream0NeedsCpuBytes && st.vbSize >= 256u &&
+                                          immWhy != 0 && immWhy != 6;
                 const uint64_t vbKey = vbCanPersist
                     ? MakeR1GeoKey(st.vbBase, st.vbSize,
                                    (uint64_t(st.vbStride) << 32) | (uint64_t(streamEndian) << 16) | st.slotIndex,
@@ -5031,20 +4746,111 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         st.vbBase, st.vbSize, prep.vbEpochSnap[s], &prep.vbBasePage[s], &prep.vbPageCount[s]);
                 }
 
+                const bool immComplete =
+                    immWhy == 0 && immOff == 0u && immLen == st.vbSize && !s_vbDumpEnabled &&
+                    guestMem.IsValid(st.vbBase, st.vbSize);
                 std::vector<uint8_t>& sBuf = (s == 0u) ? vb : prep.vbStreamsExtra[s - 1u];
                 if (sBuf.size() != st.vbSize) sBuf.resize(st.vbSize);
                 if (s == 0u) STALL_STAGE("vb-fill");
-                if (!guestMem.ReadBytes(st.vbBase, sBuf.data(), st.vbSize)) {
+                if (immComplete) {
+                    std::memcpy(sBuf.data(), t_immSnap, st.vbSize);
+                } else if (!guestMem.ReadBytes(st.vbBase, sBuf.data(), st.vbSize)) {
                     refuse("vb-unreadable", s_cpRefuseVbMissing,
                            "- vertex buffer range validated but ReadBytes failed.");
                     vbAborted = true;
                     break;
                 }
 
+                if (immWhy >= 0) {
+                    static std::atomic<uint32_t> s_immHit{0}, s_immMiss{0}, s_immDiff{0}, s_immWhy[7]{}, s_cbDiff{0};
+                    static std::atomic<uint32_t> s_immShort{0};
+                    static std::atomic<uint32_t> s_immMissP4{0}, s_immMissP6{0}, s_immMissP8{0},
+                        s_immMissP13{0}, s_immMissPOther{0};
+                    static const bool s_cbApply = [] { const char* e = std::getenv("MCLA_IMM_CB_APPLY"); return e && e[0] == '1'; }();
+                    s_immWhy[immWhy].fetch_add(1, std::memory_order_relaxed);
+                    if (immWhy == 0) {
+                        const size_t o = static_cast<size_t>(immOff);
+                        const size_t n = static_cast<size_t>(immLen);
+                        if (o <= sBuf.size() && n <= sBuf.size() - o && n != 0u) {
+                            if (!immComplete && std::memcmp(sBuf.data() + o, t_immSnap + o, n) != 0) {
+                                s_immDiff.fetch_add(1, std::memory_order_relaxed);
+                                std::memcpy(sBuf.data() + o, t_immSnap + o, n);
+                            }
+                            s_immHit.fetch_add(1, std::memory_order_relaxed);
+                            if (n < static_cast<size_t>(st.vbSize))
+                                s_immShort.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            s_immMiss.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    } else if (immWhy == 6) {
+                        if (std::memcmp(sBuf.data(), t_immSnap, st.vbSize) != 0) {
+                            s_cbDiff.fetch_add(1, std::memory_order_relaxed);
+                            if (s_cbApply) std::memcpy(sBuf.data(), t_immSnap, st.vbSize);
+                        }
+                    } else {
+                        s_immMiss.fetch_add(1, std::memory_order_relaxed);
+                        if (immWhy == 2 && dc.primitiveTopology == 4u) {
+                            static std::atomic<uint32_t> s_msq{0};
+                            const uint32_t mq = s_msq.fetch_add(1, std::memory_order_relaxed) + 1u;
+                            if (mq <= 8u || (mq % 200000u) == 0u)
+                                MCLA_LOG_INFO("IMM-MISS-SEQ #{} seq={} vb={:08X} size={} stride={}",
+                                              mq, dc.cpSeq, st.vbBase, st.vbSize, st.vbStride);
+                        }
+                        switch (dc.primitiveTopology) {
+                            case 4u: s_immMissP4.fetch_add(1, std::memory_order_relaxed); break;
+                            case 6u: s_immMissP6.fetch_add(1, std::memory_order_relaxed); break;
+                            case 8u: s_immMissP8.fetch_add(1, std::memory_order_relaxed); break;
+                            case 13u: s_immMissP13.fetch_add(1, std::memory_order_relaxed); break;
+                            default: s_immMissPOther.fetch_add(1, std::memory_order_relaxed); break;
+                        }
+                    }
+                    const uint32_t n = s_immHit.load(std::memory_order_relaxed) + s_immMiss.load(std::memory_order_relaxed);
+                    if (n == 1u || (n % 20000u) == 0u)
+                        MCLA_LOG_INFO("IMM-SNAP n={} hit={} miss={} staleFixed={} why=noSeq:{}/id:{}/base:{}/len:{}/torn:{} cbReplay={} cbDiff={} cbApply={} idPrim=p4:{} p6:{} p8:{} p13:{} other:{} partial:{} staleFixedScope={}",
+                                      n, s_immHit.load(), s_immMiss.load(), s_immDiff.load(), s_immWhy[1].load(),
+                                      s_immWhy[2].load(), s_immWhy[3].load(), s_immWhy[4].load(), s_immWhy[5].load(),
+                                      s_immWhy[6].load(), s_cbDiff.load(), s_cbApply ? 1 : 0,
+                                      s_immMissP4.load(), s_immMissP6.load(), s_immMissP8.load(),
+                                      s_immMissP13.load(), s_immMissPOther.load(), s_immShort.load(),
+                                      s_vbDumpEnabled ? "all-compared" : "partial-live-read");
+                }
+
+                if (s == 0u && dc.rectVertexByteCount) {
+                    const bool sameRange = (st.vbBase == dc.vbBase && st.vbStride == dc.vbStride);
+                    const uint64_t offset = dc.rectVertexByteOffset;
+                    const size_t length = dc.rectVertexByteCount;
+                    if (!sameRange) {
+                        static std::atomic<uint32_t> s_rectSnapSkips{0};
+                        const uint32_t sn = s_rectSnapSkips.fetch_add(1, std::memory_order_relaxed);
+                        if (g_p0BlackProbe) g_p0BlackSnapSkip.fetch_add(1, std::memory_order_relaxed);
+                        if (sn < 8u || (sn % 1024u) == 0u)
+                            MCLA_LOG_INFO("P0-RECT-SNAPSHOT-SKIP #{} seq={} snapVb={:08X} snapStride={} curVb={:08X} curStride={} offset={} bytes={}",
+                                          sn + 1u, dc.cpSeq, dc.vbBase, dc.vbStride, st.vbBase, st.vbStride, offset, length);
+                    } else if (offset + length <= sBuf.size() && length <= sizeof(dc.rectVertexBytes)) {
+                        uint8_t* dst = sBuf.data() + static_cast<size_t>(offset);
+                        if (std::memcmp(dst, dc.rectVertexBytes, length) != 0) {
+                            static const bool s_rectPreferFresh = [] {
+                                const char* e = std::getenv("MCLA_RECT_PREFER_FRESH");
+                                return e != nullptr && e[0] == '1';
+                            }();
+                            if (!s_rectPreferFresh) std::memcpy(dst, dc.rectVertexBytes, length);
+                            static std::atomic<uint32_t> changes{0};
+                            const uint32_t n = changes.fetch_add(1, std::memory_order_relaxed);
+                            if (g_p0BlackProbe) g_p0BlackSnapChg.fetch_add(1, std::memory_order_relaxed);
+                            if (n < 8u || n % 1024u == 0u)
+                                MCLA_LOG_INFO("P0-RECT-SNAPSHOT-CHANGED #{} seq={} vb={:08X} offset={} bytes={}", n + 1u, dc.cpSeq, st.vbBase, offset, length);
+                        }
+                    }
+                }
+
                 if (s == 0u && s_vbDumpEnabled) {
                     static StatCtr<uint32_t> s_vbDump{0};
+                    static const uint32_t s_vbDumpCap = [](){
+                        const char* e = std::getenv("MCLA_VB_DUMP_CAP");
+                        return (e && *e) ? static_cast<uint32_t>(std::strtoul(e, nullptr, 10)) : 900u;
+                    }();
                     const uint32_t dn = s_vbDump.fetch_add(1) + 1;
-                    if (dn <= 900 && dc.vbSize <= 65536u && dc.vbStride > 0 &&
+                    if (dn <= s_vbDumpCap && dc.vbSize <= 65536u && dc.vbStride > 0 &&
                         (dc.vbSize % dc.vbStride) == 0u) {
                         char name[96];
                         std::snprintf(name, sizeof(name), "vb_raw_%04d_%08X_s%02u_%u.bin",
@@ -5053,6 +4859,11 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                             std::fwrite(sBuf.data(), 1, dc.vbSize, f);
                             std::fclose(f);
                         }
+                        MCLA_LOG_INFO("VB-DRAW #{} vb={:08X} size={} stride={} n={} prim={} tex={} t0={:08X} t1={:08X}",
+                                      dn, dc.vbBase, dc.vbSize, dc.vbStride, dc.numIndices,
+                                      dc.primitiveTopology, dc.textureCount,
+                                      dc.textureCount > 0u ? dc.texturePoolVa[0] : 0u,
+                                      dc.textureCount > 1u ? dc.texturePoolVa[1] : 0u);
                         if (dn <= 8 || (dn % 200) == 0) {
                             char els[280] = {0};
                             size_t w = 0;
@@ -5146,9 +4957,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
             }
             if (vbAborted) break;
 
-            // F-648: the FORMAT gate, which did not exist because the format was
-            // never carried (F-632 printed it and dropped it). Three checks, in
-            // order, each with its own counter.
             bool vbFmtUnmapped = false;
             bool vbElemOutOfRange = false;
             for (uint32_t fe = 0u; fe < dc.vbElementCount; ++fe) {
@@ -5208,7 +5016,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
             D3D12Backend::DynamicMeshDesc& desc = prep.desc;
             desc.rawVb = rawVbDraw;
             desc.streamCount = streamCount;
-            {   // guest window scissor: clips HUD text (radio ticker) and the minimap to their boxes
+            {
                 namespace rqw = mcla::native;
                 const auto& sr = dc.rasterState;
                 const uint32_t need = (1u << rqw::CpSnapshotReg::kCpSnapWinScissorTL) | (1u << rqw::CpSnapshotReg::kCpSnapWinScissorBR);
@@ -5227,7 +5035,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
             }
             bool vpYFlipped = false;
             float vpXs = 0.0f, vpXo = 0.0f, vpYs = 0.0f, vpYo = 0.0f;
-            {   // Guest viewport (vp120 census: 640x360 / 320x180 / 640x640 on 640/320-pitch targets).
+            {
                 namespace rqs = mcla::native;
                 const auto& vr = dc.rasterState;
                 const uint32_t vte = vr.regs[rqs::CpSnapshotReg::kCpSnapPaClVteCntl];
@@ -5254,9 +5062,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         const bool vteHasZScale = (vte & 0x10u) != 0u;
                         desc.depthMirrored = DepthCompareMirrored() && (s_noStdZFixVp ? true : (vteHasZScale && vpZs < 0.0f));
                         vpYFlipped = !s_noYFlip && (vpYs > 0.0f) && ((vte & 0x4u) != 0u);
-                        // TEMP-YFLIP-CENSUS: count positive-y-scale draws that do NOT get the flip
-                        // (the VTE bit-4 gate). If a significant class exists, those draws appear
-                        // vertically mirrored about the horizon (floating rooftops in the title).
+
                         static const bool s_yflipCensus = [] {
                             const char* e = std::getenv("MCLA_TEMP_YFLIP_CENSUS");
                             return e && e[0] == '1';
@@ -5269,7 +5075,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                     MCLA_LOG_ERROR("YFLIP-CENSUS ys>0 vteY=0 n={} ys={:.3f} vte={:08X}",
                                                    n, vpYs, vte);
                             } else {
-                                // Positive control: proves this census path can fire.
+
                                 static std::atomic<uint32_t> s_yPosFlip{0};
                                 const uint32_t n = s_yPosFlip.fetch_add(1) + 1;
                                 if (n <= 4 || (n % 4096u) == 0u)
@@ -5279,7 +5085,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     }
                 }
             }
-            if (dc.rtCaptured) {  // RT-CACHE: the draw's own EDRAM registers
+            if (dc.rtCaptured) {
                 desc.hasRt = true;
                 desc.rtSurfaceInfo = dc.rtSurfaceInfo;
                 desc.rtColorInfo = dc.rtColorInfo;
@@ -5308,7 +5114,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     desc.rtCount = 1;
                 }
             }
-            if (dc.rasterState.presentMask & (1u << mcla::native::CpSnapshotReg::kCpSnapDepthClear)) {  // CP path only
+            if (dc.rasterState.presentMask & (1u << mcla::native::CpSnapshotReg::kCpSnapDepthClear)) {
                 desc.guestDepthClearValid = true;
                 desc.guestDepthClear = dc.rasterState.regs[mcla::native::CpSnapshotReg::kCpSnapDepthClear];
             }
@@ -5332,17 +5138,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 static std::atomic<uint32_t> s_uvDiag{0};
                 const uint32_t ud = s_uvDiagEnabled ? (s_uvDiag.fetch_add(1, std::memory_order_relaxed) + 1u) : 0u;
                 if (s_uvDiagEnabled && !vb.empty() && vb.size() >= 36 && (ud <= 4 || (ud % 500) == 0)) {
-                    // TEMP F-900 FULL-VERT0 (remove after UV/layout overlap is
-                    // settled): the three-dword read below assumed TEXCOORD0 at
-                    // off28/32 (stride-36 layout). Some draws show insane values
-                    // there (-653.95: ga001 #2) and some sane (0.207: ga001 #3)
-                    // under the SAME layout, so the question is what the whole
-                    // first vertex holds and where the sane floats actually sit.
-                    // Dump vert-0..2 raw (up to 84B = 3 stride-28 verts) + as
-                    // floats, with vbBase so a stale/unwritten buffer can be told
-                    // from a misdecoded one. Extended 2026-10-28: prim-8's v0 UV
-                    // is (0,0,0,1) (ga012 #1) -- need v1/v2 to tell constant
-                    // black (all verts ~0) from a gradient (varying UVs).
+
                     {
                         char hex[253] = {};
                         char flt[353] = {};
@@ -5376,11 +5172,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     MCLA_LOG_INFO("VERTEX-UV #{} stride={} off24={:08X}({:.4f}) "
                                   "off28={:08X}({:.4f}) off32={:08X}({:.4f})",
                                   ud, dc.vbStride, w6, f6, w7, f7, w8, f8);
-                    // F-900: CPU-side texel probe. Samples ti=0's linear payload
-                    // at vert-0's own UV -- the exact texel the GPU SampleLevel
-                    // would read (modulo filtering). Settles content-vs-pipeline
-                    // without touching the GPU: non-zero here + black on screen
-                    // = pipeline fault; zero here = UVs point at empty atlas.
+
                     if (!texPayloads.empty() && !texPayloads[0].empty() &&
                         texW.size() > 0 && texH.size() > 0 && texW[0] > 0 &&
                         f7 >= 0.0f && f7 < 1.0f && f8 >= 0.0f && f8 < 1.0f) {
@@ -5391,26 +5183,14 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         if (ty >= th) ty = th - 1;
                         const uint8_t* px = texPayloads[0].data() +
                                             (static_cast<size_t>(ty) * tw + tx) * 4u;
-                        // Guard against short payloads (shouldn't happen:
-                        // linearByteSize == w*h*4 for RGBA8).
+
                         if ((static_cast<size_t>(ty) * tw + tx + 1u) * 4u <=
                             texPayloads[0].size()) {
                             MCLA_LOG_INFO("TEXEL-AT-UV #{} u={:.4f} v={:.4f} "
                                           "tex={}x{} xy={}x{} rgba=({},{},{},{})",
                                           ud, f7, f8, tw, th, tx, ty,
                                           px[0], px[1], px[2], px[3]);
-                            // TEMP F-900 Y-FLIP probe (remove after overlap is
-                            // settled): sample the VERTICALLY MIRRORED texel too.
-                            // If the guest's v=0 is the image BOTTOM, content in
-                            // rows 0-63 is really at v 0.75-1.0 and every direct
-                            // sample misses while the mirror hits.
-                            // F-902: BOUND the mirror read like the direct one
-                            // above. An untile refusal once left texW/texH
-                            // misaligned with texPayloads (fixed at the push
-                            // site), so tw/th can describe a LARGER texture
-                            // than payload[0] holds; sampling (fy*tw+tx) then
-                            // reads OOB and AVs the render thread (ga020:
-                            // parked at TEXEL-FLIP after TEXEL-AT-UV #68500).
+
                             uint32_t fy = (th - 1) - ty;
                             if ((static_cast<size_t>(fy) * tw + tx + 1u) * 4u <=
                                 texPayloads[0].size()) {
@@ -5425,20 +5205,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     }
                 }
             }
-            // F-897 (2026-10-25): THE VERTEX DATA DUMP -- what the GPU is
-            // actually asked to rasterise, in the bytes the backend uploads.
-            // WHY: after F-896 the 2D UI's draws stopped being empty (573,717
-            // triangle-class draws, prim0=0, emptyIdx=0, build/g914.log) and
-            // the framebuffer is STILL one uniform colour, rgba=(5,8,13,255).
-            // The remaining candidates are (a) the vertex bytes are not what the
-            // guest wrote, (b) the layout/PSO makes the shader emit a constant,
-            // (c) the viewport/scissor. This row separates (a) from the rest by
-            // printing the first eight dwords of the TRANSFORMED buffer (the
-            // byte-order selector has already been applied at :2531-2582) and
-            // the same words read as floats. Sane screen-space positions in the
-            // first dwords would rule (a) out; garbage would name it.
-            // Log-only: nothing is written, nothing is skipped, the upload that
-            // follows is untouched.
+
             {
               static StatCtr<uint32_t> s_vdump{0};
               const uint32_t vn =
@@ -5463,14 +5230,9 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     fl[1], fl[2], fl[3], fl[4], fl[5], fl[6], fl[7]);
               }
             }
-            // F-633: the index half exists only for kDMA. For kAutoIndex these
-            // stay at their zero-initialised values and the backend takes its
-            // non-indexed branch, DrawInstanced(desc.vertexCount, 1, 0, 0)
-            // (d3d12_backend.cpp:2701). No implicit 0..n-1 index buffer is
-            // manufactured: upstream passes index_buffer=nullptr for this class.
+
             desc.indexed = indexed;
-            // VGT_INDX_OFFSET is added to every index (indexed kDMA) and acts as
-            // StartVertex for non-indexed draws (kAutoIndex / D3DDevice_DrawVertices).
+
             desc.baseVertexLocation = static_cast<int32_t>(dc.idxOffset);
             if (indexed) {
                 if (!prep.ibCleanHit &&
@@ -5482,6 +5244,9 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                     tc.isWide ? static_cast<const void*>(tc.wide.data())
                                               : static_cast<const void*>(tc.narrow.data()),
                                     ibSz);
+                        if (prep.ibCheckPersistent) {
+                            prep.ibContentHash = HashBlock8(0xcbf29ce484222325ull, prep.ib.data(), ibSz);
+                        }
                     }
                     desc.indexBytes = prep.ib.data();
                 } else {
@@ -5489,9 +5254,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 }
                 desc.indexBytesSize = tc.count * (tc.isWide ? 4u : 2u);
                 desc.indexFormat = tc.isWide ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
-                // F-611: num_indices from VGT_DRAW_INITIATOR, NOT ibSize/elemSize.
-                // The old handler derived it from the buffer length, which
-                // over-drew every real index buffer by its unused tail.
+
                 desc.indexCount = tc.count;
             }
             bool constBanksBuilt = false;
@@ -5499,22 +5262,51 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 if (constBanksBuilt) return;
                 constBanksBuilt = true;
                 STALL_STAGE("constbank");
-                static const bool s_noNbSkip = [] { const char* e = std::getenv("MCLA_TEMP_NO_NATIVEBANK_SKIP"); return e && e[0] == '1'; }();
-                if (s_noNbSkip) s_nativeBankId = 0;
-                const bool nativeBank = ((dc.frameId & 0x80000000u) && dc.frameId == s_nativeBankId) ||
-                    (s_nativeBankId = 0, mcla::gnh::FillNativeConstants(dc.frameId, s_constBank.data(),
-                                                   s_constBankPs.data(),
-                                                   mcla::renderer::kShaderConstantBankBytes) && (s_nativeBankId = dc.frameId, true));
+                static_assert(mcla::native::kDrawConstBankBytes == mcla::renderer::kShaderConstantBankBytes,
+                              "queued bank snapshot matches the renderer constant bank size");
+                const bool nativeBank = dc.constBank != nullptr;
+                prep.constBank = dc.constBank;
+                if (!nativeBank) {
+                    if (dc.frameId & 0x80000000u) {
+                        static std::atomic<uint32_t> s_bankMiss{0};
+                        const uint32_t bm = s_bankMiss.fetch_add(1, std::memory_order_relaxed) + 1;
+                        if (bm <= 16u || (bm % 1000u) == 0u)
+                            MCLA_LOG_ERROR("CONST-BANK-MISS #{} frameId={:08X} seq={} prim={} numIdx={}", bm, dc.frameId, dc.cpSeq,
+                                           dc.primitiveTopology, dc.numIndices);
+                    }
+                    static const bool s_keepCpBankFallback = [] {
+                        const char* e = std::getenv("MCLA_KEEP_CP_BANK_FALLBACK");
+                        return e && e[0] == '1';
+                    }();
+                    bool devBanksOk = false;
+                    if (!s_keepCpBankFallback && dc.dev != 0u) {
+                        auto& mem = mcla::kernel::GuestMemoryHeap::Instance();
+                        const uint32_t n = mcla::renderer::kShaderConstantBankBytes;
+                        devBanksOk = mem.ReadBytes(dc.dev + 0x780u, prep.vsBank.data(), n) &&
+                                     mem.ReadBytes(dc.dev + 0x1780u, prep.psBank.data(), n);
+                        if (devBanksOk) {
+                            prep.vsConstBytesSize = n;
+                            prep.psConstBytesSize = n;
+                            desc.guestConstBytes = prep.ConstVsBytes();
+                            desc.guestConstBytesSize = n;
+                            desc.guestPsConstBytes = prep.ConstPsBytes();
+                            desc.guestPsConstBytesSize = n;
+                        }
+                    }
+                    if (!devBanksOk && FillGuestConstantBankTo(prep.vsBank.data(), prep.psBank.data(),
+                                                mcla::renderer::kShaderConstantBankBytes, desc)) {
+                        prep.vsConstBytesSize = desc.guestConstBytesSize;
+                        prep.psConstBytesSize = desc.guestPsConstBytesSize;
+                    }
+                }
                 if (nativeBank) {
-                    std::memcpy(prep.vsBank.data(), s_constBank.data(), mcla::renderer::kShaderConstantBankBytes);
-                    std::memcpy(prep.psBank.data(), s_constBankPs.data(), mcla::renderer::kShaderConstantBankBytes);
                     prep.vsConstBytesSize = mcla::renderer::kShaderConstantBankBytes;
                     prep.psConstBytesSize = mcla::renderer::kShaderConstantBankBytes;
-                    desc.guestConstBytes = prep.vsBank.data();
+                    desc.guestConstBytes = prep.ConstVsBytes();
                     desc.guestConstBytesSize = prep.vsConstBytesSize;
-                    desc.guestPsConstBytes = prep.psBank.data();
+                    desc.guestPsConstBytes = prep.ConstPsBytes();
                     desc.guestPsConstBytesSize = prep.psConstBytesSize;
-                    {   // TEMP-NATIVE-VS-CP-CONST: native shadow bank vs CP register-file bank (PS c254/c255)
+                    {
                         static StatCtr<uint32_t> s_nc{0};
                         const uint32_t q = s_nc.fetch_add(1) + 1;
                         if (q <= 12 || (q % 20000) == 0) {
@@ -5524,7 +5316,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                                                                  mcla::renderer::kShaderConstantBankBytes, &inf);
                             auto rf = [](const uint8_t* p, uint32_t o) { uint32_t u = (uint32_t(p[o])<<24)|(uint32_t(p[o+1])<<16)|(uint32_t(p[o+2])<<8)|p[o+3]; float f; std::memcpy(&f,&u,4); return f; };
                             auto cnt = [](const uint8_t* p) { uint32_t c = 0; for (uint32_t k = 0; k < 256; ++k) { uint32_t a=0; for (int j=0;j<16;++j) a|=p[k*16+j]; c += a!=0; } return c; };
-                            const uint8_t* np = prep.psBank.data();
+                            const uint8_t* np = prep.ConstPsBytes();
                             MCLA_LOG_WARN("TEMP-NATIVE-VS-CP-CONST #{} cpBuilt={} nativeNZ={} cpNZ={} native c254.raw={:02X}{:02X}{:02X}{:02X} c255.raw={:02X}{:02X}{:02X}{:02X} cp c254=({:.3f},{:.3f},{:.3f},{:.3f}) c255=({:.3f},{:.3f},{:.3f},{:.3f}) cp c26.x={:.3f} native c26.x(raw be)={:.3f}",
                                 q, ok?1:0, cnt(np), cnt(cpPs.data()), np[4064],np[4065],np[4066],np[4067], np[4080],np[4081],np[4082],np[4083],
                                 rf(cpPs.data(),4064),rf(cpPs.data(),4068),rf(cpPs.data(),4072),rf(cpPs.data(),4076),
@@ -5532,53 +5324,33 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                 rf(cpPs.data(),416), rf(np,416));
                         }
                     }
-                } else {
-                    static StatCtr<uint32_t> s_tmpFb{0};  // TEMP-NATIVE-CONST-FALLBACK
-                    const uint32_t fq = s_tmpFb.fetch_add(1) + 1;
-                    if ((dc.frameId & 0x80000000u) && (fq <= 8 || (fq % 5000) == 0))
-                        MCLA_LOG_WARN("TEMP-NATIVE-CONST-FALLBACK #{} frameId={:08X} (ring slot recycled -> stale CP bank)", fq, dc.frameId);
-                    s_nativeBankId = 0;
-                    if (FillGuestConstantBankTo(prep.vsBank.data(), prep.psBank.data(),
-                                                mcla::renderer::kShaderConstantBankBytes, desc)) {
-                        prep.vsConstBytesSize = desc.guestConstBytesSize;
-                        prep.psConstBytesSize = desc.guestPsConstBytesSize;
-                    }
                 }
-                // PERF: the memo keys on the buffer pointer. prep.vsBank/psBank are
-                // per-draw slots, so the memo never hits. On the native path the
-                // bytes came from the STABLE thread-local source arrays; hashing
-                // those yields the identical value (bytes are memcpy'd verbatim)
-                // and lets the 4-entry memo actually hit. Fallback keeps prep.
+
                 STALL_STAGE("cb-hash");
-                // PERF: a repeated native frameId (producer bank dedup) means s_constBank/Ps were not
-                // refilled, so their hashes are still exact; skip the 2x4 KB memo compare.
-                static thread_local uint32_t s_nativeHashId = 0;
+
+                static thread_local std::shared_ptr<const mcla::native::DrawConstBank> s_nativeHashBank;
                 static thread_local uint64_t s_nativeVsHash = 0, s_nativePsHash = 0;
                 static const bool s_noBankDedup = [] { const char* e = std::getenv("MCLA_NO_BANK_DEDUP"); return e && e[0] == '1'; }();
-                if (nativeBank && !s_noBankDedup && s_nativeHashId == dc.frameId) {
+                if (nativeBank && !s_noBankDedup && dc.constBank == s_nativeHashBank) {
                     prep.vsConstHash = s_nativeVsHash;
                     prep.psConstHash = s_nativePsHash;
                 } else {
-                if (prep.vsConstBytesSize > 0u) {
-                    prep.vsConstHash = nativeBank
-                        ? D3D12Backend::HashConstantBankMemo(s_constBank.data(), prep.vsConstBytesSize)
-                        : D3D12Backend::HashConstantBankMemo(prep.vsBank.data(), prep.vsConstBytesSize);
-                }
-                if (prep.psConstBytesSize > 0u) {
-                    prep.psConstHash = nativeBank
-                        ? D3D12Backend::HashConstantBankMemo(s_constBankPs.data(), prep.psConstBytesSize)
-                        : D3D12Backend::HashConstantBankMemo(prep.psBank.data(), prep.psConstBytesSize);
-                }
-                s_nativeHashId = nativeBank ? dc.frameId : 0u;
-                s_nativeVsHash = prep.vsConstHash;
-                s_nativePsHash = prep.psConstHash;
+                    if (prep.vsConstBytesSize > 0u) {
+                        prep.vsConstHash = D3D12Backend::HashConstantBankMemo(prep.ConstVsBytes(), prep.vsConstBytesSize);
+                    }
+                    if (prep.psConstBytesSize > 0u) {
+                        prep.psConstHash = D3D12Backend::HashConstantBankMemo(prep.ConstPsBytes(), prep.psConstBytesSize);
+                    }
+                    if (s_noBankDedup) s_nativeHashBank.reset();
+                    else s_nativeHashBank = dc.constBank;
+                    s_nativeVsHash = prep.vsConstHash;
+                    s_nativePsHash = prep.psConstHash;
                 }
                 desc.vsConstPreHash = prep.vsConstHash;
                 desc.psConstPreHash = prep.psConstHash;
                 STALL_STAGE("cb-post");
             };
 
-            // Wave 2 Deliverable 3: Zero-Emulation Clear-Rect Folding (prim == 8, MCLA_NO_CLEAR_FASTPATH=1 opt-out).
             if (!s_noClearFastpath && !indexed && dc.primitiveTopology == 8u && streamCount == 1u &&
                 dc.rtCaptured != 0u && dc.numIndices >= 3u && (dc.numIndices % 3u) == 0u &&
                 (dc.numIndices / 3u) <= 8u && dc.vbStride > 0u && (dc.vbStride % 4u) == 0u &&
@@ -5635,10 +5407,12 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     depthGateOk && colorMaskGateOk && (colorClearAllowed || depthClearAllowed)) {
                     const uint32_t vsN = dc.vsProgram.captured;
                     const uint32_t psN = (dc.psProgram.present != 0u) ? dc.psProgram.captured : 0u;
+                    const uint32_t* const vsWords = dc.vsProgram.BodyData();
+                    const uint32_t* const psWords = dc.psProgram.BodyData();
                     uint64_t clrKey = HashBlock8(0xcbf29ce484222325ull ^ dc.psProgram.present,
-                                                 reinterpret_cast<const uint8_t*>(dc.vsProgram.body), vsN * 4u);
+                                                 reinterpret_cast<const uint8_t*>(vsWords), vsN * 4u);
                     if (psN > 0u) {
-                        clrKey = HashBlock8(clrKey, reinterpret_cast<const uint8_t*>(dc.psProgram.body), psN * 4u);
+                        clrKey = HashBlock8(clrKey, reinterpret_cast<const uint8_t*>(psWords), psN * 4u);
                     }
                     std::shared_ptr<const ClearShaderCacheEnt> plan;
                     {
@@ -5647,8 +5421,8 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         if (it != s_clearPlanCache.end() &&
                             it->second->psPresent == dc.psProgram.present &&
                             it->second->vsW.size() == vsN && it->second->psW.size() == psN &&
-                            std::memcmp(it->second->vsW.data(), dc.vsProgram.body, vsN * 4u) == 0 &&
-                            (psN == 0u || std::memcmp(it->second->psW.data(), dc.psProgram.body, psN * 4u) == 0)) {
+                            std::memcmp(it->second->vsW.data(), vsWords, vsN * 4u) == 0 &&
+                            (psN == 0u || std::memcmp(it->second->psW.data(), psWords, psN * 4u) == 0)) {
                             plan = it->second;
                         }
                     }
@@ -5661,8 +5435,8 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                                    : 0u;
                         auto ent = std::make_shared<ClearShaderCacheEnt>();
                         ent->psPresent = dc.psProgram.present;
-                        ent->vsW.assign(dc.vsProgram.body, dc.vsProgram.body + vsN);
-                        if (psN > 0u) ent->psW.assign(dc.psProgram.body, dc.psProgram.body + psN);
+                        ent->vsW.assign(vsWords, vsWords + vsN);
+                        if (psN > 0u) ent->psW.assign(psWords, psWords + psN);
                         mcla::renderer::ShaderProgram vsP, psP;
                         if (vsBytes > 0u && BuildProgramEnvelope(cVsCode.data(), cVsCode.size(), true, cVsEnv) &&
                             mcla::renderer::ParseShaderProgram(cVsEnv.data(), cVsEnv.size(), vsP)) {
@@ -5708,11 +5482,13 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                              plan->cls.ps.oDepth.source != mcla::renderer::ClearChannelSource::Invalid);
                         if (wantColorClear || wantDepthClear) {
                             ensureConstBanks();
+                            const uint8_t* constVsBytes = prep.ConstVsBytes();
+                            const uint8_t* constPsBytes = prep.ConstPsBytes();
                             bool paramsOk = true;
                             float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                             if (wantColorClear) {
                                 for (uint32_t ci = 0u; ci < 4u; ++ci) {
-                                    if (!EvalClearChannel(plan->cls.ps.oC0[ci], prep.vsBank.data(), prep.psBank.data(),
+                                    if (!EvalClearChannel(plan->cls.ps.oC0[ci], constVsBytes, constPsBytes,
                                                           vb.data(), static_cast<uint32_t>(vb.size()), dc.vbStride,
                                                           dc.numIndices, plan->vsRefs, dc, clearColor[ci])) {
                                         paramsOk = false;
@@ -5722,7 +5498,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                             }
                             float psFixedDepth = 0.0f;
                             if (paramsOk && wantDepthClear && plan->cls.ps.psPresent && plan->cls.ps.writesDepth) {
-                                if (!EvalClearChannel(plan->cls.ps.oDepth, prep.vsBank.data(), prep.psBank.data(),
+                                if (!EvalClearChannel(plan->cls.ps.oDepth, constVsBytes, constPsBytes,
                                                       vb.data(), static_cast<uint32_t>(vb.size()), dc.vbStride,
                                                       dc.numIndices, plan->vsRefs, dc, psFixedDepth)) {
                                     paramsOk = false;
@@ -5734,11 +5510,11 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                 if (!ax.valid) return false;
                                 float base = ax.fromVertexPos ? ((ax.vertComp < 4u) ? vertPos[ax.vertComp] : 0.0f) : 0.0f;
                                 float sc = (ax.scaleConstReg >= 0)
-                                               ? ReadBeFloatConst(prep.vsBank.data(), static_cast<uint32_t>(ax.scaleConstReg), ax.scaleConstComp)
+                                               ? ReadBeFloatConst(constVsBytes, static_cast<uint32_t>(ax.scaleConstReg), ax.scaleConstComp)
                                                : 1.0f;
                                 sc *= ax.inlineScale;
                                 float off = (ax.offsetConstReg >= 0)
-                                                ? ReadBeFloatConst(prep.vsBank.data(), static_cast<uint32_t>(ax.offsetConstReg), ax.offsetConstComp)
+                                                ? ReadBeFloatConst(constVsBytes, static_cast<uint32_t>(ax.offsetConstReg), ax.offsetConstComp)
                                                 : 0.0f;
                                 off += ax.inlineOffset;
                                 outVal = base * sc + off;
@@ -5872,6 +5648,8 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                 }
                             }
                             if (paramsOk && candCount > 0u) {
+                                if (g_p0BlackProbe && dc.primitiveTopology == 8u)
+                                    g_p0BlackFolded.fetch_add(1, std::memory_order_relaxed);
                                 prep.foldedClearRect = true;
                                 prep.clearFlags = (wantColorClear ? 1u : 0u) | (wantDepthClear ? 2u : 0u);
                                 std::memcpy(prep.clearColor, clearColor, sizeof(clearColor));
@@ -5889,19 +5667,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 }
             }
 
-            // Rect-list CPU expansion (prim=8, kAutoIndex): 3 guest verts per
-            // rectangle -> 4 verts + 6 indices, drawn as an indexed
-            // TRIANGLE_LIST through the existing dynamic-mesh path. The
-            // reference expands in a geometry shader; this draw carries a
-            // non-GS pipeline (see psi.primType below), so the expansion must
-            // happen here or the draw would rasterise as one triangle (half
-            // the quad) against a GS-less PSO (F-609). The math is the
-            // parallelogram completion over the whole vertex (position and
-            // every float interpolator with the same combination), and the
-            // quad is (0,1,2)+(0,2,3) per rect. Restricted to the measured
-            // class: non-indexed, num_indices a multiple of 3, float-only
-            // vertex formats (dxgi 2/6/16/41/34/10). Anything else falls
-            // through to the GS path unchanged (or its honest refusal).
             bool rectCpuExpanded = false;
             bool quadCpuExpanded = false;
             if (!indexed && dc.primitiveTopology == 8u && dc.numIndices >= 3u &&
@@ -5926,13 +5691,76 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         vb.size()) {
                     const uint32_t expVerts = static_cast<uint32_t>(expVerts64);
                     const uint32_t expIdx = rectCount * 6u;
+                    if (g_p0BlackProbe) {
+                        g_p0BlackRectDirty.fetch_add(1, std::memory_order_relaxed);
+                        if (immWhy0 > 0) {
+                            g_p0BlackRectWhy.store(static_cast<uint32_t>(immWhy0), std::memory_order_relaxed);
+                            g_p0BlackRectSeq.store(dc.cpSeq, std::memory_order_relaxed);
+                        }
+                    }
                     static thread_local std::vector<uint8_t> rectVbScratch;
                     const size_t needVb = static_cast<size_t>(expVerts) * dc.vbStride;
                     if (rectVbScratch.size() < needVb) rectVbScratch.resize(needVb);
                     prep.ib.resize(static_cast<size_t>(expIdx) * 2u);
                     uint16_t* rectIbOut = reinterpret_cast<uint16_t*>(prep.ib.data());
                     const uint32_t lanes = dc.vbStride / 4u;
-                    {   // TEMP-RECT-LAYOUT
+                    static const bool s_rectTrace = []() {
+                        const char* e = std::getenv("MCLA_P0_RECT_TRACE");
+                        return e != nullptr && e[0] == '1';
+                    }();
+                    if (s_rectTrace && dc.numIndices >= 3u) {
+                        uint32_t posOff = 0xFFFFFFFFu;
+                        uint32_t declaredDst = 0xFFFFFFFFu;
+                        for (uint32_t fe = 0u; fe < dc.vbElementCount && fe < mcla::native::kCpVertexElementMax; ++fe) {
+                            if (dc.vbElements[fe].fmt.dxgi == DXGI_FORMAT_R32G32B32_FLOAT && dc.vbElements[fe].offsetBytes == 0) {
+                                posOff = dc.vbElements[fe].offsetBytes;
+                                declaredDst = fe;
+                                break;
+                            }
+                        }
+                        if (posOff == 0xFFFFFFFFu) posOff = 0u;
+                        float pos[3][2] = {};
+                        if (posOff + 8u <= dc.vbStride) {
+                            for (uint32_t q = 0u; q < 3u; ++q) {
+                                const uint8_t* vp = vb.data() +
+                                    (static_cast<size_t>(dc.idxOffset) + static_cast<size_t>(q)) * dc.vbStride + posOff;
+                                std::memcpy(&pos[q][0], vp, 4);
+                                std::memcpy(&pos[q][1], vp + 4, 4);
+                            }
+                        }
+                        const bool degen = (pos[1][0] - pos[0][0]) * (pos[2][1] - pos[0][1]) == (pos[2][0] - pos[0][0]) * (pos[1][1] - pos[0][1]);
+                        const bool clipQuad = pos[0][0] >= -1.5f && pos[0][0] <= 1.5f && pos[1][0] >= -1.5f &&
+                                              pos[1][0] <= 1.5f && pos[2][0] >= -1.5f && pos[2][0] <= 1.5f &&
+                                              pos[0][1] >= -1.5f && pos[0][1] <= 1.5f && pos[1][1] >= -1.5f &&
+                                              pos[1][1] <= 1.5f && pos[2][1] >= -1.5f && pos[2][1] <= 1.5f;
+                        static StatCtr<uint32_t> s_rectTraceAll{0};
+                        static StatCtr<uint32_t> s_rectTraceDegen{0};
+                        static StatCtr<uint32_t> s_rectTraceClip{0};
+                        uint32_t tintDword = 0xFFFFFFFFu;
+                        if (dc.vbStride >= 28u) {
+                            std::memcpy(&tintDword, vb.data() + static_cast<size_t>(dc.idxOffset) * dc.vbStride + 24u, 4);
+                        }
+                        const bool tintBad = (tintDword != 0xFFFFFFFFu);
+                        const uint32_t tot = s_rectTraceAll.fetch_add(1) + 1;
+                        const uint32_t dg = degen ? (s_rectTraceDegen.fetch_add(1) + 1) : 0u;
+                        const uint32_t cq = clipQuad ? (s_rectTraceClip.fetch_add(1) + 1) : 0u;
+                        if ((clipQuad && (tintBad || cq <= 8u)) || (degen && (dg <= 32u || dg % 256u == 0u)) ||
+                            (!degen && !clipQuad && (tot <= 8u || tot % 4096u == 0u))) {
+                            std::string dwords;
+                            for (uint32_t dw = 0u; dw < 9u && dw * 4u + 4u <= dc.vbStride; ++dw) {
+                                uint32_t w = 0u;
+                                std::memcpy(&w, vb.data() + static_cast<size_t>(dc.idxOffset) * dc.vbStride + dw * 4u, 4);
+                                dwords += fmt::format(" {:08X}", w);
+                            }
+                            MCLA_LOG_WARN("P0-RECT-TRACE #{} degen#{} clip#{} degen={} tint={:08X} seq={} vb={:08X} size={} stride={} idxOff={} "
+                                          "posOff={} posElem={} snap={} snapOff={} n={} p0=({},{}) p1=({},{}) p2=({},{}) v0dwords:{}",
+                                          tot, dg, cq, degen ? 1 : 0, tintDword, dc.cpSeq, dc.vbBase, dc.vbSize, dc.vbStride, dc.idxOffset,
+                                          posOff, declaredDst, dc.rectVertexByteCount, dc.rectVertexByteOffset,
+                                          dc.numIndices, pos[0][0], pos[0][1], pos[1][0],
+                                          pos[1][1], pos[2][0], pos[2][1], dwords);
+                        }
+                    }
+                    {
                         static StatCtr<uint32_t> s_rl{0};
                         if (s_rl.fetch_add(1) < 12u) {
                             std::string es;
@@ -5961,11 +5789,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         std::memcpy(out0, v0, dc.vbStride);
                         std::memcpy(out1, v1, dc.vbStride);
                         std::memcpy(out2, v2, dc.vbStride);
-                        // Xenia rule (d3d12 pipeline_cache.cc GS rect path): the vertex
-                        // with the right angle (min |dot| of the two edges, measured on
-                        // lanes 0,1 = position) is the pivot p; fourth = a + b - p.
-                        // MEASURED ed16 composite: (-1,1),(1,1),(-1,-1) = pivot v0, so the
-                        // old fixed v0+v2-v1 gave (-3,-1) -> the half-screen triangle.
+
                         auto lane = [&](const uint8_t* v, uint32_t l) {
                             float f = 0.0f;
                             std::memcpy(&f, v + static_cast<size_t>(l) * 4u, 4);
@@ -6015,19 +5839,9 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     s_rectListExpanded.fetch_add(1, std::memory_order_relaxed);
                 }
             }
-            // Quad-list CPU expansion (prim=13, indexed): 4 indices per quad ->
-            // (0,1,2),(0,2,3) indexed triangles, drawn as TRIANGLE_LIST. The
-            // reference expands in a geometry shader; this draw carries a non-GS
-            // pipeline here, so expand on the host (same as DrawIndexed path
-            // lines 1610-1643). numIdx=32 = 8 quads in the measured logo draws.
-            // FLOOR expansion: tc.count need not be a multiple of 4. Expand
-            // floor(tc.count/4) quads and count the %4 remainder once as
-            // prim-quad-remainder; the draw still proceeds with the floor
-            // portion instead of refusing the whole draw.
+
             if (indexed && dc.primitiveTopology == 13u && tc.count >= 4u) {
-                // ib-maxindex: indices must address the vertex buffer.
-                // vertexCount is vbSize/vbStride for indexed draws. Refuse
-                // the whole draw if any index is out of range.
+
                 if (tc.maxIndex >= vertexCount) {
                     refuse("ib-maxindex", s_cpRefuseIbMaxIndex,
                            "- indexed-quad: maxIndex >= vertexCount, index would "
@@ -6037,10 +5851,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 const uint32_t quadCount = tc.count / 4u;
                 const uint32_t remainder = tc.count % 4u;
                 if (remainder != 0u) {
-                    // ONE counted refuse row for the remainder; does NOT
-                    // refuse the draw. Mirrors refuse() logging but leaves
-                    // s_1sSkipped untouched so TEMP-RENDER-1S skip stays
-                    // honest (the floor quads still issue).
+
                     const uint32_t rk =
                         s_cpRefusePrimQuadRemainder.fetch_add(1, std::memory_order_relaxed) + 1u;
                     if (rk <= 8u || (rk % 200u) == 0u) {
@@ -6059,9 +5870,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     }
                 }
                 const uint32_t expIdx = quadCount * 6u;
-                // Keep narrow/wide safe above 65535 verts: the wide path stays
-                // wide (R32). If the narrow guest stream would need to address
-                // >65535 verts, promote to the wide buffer instead of wrapping.
+
                 const bool needWide = tc.isWide || (vertexCount > 65535u) || (tc.maxIndex > 65535u);
                 if (needWide) {
                     prep.ib.resize(static_cast<size_t>(expIdx) * 4u);
@@ -6112,10 +5921,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 quadCpuExpanded = true;
             }
             if (indexed && dc.primitiveTopology == 6u && tc.count >= 3u) {
-                // Indexed triangle strip: the host PSO has no strip-cut value, so the guest's primitive-restart
-                // index (0xFFFF / 0xFFFFFFFF; Xenia sets IBStripCutValue, d3d12/pipeline_cache.cc:1364-1372) was
-                // drawn as a real vertex that fetches zeros -> triangles pulled to one point. Expand to a list,
-                // restarting at the reset index, with the strip's alternating winding.
+
                 static thread_local std::vector<uint32_t> stripIb;
                 stripIb.clear();
                 const uint32_t reset = tc.isWide ? 0xFFFFFFFFu : 0xFFFFu;
@@ -6137,18 +5943,14 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 desc.indexBytesSize = stripBytes;
                 desc.indexFormat = DXGI_FORMAT_R32_UINT;
                 desc.indexCount = static_cast<uint32_t>(stripIb.size());
-                quadCpuExpanded = true;  // draw as the triangle list it now is
+                quadCpuExpanded = true;
             }
             if (!indexed && dc.primitiveTopology == 13u && dc.numIndices >= 4u &&
                 (dc.numIndices % 4u) == 0u && dc.vbStride > 0u) {
-                // kAutoIndex quad list: every 4 sequential vertices form one
-                // quad (0,1,2)(0,2,3), no index bytes on the wire.
+
                 const uint32_t quadCount = dc.numIndices / 4u;
                 const uint32_t expIdx = quadCount * 6u;
-                // Under XE_RAWVB the VS indexes g_rawVb with SV_VertexID, which
-                // D3D12 does NOT offset by BaseVertexLocation: bake dc.idxOffset
-                // into prep.ib and clear baseVertexLocation instead. On the IA
-                // path BaseVertexLocation shifts every vertex fetch.
+
                 const uint32_t baseIdx = rawVbDraw ? dc.idxOffset : 0u;
                 const uint64_t maxIdx = static_cast<uint64_t>(baseIdx) +
                                         static_cast<uint64_t>(dc.numIndices) - 1ull;
@@ -6189,28 +5991,14 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 desc.indexCount = expIdx;
                 quadCpuExpanded = true;
             }
-            // F-647: hand the backend the guest's real constant bank. A refusal
-            // here is NOT fatal to the draw: the descriptor keeps its
-            // zero-initialised nullptr/0 and the backend reports `src=ZEROS` on
-            // its own CONST-BANK row, which is the honest state. The draw still
-            // issues, because refusing the whole draw over a constant bank would
-            // hide the pixels the index buffer already proved are real.
+
             ensureConstBanks();
 
-            // F-899 (2026-10-27): carry the guest's texture descriptors through
-            // to the backend. The descriptors are snapshotted at enqueue time
-            // (CpBridgeDraw, CP-TEXDESC-CAPTURE); the payload (untiled guest
-            // pixels) is not yet produced here, so guestTextures entries carry
-            // null mipPayloads[0] and BindGuestTextures refuses them honestly
-            // ("no untiled payload from the producer") -- the same null SRV the
-            // heap already held, but now the capture census (CP-TEXDESC-CAPTURE)
-            // and the bind-refusal census both move, so the two halves of the gap
-            // are independently observable. The untile + guest-memory read lands
-            // once the memory-location report confirms where the tiled data lives.
             if (!guestTextures.empty()) {
+                for (auto& texture : guestTextures) texture.drawOrder = cmd.commandOrder;
                 desc.guestTextures = guestTextures.data();
                 desc.guestTextureCount = static_cast<uint32_t>(guestTextures.size());
-                if (s_guestSamplers) {  // G0 (static lives in the same scope as guestTextures)
+                if (s_guestSamplers) {
                     desc.hasGuestSamplerTable = true;
                     desc.guestSamplerMask = guestSamplerMask;
                     std::memcpy(desc.guestSamplerTable, guestSamplerTab, sizeof(guestSamplerTab));
@@ -6220,8 +6008,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         }
                     }
                 } else {
-                    // PATCH_GFX_TFETCH_FILTER T1 (fallback when MCLA_TEMP_GUEST_SAMPLER is off).
-                    // One sampler per draw (s0): take the first bound descriptor's fetch-constant sampler.
+
                     mcla::native::GuestTextureDesc s0Desc{};
                     if (mcla::native::DecodeGuestTextureDescriptor(guestTextures[0].descriptorBytes, s0Desc) && s0Desc.valid) {
                         desc.guestSampler = mcla::native::DecodeGuestSamplerState(s0Desc);
@@ -6237,117 +6024,19 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 }
             }
 
-            // --- step 4: the vertex INPUT LAYOUT, on the LIVE path ------------
-            //
-            // WHAT THIS IS. The DRAW_INDEXED case above runs a complete,
-            // fully-built translator sequence (ReadShaderContainer ->
-            // TranslateShader -> ParseShaderProgram ->
-            // BuildInputLayoutFromGrcFvf -> ComputePipelineKey ->
-            // cache.GetOrCompile, :767-892) and it has never executed once: in
-            // build/w682.log (9,724,301 B) the literal "RenderThread:
-            // DRAW_INDEXED" counts 0, and so do "PSO HIT", "PSO MISS" and
-            // "shader container read failed". The LIVE case is DRAW_CAPTURED
-            // (:1166), and on it the only input-layout builder in the tree -
-            // D3D12Backend::BuildInputLayoutFromGrcFvf (d3d12_backend.h:366),
-            // whose only caller in the whole tree is :804, inside that dead
-            // path - was never called either, so its two markers
-            // ("BuildInputLayoutFromGrcFvf refused #{}" /
-            // "BuildInputLayoutFromGrcFvf: {} elements from mask=",
-            // d3d12_backend.cpp:4005/4012) count 0 in the same log.
-            //
-            // WHAT IS ACTUALLY AVAILABLE TO BUILD ONE. Measured, not assumed:
-            // the authoritative builder takes a mcla::native::GrcFvfDesc - a
-            // RAGE grcFvf declaration (trace_types.h:36-63: fvfMask, fvfSize,
-            // flags, dynamicOrder, channelCount, 16 x 4-bit "types"), which
-            // mcla::native::DecodeGrcFvf turns into lanes and
-            // renderer::BuildGrcFvfInputLayout turns into
-            // D3D12_INPUT_ELEMENT_DESC with ascending byteOffset
-            // (pipeline_cache.cpp:1242-1280). THE ONLY PRODUCER OF A grcFvf
-            // ANYWHERE IN THIS TREE is capture_hooks.cpp:538-591, and it fills
-            // a native::DrawPacket's grcFvf/hasGrcFvf, never a
-            // DrawCapturedCommand. A grep for fvfMask/fvfTypes/fvfChannelCount
-            // across src/ returns exactly that one producer plus the consumers,
-            // so the declaration is not missing a decode on this path - it does
-            // not exist here, and nothing in this file can conjure it.
-            //
-            // WHY IT IS NOT SYNTHESISED FROM dc.vbFormat. The command DOES
-            // carry one fully-specified vertex element (render_queue.h:131-136,
-            // F-648: xenos/dxgi/bytes/known; measured in w682.log as
-            // "vf=57 dxgi=6 fmtB=12 stride=28 nDesc=2 nFull=1" on four draws
-            // and "vf=37 dxgi=16 fmtB=8 stride=8 nDesc=1 nFull=1" on two).
-            // That is a STREAM element, not a LAYOUT element: a
-            // D3D12_INPUT_ELEMENT_DESC additionally needs an AlignedByteOffset
-            // and a SemanticName, and BOTH ARE ABSENT HERE:
-            //   * the byte offset is decoded by the producer - it is on the
-            //     bridge line as "vbOff=" and it is d0.offsetBytes (gpu_cp.cpp
-            //     :1001, printed at :3661, measured 0 on all six) - but
-            //     DrawCapturedCommand has no field for it (render_queue.h:
-            //     232-288 carries vbBase/vbSize/vbStride/vbFormat/vbDescCount/
-            //     vbFullCount and no offset), so a literal 0 here would be a
-            //     zero standing in for a fact, which is the exact defect F-648
-            //     documents for dxgi == 0 and refuses rather than defaults.
-            //   * the SEMANTIC does not exist anywhere on this path and cannot
-            //     be derived from what is carried. It is not a property of the
-            //     format: the grcFvf lane number IS the semantic
-            //     (grc_fvf_decode.cpp:49-63 - lane 0 = POSITION, 6-13 =
-            //     TexCoord0-7), and gpu_cp.cpp does not decode the instruction's
-            //     dst_reg at all. CpVertexFetchInstr (gpu_cp.cpp:981-993)
-            //     carries execBlock/execIndex/slotIndex/opcode/formatXenos/
-            //     strideDwords/offsetDwords/destSwizzle/isMiniFetch/
-            //     isPredicated/conditional and no destination register, and
-            //     gpu_cp.cpp:1352 states the omission as deliberate ("the
-            //     vfetch's own dst_reg/dest() and the per-component
-            //     num_format_all/signed_rf_mode_all decodes are not folded
-            //     into the descriptor - this describes the STREAM, and the
-            //     attribute-level decode is the renderer's job").
-            //     native::VertexFormatDesc (renderer/vertex_decode.h:36-53),
-            //     the module that comment names, carries no semantic either.
-            //     The one source of a semantic in this tree is
-            //     ReferencedVertexInputs(vsProg) (:813, dead path) - i.e. the
-            //     guest's own vertex shader - which is the step-5 chain.
-            // So a layout built here would have to invent a lane number AND a
-            // 4-bit grcFvf type code from a 6-bit xenos::VertexFormat, and
-            // those are two different enumerations from two different APIs
-            // (xenos.h:602-619 vs grc_fvf_decode.h:44-57). They agree in size
-            // for the measured formats - dxgi 6 is 12 B, dxgi 2 is 16 B, dxgi 16
-            // is 8 B - and that agreement is a COINCIDENCE of two encodings,
-            // not a documented correspondence: nothing in this repo states it,
-            // so acting on it is inference where the charter demands a
-            // measurement (F-609, Golden Rule 5). It would also be a
-            // plausible-but-wrong vertex, the failure mode this gate exists to
-            // stop.
-            //
-            // SO: the layout is attempted, the absence is REFUSED BY NAME, and
-            // the refusal is countable. inputLayout and inputDeclHash are
-            // declared HERE, in the same scope as desc and the F-652
-            // derivation below, so the step-5 consumer that replaces
-            // no-translated-pso reads them with no restructuring of this case.
-            // The draw's fate is UNCHANGED: this adds no refuse() call and bumps
-            // no existing counter, so DRAW-CP-REFUSE stays at its measured 12
-            // and DRAW-CP-DRAWN stays 0.
             std::vector<D3D12_INPUT_ELEMENT_DESC>& inputLayout = prep.inputLayout;
             inputLayout.clear();
-            // The SAME layout in the numbering TranslateShaderPinned pins against
-            // (shader_translator.h:72-75: usage/usageIndex are the DeclUsage
-            // numbering VertexUsageSemanticName and grc_fvf_decode's lane table
-            // share, so a semantic computed here and a lane decoded there name the
-            // same thing). It is carried beside the D3D12 array rather than
-            // recovered from it, because SemanticName is a STRING in the D3D12
-            // form and re-deriving the number from it would be a guess.
+
             static thread_local std::vector<mcla::renderer::VertexInputSemantic> pinnedLayout;
             pinnedLayout.clear();
             uint64_t inputDeclHash = 0;
             const char *layoutRefusal = "none";
 
-            // F-716: the pipeline state this chain produces, declared HERE so the
-            // F-652 derivation below (and the topology gate and the draw after it)
-            // read it with no restructuring. `pipeStop` is the ONE word that says
-            // how far this draw got; "none" means it may draw.
             Microsoft::WRL::ComPtr<ID3D12PipelineState> pipePso;
-            bool pipeHasGeomStage = false;   // CARRIED, never queried (pipeline_cache.h)
+            bool pipeHasGeomStage = false;
             const char *pipeStop = "none";
             uint32_t pipeVsCodeBytes = 0, pipePsCodeBytes = 0;
-            uint32_t pipeVsElements = 0;     // the VS's OWN vertex-element table size
+            uint32_t pipeVsElements = 0;
             uint32_t pipeVsInstructions = 0, pipeVsInterpolants = 0;
             uint64_t pipeVsHash = 0, pipePsHash = 0;
             bool pipeVsPrecompiledAvail = false, pipePsPrecompiledAvail = false;
@@ -6360,19 +6049,17 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
             std::shared_ptr<const std::string> pipePsModHold;
             const std::string *pipeVsHlsl = &kEmptyHlsl;
             const std::string *pipePsHlsl = &kEmptyHlsl;
-            uint64_t pipeVsHlslHash = 0, pipePsHlslHash = 0;  // MCLA_PSO_HLSLHASH: 0 = hash the string at derive-pso
+            uint64_t pipeVsHlslHash = 0, pipePsHlslHash = 0;
             std::string pipeTranslateError;
-            // Built once per draw by the layout gate below; GATE B reuses them (INV_PERF2 PATCH 3).
+
             static thread_local std::vector<uint8_t> vsCode, psCode, vsEnv, psEnv;
             const uint8_t* vsEnvPtr = nullptr; size_t vsEnvBytes = 0;
             const uint8_t* psEnvPtr = nullptr; size_t psEnvBytes = 0;
-            static thread_local std::vector<uint8_t> tl_vsCodeDump;  // TEMP-REPLAY raw microcode copy
-            // P5: envelope-key memo state, fresh (invalid) every draw. s_vpCacheGen is
-            // bumped whenever the parsed-VS cache is cleared, so a recycled program
-            // pointer can never satisfy the memo key across a clear.
+            static thread_local std::vector<uint8_t> tl_vsCodeDump;
+
             static thread_local uint32_t s_vpCacheGen = 0;
             const void* memoProgPtr = nullptr;
-            const void* envMemoCurPtr = nullptr;  // outer-scope mirror of vsHold.get() for the consume-site key check
+            const void* envMemoCurPtr = nullptr;
             uint32_t memoGen = 0;
             uint64_t memoVsEnvKeyHash = 0, memoPsEnvKeyHash = 0;
             bool memoVsValid = false, memoPsValid = false;
@@ -6384,52 +6071,18 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 }
                 return 0u;
             };
-            // WHICH STAGE the refusal string below came from. Set immediately
-            // before each TranslateShaderPinned call, so a non-empty
-            // pipeTranslateError is attributed to the stage that produced it
-            // rather than to "something". "none" until the first attempt.
+
             const char *pipeTrStage = "none";
-            // 2026-10-02: the GUEST's own render-target format, hoisted out of
-            // the derivation scope (where `psi` is local, render_thread.cpp
-            // :2884) so the draw site can report it. These two are the missing
-            // half of the only comparison that decides whether the draw can
-            // rasterize at all: the PSO's RTVFormats[0] and
-            // NumRenderTargets are computed from this value
-            // (renderer/pipeline_cache.cpp:1921-1945), while the render target
-            // the draw path actually binds is the swapchain back buffer,
-            // DXGI_FORMAT_R8G8B8A8_UNORM (src/d3d12_backend.cpp:711, :763).
-            // MapXenosColorFormatToDxgi (:456-501) returns R8G8B8A8_UNORM for
-            // guest codes 0 and 1 ONLY; every other assigned code -- 2,3,4,5,6,
-            // 7,10,12,14,15 -- maps to a different DXGI format, and a D3D12 PSO
-            // whose RTVFormats[0] disagrees with the bound RTV rasterizes
-            // nothing and reports no error. Nobody could check that before,
-            // because the code was consumed inside the derivation and never
-            // printed.
-            // 0xFFFFFFFF = RB_COLOR_INFO was never presented; 0 = k_8_8_8_8,
-            // which is a legal and common render target and NOT an absence.
+
             uint32_t pipeColorFormatCode = 0xFFFFFFFFu;
             uint32_t pipeColorFormatDxgi = 0u;
             uint32_t pipeStencilRef = 0u;
             bool pipeStencilOn = false;
-            // The register-present mask, hoisted for the same reason: `rs` is
-            // local to the derivation block (:2905) and the draw site is
-            // outside it. Bit 8 is CpSnapshotReg::kCpSnapColorInfo, i.e. this
-            // mask is what says whether RB_COLOR_INFO was presented at all --
-            // which is a DIFFERENT question from what its colour_format was
-            // (code 0 is present and legal, so "non-zero" is not a presence
-            // test; see the note at the colour block).
+
             uint32_t pipeRsPresent = 0u;
             {
                 STALL_STAGE("layout");
-                // THE FILL SITE, first source: a grcFvf DECLARATION carried on the
-                // command. It is still not carried -- DrawCapturedCommand has no
-                // such member (render_queue.h:232-288) and capture_hooks.cpp:538-
-                // 591 only fills a native::DrawPacket -- so this arm is dead and
-                // is kept as the PREFERRED source, not deleted: when the
-                // declaration lands, this block starts producing elements with no
-                // edit to the builder, the marker or the counters. The guard is
-                // written against the DECLARATION rather than omitted so the shape
-                // of that fix stays visible in one place.
+
                 mcla::native::GrcFvfDesc liveDecl{};
                 if (liveDecl.fvfMask != 0u && liveDecl.fvfSize != 0u) {
                     inputLayout = backend_.BuildInputLayoutFromGrcFvf(liveDecl);
@@ -6446,34 +6099,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     layoutRefusal = "no-decl-carried";
                     s_layoutNoDecl.fetch_add(1, std::memory_order_relaxed);
 
-                    // F-716, SECOND SOURCE: the guest's OWN vertex shader. This is
-                    // the step-5 chain the note above names, and it is the ONLY
-                    // source of a semantic anywhere in this tree. It is attempted
-                    // for real now, and it is REFUSED by the measurement rather
-                    // than by an assumption:
-                    //
-                    //   1. recover each stage's own code bytes (ResolveStageCode),
-                    //      which is identity -- the bytes are on the command;
-                    //   2. wrap them in the host-side envelope and PARSE it, so the
-                    //      program's decoded form is measured, not assumed;
-                    //   3. read `vertexElements` OUT OF THE PARSE. That vector is
-                    //      the only place a semantic can come from
-                    //      (ReferencedVertexInputs matches against it,
-                    //      shader_translator.cpp:68-74). If it is EMPTY then every
-                    //      semantic that function would hand back is its POSITION
-                    //      fallback, and binding that is exactly the plausible-wrong
-                    //      vertex this gate exists to stop, so the draw refuses.
-                    //
-                    // The step that CANNOT be done here, and is the blocker: the
-                    // reference does not get vertex elements from the program
-                    // either -- they are the vertex-FETCH hardware's -- and its
-                    // interpolant set comes from the register file
-                    // (d3d12/pipeline_cache.cc:882, :915). An embedded program
-                    // therefore carries no element table at all, and this project
-                    // captures neither the vfetch dst_reg (gpu_cp.cpp:1352 states
-                    // the omission as deliberate) nor SQ_INTERPOLATOR_CNTL.
-                    // R6: on a parsed-VS cache hit the code bytes are never needed (the cache holds the
-                    // envelopes), so only sizes are resolved up front. MCLA_NO_LAYOUT_FASTHIT=1 restores the old copies.
                     static const bool s_vpFast = [] { const char* e = std::getenv("MCLA_NO_LAYOUT_FASTHIT"); return !(e && e[0] == '1'); }();
                     if (s_vpFast) {
                         pipeVsCodeBytes = static_cast<uint32_t>(StageCodeBytes(dc.vsProgram, pipeVsSrc));
@@ -6486,29 +6111,25 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     }
                     if (pipeVsCodeBytes != 0u) {
                         s_pipeVsCode.fetch_add(1, std::memory_order_relaxed);
-                        // TEMP-REPLAY: capture the raw microcode here, where ResolveStageCode
-                        // has just filled it (the later dump point sees a cleared buffer).
+
                         static const bool s_vsDump = [] {
                             const char* e = std::getenv("MCLA_TEMP_DUMP_VSALL");
                             return e && e[0] == '1';
                         }();
                         if (s_vsDump) {
-                            // With s_vpFast the envelope path never fills vsCode;
-                            // force the raw microcode read into the dump buffer.
+
                             const char* dumpSrc = "dump";
                             (void)ResolveStageCode(dc.vsProgram, tl_vsCodeDump, dumpSrc);
                         }
                     }
                     if (pipePsCodeBytes != 0u)
                         s_pipePsCode.fetch_add(1, std::memory_order_relaxed);
-                    // Parsed-VS cache: the layout derivation only reads the parsed program, and the same VS/PS pair repeats
-                    // for thousands of draws. Keyed on the exact code bytes (content-compared, so never stale).
+
                     struct VpEnt { std::vector<uint8_t> vs, ps; uint32_t psPresent = 0; std::shared_ptr<const mcla::renderer::ShaderProgram> prog;
-                                   std::vector<uint32_t> vsW, psW; std::vector<uint8_t> vsEnvC, psEnvC;  // R6: snapshot dwords + envelopes
+                                   std::vector<uint32_t> vsW, psW; std::vector<uint8_t> vsEnvC, psEnvC;
                                    std::vector<mcla::renderer::VertexInputRef> vsRefs;
                                    uint64_t vsRefsDeclHash = 0;
-                                   // P5: hash of the exact bytes above. progPtr+gen are the memo key; the
-                                   // hash lives with the bytes, so no cleared entry can supply a stale hash.
+
                                    const void* progPtr = nullptr;
                                    uint32_t gen = 0;
                                    uint64_t vsEnvKeyHash = 0, psEnvKeyHash = 0;
@@ -6518,17 +6139,19 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     std::shared_ptr<const mcla::renderer::ShaderProgram> vsHold;
                     const std::vector<mcla::renderer::VertexInputRef>* vsRefsPtr = nullptr;
                     uint64_t vsRefsDeclHash = 0;
-                    const size_t vsN = pipeVsCodeBytes / 4u, psN = pipePsCodeBytes / 4u;  // R6 (fast mode): dwords, no byte copy
+                    const size_t vsN = pipeVsCodeBytes / 4u, psN = pipePsCodeBytes / 4u;
+                    const uint32_t* const vsWords = dc.vsProgram.BodyData();
+                    const uint32_t* const psWords = dc.psProgram.BodyData();
                     if (pipeVsCodeBytes != 0u) {
                         if (s_vpFast) {
                             vpKey = HashBlock8(HashBlock8(0xcbf29ce484222325ull ^ dc.psProgram.present,
-                                reinterpret_cast<const uint8_t*>(dc.vsProgram.body), vsN * 4u),
-                                reinterpret_cast<const uint8_t*>(dc.psProgram.body), psN * 4u);
+                                reinterpret_cast<const uint8_t*>(vsWords), vsN * 4u),
+                                reinterpret_cast<const uint8_t*>(psWords), psN * 4u);
                             const auto vit = s_vpCache.find(vpKey);
                             if (vit != s_vpCache.end() && vit->second.psPresent == dc.psProgram.present &&
                                 vit->second.vsW.size() == vsN && vit->second.psW.size() == psN &&
-                                std::memcmp(vit->second.vsW.data(), dc.vsProgram.body, vsN * 4u) == 0 &&
-                                std::memcmp(vit->second.psW.data(), dc.psProgram.body, psN * 4u) == 0) {
+                                std::memcmp(vit->second.vsW.data(), vsWords, vsN * 4u) == 0 &&
+                                std::memcmp(vit->second.psW.data(), psWords, psN * 4u) == 0) {
                                 vsHold = vit->second.prog;
                                 vsEnvPtr = vit->second.vsEnvC.data();
                                 vsEnvBytes = vit->second.vsEnvC.size();
@@ -6562,7 +6185,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     if (vsHold || (pipeVsCodeBytes != 0u &&
                         BuildProgramEnvelope(vsCode.data(), vsCode.size(), true, vsEnv))) {
                         s_pipeEnvelopeBuilt.fetch_add(1, std::memory_order_relaxed);
-                        // depth-only draw (no PS program): nothing to wrap, the layout is the VS's alone
+
                         if (vsHold || dc.psProgram.present == 0u ||
                             BuildProgramEnvelope(psCode.data(), psCode.size(), false, psEnv)) {
                             mcla::renderer::ShaderProgram vsProgOwn;
@@ -6574,8 +6197,8 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                 ent.psPresent = dc.psProgram.present;
                                 if (!s_vpFast) { ent.vs = vsCode; ent.ps = psCode; }
                                 if (s_vpFast) {
-                                    ent.vsW.assign(dc.vsProgram.body, dc.vsProgram.body + vsN);
-                                    ent.psW.assign(dc.psProgram.body, dc.psProgram.body + psN);
+                                    ent.vsW.assign(vsWords, vsWords + vsN);
+                                    ent.psW.assign(psWords, psWords + psN);
                                     ent.vsEnvC = vsEnv; ent.psEnvC = psEnv;
                                 }
                                 ent.prog = std::make_shared<const mcla::renderer::ShaderProgram>(std::move(vsProgOwn));
@@ -6619,57 +6242,31 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                             if (vpOk) {
                                 const mcla::renderer::ShaderProgram& vsProg = *vsHold;
                                 s_pipeParsed.fetch_add(1, std::memory_order_relaxed);
-                                // THE MEASUREMENT THAT DECIDES THE DRAW.
+
                                 pipeVsElements = static_cast<uint32_t>(vsProg.vertexElements.size());
                                 pipeVsInstructions = static_cast<uint32_t>(vsProg.instructions.size());
                                 pipeVsInterpolants = static_cast<uint32_t>(vsProg.interpolators.size());
                                 if (pipeVsElements == 0u) {
-                                    // F-897: the embedded VS carries no
-                                    // vertexElements table (measured empty), but
-                                    // the CP may have captured fetch descriptors
-                                    // (dc.vbElementCount > 0). Those descriptors
-                                    // ARE the guest's own vertex declaration, so
-                                    // build the D3D12 input layout from them
-                                    // instead of refusing.
+
                                     if (dc.vbElementCount > 0u &&
                                         dc.vbElementCount <=
                                             mcla::native::kCpVertexElementMax) {
                                       static const uint32_t kUsageByElement[] = {
-                                          0u,  // POSITION (0)
-                                          3u,  // NORMAL (3)
-                                          6u,  // TANGENT (6)
-                                          5u,  // TEXCOORD (5, index 0)
-                                          5u,  // TEXCOORD (5, index 1)
-                                          10u, // COLOR (10)
-                                          1u,  // BLENDWEIGHT (1)
-                                          2u,  // BLENDINDICES (2)
+                                          0u,
+                                          3u,
+                                          6u,
+                                          5u,
+                                          5u,
+                                          10u,
+                                          1u,
+                                          2u,
                                       };
                                       for (uint32_t ae = 0u; ae < dc.vbElementCount;
                                            ++ae) {
                                         const auto& el = dc.vbElements[ae];
                                         if (el.fmt.known == 0u || el.fmt.dxgi == 0u)
                                           continue;
-                                        // F-900: PER-USAGE ORDINAL as the semantic
-                                        // index. The old code hardcoded
-                                        // SemanticIndex = 0 for every element, so
-                                        // element 0 AND elements 3..7 all resolved to
-                                        // POSITION0 (kUsageByElement maps 0,3,4,5,6,7
-                                        // -> 0): two POSITION/0 entries in one layout
-                                        // = "input layout does not match shader" at
-                                        // PSO creation. Never fired in a recorded
-                                        // soak only because the arm has never seen
-                                        // >3 elements (max measured 3; dormant since
-                                        // g932). The per-usage ordinal is
-                                        // byte-identical to the old output for every
-                                        // <=3-element layout (usageSeen yields
-                                        // 0,0,0 for three DISTINCT usages), so no
-                                        // measured draw changes; it only makes the
-                                        // (name,index) pair unique BY CONSTRUCTION
-                                        // for any vbElementCount <= 8. The table's
-                                        // own values (NORMAL/BLENDWEIGHT/... -> 0u)
-                                        // are deliberately NOT changed here: that
-                                        // mapping is unmeasured and the ordinal alone
-                                        // closes the duplicate.
+
                                         uint32_t usageSeen[14] = {};
                                         for (uint32_t ae2 = 0u; ae2 < ae; ++ae2) {
                                           const auto& el2 = dc.vbElements[ae2];
@@ -6709,224 +6306,16 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                       layoutRefusal = "none";
                                     }
                                 } else {
-                                    // A REAL element table. Build the layout from
-                                    // the guest's own declaration and PROVE it is
-                                    // complete against the draw before using it.
-                                    //
-                                    // RESET THE REFUSAL NAME HERE. This is the fix for
-                                    // a LIVE LANDMINE, and the gate below proves it
-                                    // was armed.
-                                    //
-                                    // `no-decl-carried` (:2130) describes the ABSENCE
-                                    // OF THE FIRST SOURCE -- the grcFvf DECLARATION
-                                    // -- and it is set UNCONDITIONALLY. Nothing in the
-                                    // tree ever put `layoutRefusal` back to "none".
-                                    // The completeness proof below is gated on
-                                    // `strcmp(layoutRefusal, "none") == 0`, so on the
-                                    // live path it could not run on ANY draw, ever.
-                                    // Measured on build/w690.log (105,187,535 B,
-                                    // sha256 1d5ac2ab...348641, 677,188 lines):
-                                    //   DRAW-CP-LAYOUT #2 draw=2 elements=1
-                                    //     refusal=no-decl-carried declHash=0000...0000
-                                    //   DRAW-CP-PIPE  #2 draw=2 layFromVE=0 declHash=0000
-                                    // A ONE-ELEMENT LAYOUT WAS BUILT and the proof did
-                                    // not run, so `inputDeclHash` stayed 0 and
-                                    // ComputePipelineKeyForLayout folded a ZERO
-                                    // DECLARATION HASH into the pipeline key for a
-                                    // layout nothing had checked. Draw 2's layout was
-                                    // UNPROVEN, and a PSO built from it would have
-                                    // meant nothing.
-                                    //
-                                    // WHAT IS NOT LOST. The absence of the declaration
-                                    // stays countable exactly as before, and this
-                                    // assignment does not touch either of its two homes:
-                                    //   s_layoutNoDecl, bumped at :2131, and the
-                                    //   `noDecl=` field of every DRAW-CP-LAYOUT row.
-                                    // Both are process-lifetime totals independent of
-                                    // this string. What changes is only the MEANING:
-                                    // `layoutRefusal` goes back to "no layout refusal
-                                    // on this draw", which is what lets the proof run
-                                    // and refuse in its OWN name.
-                                    //
-                                    // NOTHING HERE IS WEAKENED. Every refusal this arm
-                                    // sets -- no-vertex-elements, no-format-for-element,
-                                    // no-carried-element-for-fmt,
-                                    // layout-element-count-mismatch, layout-past-stride
-                                    // -- OVERWRITES the reset, and GATE A reports
-                                    // whatever this string ends up holding. The proof
-                                    // that was dead now runs, and if it refuses, that
-                                    // refusal is the CORRECT answer and is left in
-                                    // place: a refusal that names its blocker beats a
-                                    // pipeline that lies (charter F-609).
+
                                     layoutRefusal = "none";
-                                    // F-897 FALLBACK NOT REACHABLE HERE: a copy of
-                                    // the descriptor-built layout arm used to sit at
-                                    // this spot guarded on
-                                    // vsProg.vertexElements.empty(), but this is
-                                    // the else arm of `pipeVsElements == 0` (the
-                                    // assignment reads that same vector's size), so
-                                    // the guard was always false and the copy never
-                                    // executed (dead-code audit, 2026-10-27; the
-                                    // live arm is inside that if). Removed so it is
-                                    // not re-added -- it carried the same
-                                    // SemanticIndex=0 duplicate-POSITION0 defect
-                                    // the live arm was just fixed for (F-900).
-                                    //
-                                    // FIELD PROVENANCE, one line per field, because
-                                    // a wrong layout is a fake and this is where
-                                    // that risk lives:
-                                    //   SemanticName       <- vsProg.vertexElements
-                                    //                         .usage, via
-                                    //                         VertexUsageSemanticName
-                                    //   SemanticIndex      <- .usageIndex
-                                    //   AlignedByteOffset  <- VertexInputRef::offset,
-                                    //                         i.e. the OFFSET THE
-                                    //                         GUEST'S OWN FETCH
-                                    //                         INSTRUCTION STATES
-                                    //   InputSlotClass     <- PER_VERTEX_DATA: a
-                                    //                         vertex buffer, stated
-                                    //                         not inferred
-                                    //   InputSlot          <- 0: this stream is
-                                    //                         the one bound at slot 0
-                                    //                         (dc.vbBase is the
-                                    //                         slot-0 address the
-                                    //                         producer resolved)
-                                    //   Format             <- dc.vbElements[].fmt.dxgi,
-                                    //                         PER ELEMENT, and
-                                    //                         only after that
-                                    //                         element's own 6-bit
-                                    //                         format code was
-                                    //                         matched against the
-                                    //                         code the VS's own
-                                    //                         fetch named. The
-                                    //                         provenance rule and
-                                    //                         the two refusals are
-                                    //                         at the lookup below.
-                                    //                         dc.vbFormat (element
-                                    //                         0's summary) is no
-                                    //                         longer read here at
-                                    //                         all; it is still
-                                    //                         printed on the
-                                    //                         DRAW-CP-LAYOUT row.
+
                                     static thread_local std::vector<mcla::renderer::VertexInputRef> tl_refsFallback;
                                     const auto& refs = vsRefsPtr
                                         ? *vsRefsPtr
                                         : (tl_refsFallback = mcla::renderer::ReferencedVertexInputs(vsProg));
                                     for (size_t ri = 0; ri < refs.size(); ++ri) {
                                         const auto& r = refs[ri];
-                                        // THE FORMAT FOR THIS ELEMENT, from the
-                                        // CAPTURE. Not from element 0.
-                                        //
-                                        // WAS: "Only the element the command
-                                        // actually carried has a measured FORMAT",
-                                        // i.e. `(ri == 0) && (dc.vbFormat.dxgi !=
-                                        // 0u)`. That grants a DXGI format to element
-                                        // 0 ALONE, so with the two derived
-                                        // elements of build/w690.log `ri == 1` could
-                                        // never be true. Measured on that log:
-                                        //   DRAW-CP-PIPE #1 draw=1
-                                        //     stop=no-format-for-element
-                                        //     vsElements=2
-                                        //   DRAW-CP-LAYOUT #1 draw=1 elements=0
-                                        //     nDesc=2 descriptorsNotCarried=1
-                                        // TWO descriptors were DECODED by the
-                                        // producer and the second was dropped here.
-                                        // That is this gate keeping draw 1 from a
-                                        // pixel.
-                                        //
-                                        // THE JUSTIFYING COMMENT WAS FALSE AND IS
-                                        // CORRECTED, because a false sentence is
-                                        // what the gate was resting on. It read: "this
-                                        // project captures neither the vfetch
-                                        // dst_reg (gpu_cp.cpp:1352 states the
-                                        // omission as deliberate) nor
-                                        // SQ_INTERPOLATOR_CNTL".
-                                        //
-                                        // WITHDRAWN: the dst_reg half. DrawCaptured-
-                                        // Command carries `vbElements[]`
-                                        // (src/render_queue.h:191-211 for the
-                                        // element, :464-465 for the array and its
-                                        // bound) with `elementIndex`, `dstReg`,
-                                        // `dstRegAm`, `srcReg`, `srcSwizzle`,
-                                        // `dstSwizzle`, `slotIndex`, `strideBytes`,
-                                        // `offsetBytes`, `miniFetch`, `predicated`,
-                                        // `conditional`, `predCondition`,
-                                        // `indexRounded` and a PER-ELEMENT `fmt`
-                                        // (xenos / dxgi / bytes / known). It is
-                                        // filled at capture and printed as
-                                        // CP-FETCHVB-ELEM. On the very draws this
-                                        // gate refused, build/w690.log prints:
-                                        //   #1 elem=0/2 dstReg=1 dstSwiz=A88 vf=57
-                                        //      dxgi=6  fmtB=12 known=1 strideB=28
-                                        //      offB=0  mini=0
-                                        //   #1 elem=1/2 dstReg=0 dstSwiz=688 vf=38
-                                        //      dxgi=2  fmtB=16 known=1 strideB=0
-                                        //      offB=12 mini=1
-                                        //   #2 elem=0/1 dstReg=0 dstSwiz=B48 vf=37
-                                        //      dxgi=16 fmtB=8  known=1 strideB=8
-                                        //      offB=0  mini=0
-                                        // BOTH of draw 1's elements carry a real
-                                        // DXGI mapping, and both are captured. So
-                                        // this was never a capture gap: it was the
-                                        // layout builder reading the wrong field.
-                                        //
-                                        // NOT WITHDRAWN: the SQ_INTERPOLATOR_CNTL
-                                        // half. It is still uncarried, and nothing
-                                        // in the format path needs it -- the comment
-                                        // above the layout block (the grc_fvf
-                                        // lane-code note) is the thing that does.
-                                        //
-                                        // HOW THE PROGRAM'S INPUT PAIRED WITH THE
-                                        // CAPTURED ELEMENT, and why it invents
-                                        // nothing. Two INDEPENDENT decoders read
-                                        // the same guest fetch:
-                                        //   refs[ri].vertexFormat -- the 6-bit
-                                        //     data_format() the VS's OWN fetch
-                                        //     named for this input, already
-                                        //     masked at the decode
-                                        //     (src/renderer/xenos_microcode.cpp:
-                                        //     164, `instr.vertexFormat =
-                                        //     (word1 >> 16) & 0x3F`);
-                                        //   dc.vbElements[ae].fmt.xenos -- the same
-                                        //     6-bit code the CP decoder read out
-                                        //     of that fetch (src/gpu_cp.cpp; the
-                                        //     field is carried at
-                                        //     src/render_queue.h:210).
-                                        // The pair is accepted ONLY when the two
-                                        // name the SAME 6-bit code, and the format
-                                        // used is then that element's CAPTURED
-                                        // `fmt`. This file never calls a vf->DXGI
-                                        // table here, never defaults, and never
-                                        // lends element 0's format to another
-                                        // element. When the two decoders disagree,
-                                        // the refusal below is the correct answer,
-                                        // not a mismatch to be papered over.
-                                        //
-                                        // TWO REFUSALS, because they are DIFFERENT
-                                        // blockers and a refusal that misdescribes
-                                        // its own cause is the defect this whole
-                                        // chain exists to prevent:
-                                        //   no-carried-element-for-fmt -- no element
-                                        //     the CP captured on THIS draw names
-                                        //     that 6-bit code. The VS and the CP
-                                        //     disagree about this vertex.
-                                        //   no-format-for-element       -- the code WAS
-                                        //     captured but is UNMAPPED
-                                        //     (`fmt.known == 0`) or has no DXGI
-                                        //     mapping (`fmt.dxgi == 0`). NOT
-                                        //     NEGOTIABLE: an unmapped format is a
-                                        //     refusal, never a default. The NAME is
-                                        //     the one w690 already printed for that
-                                        //     case, so the census of this refusal
-                                        //     keeps its vocabulary; the MEANING is
-                                        //     now the per-element one rather than
-                                        //     "only element 0 has a format".
-                                        //
-                                        // Both are countable by value on two existing
-                                        // rows (`stop=` on DRAW-CP-PIPE, `refusal=`
-                                        // on DRAW-CP-LAYOUT), so neither needs a new
-                                        // counter and no existing marker changes
-                                        // format.
+
                                         const uint32_t wantVf = r.vertexFormat & 0x3Fu;
                                         const mcla::native::CpVertexElement *matchedElem = nullptr;
                                         const uint32_t wantOffBytes = (r.offset >= 0) ? (static_cast<uint32_t>(r.offset) * 4u) : 0xFFFFFFFFu;
@@ -6974,13 +6363,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                             pinnedLayout.clear();
                                             break;
                                         }
-                                        // BOTH `known` and `dxgi` are required, and
-                                        // that is what makes this unable to
-                                        // substitute a format: `known` is the
-                                        // capture's own statement that the 6-bit
-                                        // code is one of the named
-                                        // xenos::VertexFormats (render_queue.h:
-                                        // 135), and `dxgi` is the mapping itself.
+
                                         const bool haveFormat =
                                             (carried->known != 0u) &&
                                             (carried->dxgi != 0u);
@@ -6999,39 +6382,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                         e.InputSlot = findInputSlot(matchedElem ? matchedElem->slotIndex : r.slotIndex);
                                         e.InputSlotClass =
                                             D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
-                                        // AlignedByteOffset <- VertexInputRef::offset,
-                                        // the OFFSET THE GUEST'S OWN FETCH
-                                        // INSTRUCTION STATES, IN BYTES.
-                                        //
-                                        // WAS: `static_cast<UINT>(r.offset)`, no
-                                        // scale. That is a UNIT ERROR and it is
-                                        // measured, not suspected:
-                                        // src/renderer/xenos_microcode.cpp:171-172
-                                        // decodes the field as `(word2 >> 8) &
-                                        // 0x7FFFFF` sign-extended, which is DWORDS
-                                        // -- the same field is documented as
-                                        // "offset() :742, DWORDS" at
-                                        // src/render_queue.h:175, and the
-                                        // neighbouring `stride` is `word2 & 0xFF`
-                                        // dwords at :170. The CP side scales it
-                                        // exactly ONCE, at capture:
-                                        // CP-FETCHVB-ELEM #1 in build/w690.log
-                                        // prints `offB=12` for the fetch whose own
-                                        // word2 holds `offsetDwords=3`
-                                        // (CP-FETCHVB-DESC #1 instr=1, the same
-                                        // log). Passing the dword count as a byte
-                                        // offset therefore placed draw 1's second
-                                        // element at byte 3, INSIDE element 0's
-                                        // 12-byte payload, and it also made the
-                                        // completeness check's `top` four times
-                                        // too small -- a check that could not
-                                        // fail. The scale is 4 because the field
-                                        // is in dwords; it is the same scale
-                                        // CpVertexElement::strideBytes applies
-                                        // (src/render_queue.h:203, "stride() * 4;
-                                        // DWORDS scaled ONCE here"). A negative
-                                        // offset keeps its existing meaning (append)
-                                        // and is not scaled.
+
                                         e.AlignedByteOffset =
                                             (r.offset >= 0)
                                                 ? (static_cast<UINT>(r.offset) * 4u)
@@ -7044,15 +6395,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                     }
                                     if (!inputLayout.empty() &&
                                         std::strcmp(layoutRefusal, "none") == 0) {
-                                        // COMPLETENESS, measured against the draw
-                                        // and not assumed. Two independent facts
-                                        // have to agree: the number of elements the
-                                        // program reads must be the number the
-                                        // producer decoded, and the top of the
-                                        // layout must reach the stride. Either
-                                        // mismatch means the draw would read
-                                        // attributes this PSO does not supply, or
-                                        // would read past the vertex.
+
                                         const uint32_t wantDesc =
                                             (dc.vbDescCount > 0u) ? dc.vbDescCount
                                                                    : inputLayout.size();
@@ -7073,13 +6416,9 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                                 break;
                                             }
                                         }
-                                        // Measured (TEMP-LAYOUT-DIAG, nb18.log): the VS microcode fetches
-                                        // 4 elements (pos@0, vf7@12, vf6@16, vf31@20; 1 full + 3 mini) but
-                                        // the translated VS declares 2 (ReferencedVertexInputs: pos, usage 5).
-                                        // Fetched-but-unread elements are not an error: the VB view keeps
-                                        // the full stride. Only a VS reading MORE than was fetched refuses.
+
                                         if (inputLayout.size() > wantDesc) {
-                                            {   // GNH-LAYOUT-MISMATCH: measured counts behind the refusal
+                                            {
                                                 static StatCtr<uint32_t> s_lm{0};
                                                 const uint32_t lm = s_lm.fetch_add(1) + 1;
                                                                                                 if (lm <= 12 || lm % 500 == 0)
@@ -7097,7 +6436,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                         } else {
                                             s_pipeLayoutFromVertexElements.fetch_add(
                                                 1, std::memory_order_relaxed);
-                                            // vertexDeclHash, precomputed per parsed VS in s_vpCache when available.
+
                                             if (vsRefsPtr) {
                                                 inputDeclHash = vsRefsDeclHash;
                                             } else {
@@ -7123,58 +6462,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     }
                 }
 
-                // The row. bytesUnaccounted is the load-bearing number and it is
-                // ARITHMETIC ON CARRIED FIELDS. It is the per-vertex stride the
-                // program's OWN vertex fetches do not account for, and it is the
-                // completeness check on the stride: if the fetches do not cover
-                // the whole vertex then the input layout does not describe the
-                // stream and nothing downstream may treat it as if it did.
-                //
-                // WHAT WAS WRONG (F-720). This summed ONE number --
-                // dc.vbFormat.bytes, element 0's summary -- and therefore dropped
-                // the vfetch_mini the producer had already decoded and carried.
-                // Measured in build/w686.log it printed bytesUnaccounted=16 of a
-                // 28 B vertex on the stride-28 draws and 0 of an 8 B vertex on the
-                // stride-8 draws. The 16 B was not padding and not a second copy
-                // of element 0: CP-FETCHVB-DESC #1 in the same log carries TWO
-                // descriptors for that stream, and the arithmetic closes exactly
-                // when both are counted:
-                //
-                //   element 0 dword_0=30081000  vf=57(k_32_32_32_FLOAT)
-                //           dstSwizzle=0xA88 -> used=0b0111 -> mask 0b0111
-                //           -> 3 dwords -> 12 B   miniFetch=0
-                //   element 1 dword_0=00080000  vf=38(k_32_32_32_32_FLOAT)
-                //           dstSwizzle=0x688 -> used=0b1111 -> mask 0b1111
-                //           -> 4 dwords -> 16 B   miniFetch=1
-                //   12 + 16 = 28 = the stride. Unaccounted = 0.
-                //
-                //   draw 2, one element: vf=37(k_32_32_FLOAT)
-                //           dstSwizzle=0xB48 -> used=0b0011 -> mask 0b0011
-                //           -> 2 dwords ->  8 B = the stride. Unaccounted = 0,
-                //           which is why that draw already read 0 and hid the bug.
-                //
-                // The destination-swizzle narrowing is the reference's own
-                // (shader_interpreter.cc:1019-1028 over xenos.h:648-683); see
-                // CpVfetchBytesForSwizzle for why CpXenosFormatBytes cannot
-                // express it.
-                //
-                // THE CHECK IS NOT WEAKENED, IT IS STRENGTHENED. Before, ANY
-                // second element was worth a fixed 16 B of unexplained stride,
-                // so the only draw that could read 0 was a one-element one whose
-                // single element happened to equal the whole stride. Now a
-                // mismatch can ONLY come from the guest's own fetches failing to
-                // cover its own vertex, and that case still reads non-zero. There
-                // is no path by which summing more elements turns a refusal into
-                // a pass: this number is a REPORT either way, and the refusal
-                // that depends on it is the layout-element-count /
-                // layout-past-stride check above, which this change does not
-                // touch.
-                //
-                // Saturating, not wrapping: `accounted` is accumulated in
-                // uint64 and clamped, so a stream whose fetches exceed the stride
-                // reports the whole stride accounted (unaccounted = 0) rather
-                // than a wrapped 0xFFFF... The wrap would be a bigger lie than
-                // either.
                 uint64_t accountedRaw = 0;
                 uint32_t countedElems = 0;
                 for (uint32_t ae = 0u;
@@ -7186,10 +6473,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     ++countedElems;
                 }
                 if (countedElems == 0u) {
-                    // No element was carried, so there is nothing to sum. Element
-                    // 0's summary is then the only thing on the command and it is
-                    // what a reader would use; it was ALREADY refused as
-                    // unmapped above if it had no size.
+
                     accountedRaw = dc.vbFormat.bytes;
                 }
                 const uint32_t accounted =
@@ -7198,7 +6482,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         : static_cast<uint32_t>(accountedRaw);
                 const uint32_t lb =
                     s_layoutLogged.fetch_add(1, std::memory_order_relaxed) + 1u;
-                if (lb <= 8u || (lb % 20000u) == 0u) {  // MD-32: was 200 (also gates LAYOUT-ELEM)
+                if (lb <= 8u || (lb % 20000u) == 0u) {
                     MCLA_LOG_WARN(
                         "DRAW-CP-LAYOUT #{} draw={} elements={} declHash={:016X} "
                         "refusal={} | vf={} dxgi={} fmtB={} stride={} "
@@ -7214,9 +6498,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         s_layoutBuilt.load(std::memory_order_relaxed),
                         s_layoutNoDecl.load(std::memory_order_relaxed),
                         s_layoutDeclRefused.load(std::memory_order_relaxed));
-                    // F-900: per-element semantics. The summary row cannot show
-                    // whether POSITION/COLOR/TEXCOORD map to the shader's
-                    // POSITION0/TEXCOORD0/TEXCOORD1. Log each bound element.
+
                     for (size_t li = 0; li < inputLayout.size(); ++li) {
                         MCLA_LOG_WARN("DRAW-CP-LAYOUT-ELEM #{} draw={} elem={}/{} "
                                       "sem={}{} offB={} dxgi={}",
@@ -7228,30 +6510,12 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     }
                 }
             }
-            // inputLayout / inputDeclHash are the seam step 5 consumes. They are
-            // read here so the pair cannot be deleted as unused before then, and
-            // so this file states in one place what the next change has to do: a
-            // PSO cannot be built from a stream format, and the F-652
-            // no-translated-pso gate still stands unchanged above them.
-            //
-            // F-716: NO LONGER A SEAM. The (void) reads below are gone because the
-            // F-652 derivation block now CONSUMES all three -- it builds the key
-            // with inputDeclHash, refuses on an empty inputLayout, pins the VS
-            // against pinnedLayout, and asks the cache for a PSO. They are not
-            // deleted, they are used.
 
-            // F-716: THE CHAIN'S OWN ROW. A new marker name, because the existing
-            // ones are tracked (tools/soak_census.py) and their formats must not
-            // change; this one answers "how far did this draw get" in one place,
-            // which is otherwise spread over five refusal reasons. Bounded like
-            // every other row here (n <= 8, then every 200th) while every number
-            // on it is a process-lifetime total, so bounding the log does not
-            // bound the census (F-054 / F-648).
             auto pipeRow = [&]() {
                 const uint32_t pn =
                     s_pipeLogged.fetch_add(1, std::memory_order_relaxed) + 1u;
-                if (pn > 8u && (pn % 20000u) != 0u) return;  // MD-32: was 200
-                // Swarm p2-edit probe: count legal-glyph draws (self-cadenced inside).
+                if (pn > 8u && (pn % 20000u) != 0u) return;
+
                 mcla_legals_probe(pipeVsHash, pipePsHash, pn);
                 MCLA_LOG_WARN(
                     "DRAW-CP-PIPE #{} draw={} stop={} | vsSrc={} vsB={} psSrc={} "
@@ -7281,34 +6545,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     s_pipeLayoutNoVertexElements.load(std::memory_order_relaxed),
                     s_pipePsoRequested.load(std::memory_order_relaxed),
                     s_pipePsoCarriesGeomStage.load(std::memory_order_relaxed));
-                // THE REFUSAL STRING, WHICH HAD NO READER IN THE TREE.
-                //
-                // Measured before this line existed: `pipeTranslateError`
-                // had THREE occurrences in the whole repository -- its
-                // declaration (:2106) and the two TranslateShaderPinned calls
-                // that hand it over as an out-parameter. NOTHING READ IT. The
-                // translator does fill it on every refusal path
-                // (src/renderer/shader_translator.cpp:1362 "container parse
-                // failed", :1399 the pixel-shader/layout refusal, :1422
-                // `gen.error()`, :1428 "translation produced no HLSL"), so the
-                // string was produced and then dropped on the floor: a
-                // `stop=ps-translate-refused` row said THAT it stopped and
-                // never WHY.
-                //
-                // A NEW MARKER NAME, NOT A FIELD ON THIS ROW. DRAW-CP-PIPE is
-                // one of the tracked markers (its §9 inventory is re-parsed
-                // by tools/soak_census.py) and appending a field to it would
-                // change a tracked format. `DRAW-CP-PIPE-ERR` is a name of its
-                // own, measured at 0 hits across src/**/*.cpp, src/**/*.h and
-                // docs/*.md before this line was written, so it cannot collide
-                // with a marker, a row or a doc heading.
-                //
-                // Bounded by the same `pn` and printed only when the string is
-                // non-empty, from inside the same pipeRow() call, so a
-                // DRAW-CP-PIPE-ERR line ALWAYS follows its DRAW-CP-PIPE line and
-                // the two shapes cannot disagree about which draws they
-                // describe. F-054 (one shape owning a log) is not at risk: at
-                // most one extra line per bounded row.
+
                 if (!pipeTranslateError.empty()) {
                     MCLA_LOG_WARN(
                         "DRAW-CP-PIPE-ERR #{} draw={} stop={} stage={} err={}",
@@ -7316,55 +6553,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 }
             };
 
-            // --- F-652: pipeline-state derivation, ON THE LIVE PATH ----------
-            //
-            // Placed HERE - after every data-integrity gate, BEFORE the topology
-            // gate - for a reason that is not cosmetic. The measured stream is
-            // 100% prim=0x08 kRectangleList (build/w664.log), and if the
-            // derivation sat below the MapXenosPrimType gate it would be dead
-            // code again on exactly the stream it exists to explain: the
-            // topology gate would break first, every time. So the derivation
-            // runs first, refuses prim=0x08 by its OWN named reason
-            // (unsupported-topology, pipeline_cache.cpp:898-912), and the
-            // existing prim-rect-list counter is still bumped below so neither
-            // marker goes dark.
-            //
-            // WHAT POPULATES PipelineStateInputs, field by field:
-            //   paClipCntl/paSuScModeCntl/paClVteCntl  <- dc.rasterState.regs[],
-            //     snapshotted by the CP at enqueue (src/gpu_cp.cpp,
-            //     CpSnapshotDrawState). NOT re-read here.
-            //   registersPresent  <- dc.rasterState.presentMask, mapped onto the
-            //     renderer::kGuestReg* bits by POSITION below. This is the fact
-            //     the whole refusal chain rests on, and it comes from the
-            //     export's per-index presence bitmap (src/gpu_cp.cpp:144, read
-            //     at snapshot time) - NEVER from "the value is non-zero". Those
-            //     are different facts: PA_SU_SC_MODE_CNTL = 0 is a LEGAL and
-            //     DIFFERENT rasteriser (pipeline_cache.h:132-136), so a
-            //     value-derived presence bit would turn "never written" into a
-            //     confident, wrong rasteriser.
-            //   primType          <- dc.primitiveTopology, which is
-            //     VGT_DRAW_INITIATOR.prim_type read at 6 bits
-            //     (src/gpu_cp.cpp DrawInitiatorField(di, 0, 6), registers.h:315)
-            //     - i.e. the ARCHITECTED xenos::PrimitiveType. This settles, for
-            //     this path, the "UNMEASURED PREMISE" F-645 left open at
-            //     pipeline_cache.cpp:857-871: the stale `ctx.r4.u32 & 7` premise
-            //     belongs to capture_hooks.cpp/DRAW_INDEXED, NOT to this one. A
-            //     3-bit field could not even express 0x08.
-            //   polyOffset*       <- the four kFloat magnitudes, host-order.
-            //   depthFormat       <- RB_DEPTH_INFO bit 16, ONLY when present.
-            //   colorFormats[0]    <- F-723: RB_COLOR_INFO.color_format (4 bits
-            //     at +16), mapped to a DXGI_FORMAT by
-            //     MapXenosColorFormatToDxgi, ONLY when the register is PRESENT.
-            //     colorFormats[1..7] and depthStencilFormat: STILL LEFT AT ZERO.
-            //     RB_COLOR1/2/3_INFO (0x2003/0x2004/0x2005) have no slot in
-            //     CpSnapshotReg, so slots 1..7 are not captured rather than
-            //     guessed, and DerivePipelineState's numRt therefore counts only
-            //     the targets this stream really measured. Viewport extents
-            //     remain zero too, which DerivePipelineState refuses itself if
-            //     the guest enabled a viewport transform
-            //     (pipeline_cache.cpp:787), and it folds DepthEnable off when
-            //     there is no depth format (:1144-1149) rather than inventing
-            //     one.
             {
                 s_deriveAttempted.fetch_add(1, std::memory_order_relaxed);
                 mcla::renderer::PipelineStateInputs psi;
@@ -7374,19 +6562,10 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     rs.regs[CpSnapshotReg::kCpSnapPaSuScModeCntl];
                 psi.paClVteCntl = rs.regs[CpSnapshotReg::kCpSnapPaClVteCntl];
                 psi.viewportYFlipped = vpYFlipped;
-                // Expanded rect lists are drawn as triangle lists, so the key
-                // must name the triangle pipeline (no geometry stage), not
-                // the guest's rectangle primitive. The guest's 0x08 is kept
-                // in desc.xenosPrimType below; this field is what the PSO is
-                // built for.
+
                 psi.primType = static_cast<uint8_t>(
                     rectCpuExpanded ? 0x04u : dc.primitiveTopology);
-                // haveRegisters is the DERIVATION's precondition, not the
-                // guest's: it says "these three values are the guest's", which is
-                // only true when all three presence bits are set. Any subset and
-                // the answer is kRefuseStateNotDerived, which is precisely the
-                // refusal that keeps a partially-snapshotted draw from building
-                // a half-default rasteriser.
+
                 psi.haveRegisters = (rs.presentMask &
                                      (mcla::renderer::kGuestRegPaClipCntl |
                                       mcla::renderer::kGuestRegPaSuScModeCntl |
@@ -7394,12 +6573,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                     (mcla::renderer::kGuestRegPaClipCntl |
                                      mcla::renderer::kGuestRegPaSuScModeCntl |
                                      mcla::renderer::kGuestRegPaClVteCntl);
-                // POSITION, not VALUES: bit i of the producer's mask -> bit k of
-                // the renderer's GuestRegisterPresent. The two enums number
-                // things differently on purpose (kCpSnapPaClipCntl = 0 vs
-                // kGuestRegPaClipCntl = 1<<1), so this table is the ONE place the
-                // correspondence exists and it cannot be "obvious" enough to
-                // drift.
+
                 psi.registersPresent =
                     ((rs.presentMask &
                       (1u << CpSnapshotReg::kCpSnapPaClipCntl))
@@ -7424,9 +6598,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     ((rs.presentMask & (1u << CpSnapshotReg::kCpSnapDepthInfo))
                          ? mcla::renderer::kGuestRegDepthInfo
                          : mcla::renderer::kGuestRegNone) |
-                    // F-904: blend control + write mask. Two bits because a
-                    // lone control with an unmeasured mask (or vice versa)
-                    // must not read as "measured blend".
+
                     ((rs.presentMask & (1u << CpSnapshotReg::kCpSnapBlendControl0))
                          ? mcla::renderer::kGuestRegBlendControl
                          : mcla::renderer::kGuestRegNone) |
@@ -7452,11 +6624,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         ((rs.presentMask & (1u << CpSnapshotReg::kCpSnapColorControl)) != 0u) &&
                         (((rs.regs[CpSnapshotReg::kCpSnapColorControl] >> 4) & 1u) != 0u);
                 }
-                // kFloat registers: the file's register values are the LOGICAL
-                // dwords (a big-endian READ produced them, which is byte-for-byte
-                // the reference's ReadAndSwap result), so the bits reinterpret as
-                // a host float with NO byte swap. memcpy, never a union pun and
-                // never a reinterpret_cast of a guest address.
+
                 const uint32_t poFloats[4] = {
                     rs.regs[CpSnapshotReg::kCpSnapPolyOffFrontScale],
                     rs.regs[CpSnapshotReg::kCpSnapPolyOffFrontOffset],
@@ -7470,28 +6638,20 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                             sizeof(psi.polyOffsetBackScale));
                 std::memcpy(&psi.polyOffsetBackOffset, &poFloats[3],
                             sizeof(psi.polyOffsetBackOffset));
-                // depth_format is ONE bit at +16 of RB_DEPTH_INFO
-                // (registers.h:844). Read it ONLY when the register is present,
-                // which is what PipelineStateInputs documents.
+
                 psi.depthFormat =
                     (psi.registersPresent & mcla::renderer::kGuestRegDepthInfo)
                         ? ((rs.regs[CpSnapshotReg::kCpSnapDepthInfo] >> 16) & 1u)
                         : 0u;
-                // Viewport extents: RB_SURFACE_INFO carries surface_pitch (the
-                // guest's render-target width in pixels, measured 1280) but no
-                // height field (registers.h:670-680). Height defaults to the
-                // back-buffer height, exactly as d3d12_backend.cpp:3653-3656
-                // does (guestH = m_height when no guest height exists).
+
                 const auto grt = gpu::CpGuestRenderTargetInfo();
                 psi.viewportWidth = backend_.GetWidth();
                 psi.viewportHeight = backend_.GetHeight();
-                // Depth/stencil wiring: RB_DEPTHCONTROL (0x2200) captured from snapshot.
+
                 if (rs.presentMask & (1u << mcla::native::CpSnapshotReg::kCpSnapDepthControl)) {
                     psi.registersPresent |= mcla::renderer::kGuestRegDepthControl;
                     psi.depthControl = rs.regs[mcla::native::CpSnapshotReg::kCpSnapDepthControl];
-                    // Reversed Z (z122: PA_CL_VPORT_ZSCALE=-1, ZOFFSET=1): the guest compares z' = 1 - z. The host
-                    // keeps storing z (depth textures stay as before) and mirrors the compare instead:
-                    // z' <= s' <=> z >= s. Clears are mirrored in the backend (DepthCompareMirrored).
+
                     float zs = 1.0f;
                     std::memcpy(&zs, &rs.regs[mcla::native::CpSnapshotReg::kCpSnapVpZScale], 4);
                     const bool vteHasZScale = (rs.regs[mcla::native::CpSnapshotReg::kCpSnapPaClVteCntl] & 0x10u) != 0u;
@@ -7502,12 +6662,12 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     const bool drawMirrored = DepthCompareMirrored() && (s_noStdZFixPsi ? true : (vteHasZScale && zs < 0.0f));
                     psi.depthMirrored = drawMirrored;
                     if (DepthCompareMirrored() && vteHasZScale && zs < 0.0f) {
-                        static constexpr uint32_t kMirror[8] = {0, 4, 2, 6, 1, 5, 3, 7};  // never,<,==,<=,>,!=,>=,always
+                        static constexpr uint32_t kMirror[8] = {0, 4, 2, 6, 1, 5, 3, 7};
                         const uint32_t f = (psi.depthControl >> 4) & 7u;
                         psi.depthControl = (psi.depthControl & ~0x70u) | (kMirror[f] << 4);
                     }
                 }
-                // Stencil: Xenia d3d12_command_processor.cc:2953-2964 picks the _BF register iff backface_enable && cull_front.
+
                 {
                     static const bool s_noStencil = [] { const char* e = std::getenv("MCLA_NO_STENCIL"); return e && e[0] == '1'; }();
                     const uint32_t dcv = psi.depthControl;
@@ -7519,12 +6679,12 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         if (s_noStencil) psi.depthControl &= ~1u;
                     }
                     psi.stencilRefMask = refMask;
-                    {   // per-boot census: proves the capture fires (rule 19) and whether the guest uses stencil at all
+                    {
                         static std::atomic<uint32_t> cTot{0}, cPres{0}, cSten{0}, cBf{0}, cRef{0};
                         const uint32_t t = cTot.fetch_add(1) + 1;
                         if (psi.registersPresent & mcla::renderer::kGuestRegDepthControl) cPres.fetch_add(1);
                         if (dcv & 1u) { cSten.fetch_add(1); if (dcv & (1u << 7)) cBf.fetch_add(1); if (refMask) cRef.fetch_add(1); }
-                        // MD-22 (log-only): D3D12 has one stencil ref per draw; count draws whose front/back refs differ.
+
                         static std::atomic<uint32_t> cBfDiff{0};
                         if ((dcv & 1u) && (dcv & (1u << 7)) && (psi.registersPresent & mcla::renderer::kGuestRegDepthControl) &&
                             (rs.regs[CpSnapshotReg::kCpSnapStencilRef] & 0xFFu) != (rs.regs[CpSnapshotReg::kCpSnapStencilRefBF] & 0xFFu)) {
@@ -7541,40 +6701,13 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     pipeStencilOn = !s_noStencil && (dcv & 1u) != 0u &&
                                     (psi.registersPresent & mcla::renderer::kGuestRegDepthControl) != 0u;
                 }
-                // Wire DXGI_FORMAT_D24_UNORM_S8_UINT so 3D pipelines can enable depth testing.
-                psi.depthStencilFormat = D3D12Backend::GuestDepthDxgiFormat(dc.rtCaptured, dc.rtDepthInfo);  // MD-04: must equal the DSV format (opt-in MCLA_D32_DEPTH=1)
 
-                // --- F-723: the render-target format, from RB_COLOR_INFO ------
-                //
-                // This is what unblocks the PSO. Until it existed,
-                // PipelineStateInputs::colorFormats[] was left all-zero on
-                // purpose (the "LEFT AT ZERO" note above), DerivePipelineState
-                // copied those zeroes into targetFormats[] verbatim
-                // (pipeline_cache.cpp:841-842), and the worker's own gate then
-                // refused the key with kRefuseEmptyHlsl / "key names no render
-                // target format" (pipeline_cache.cpp:1730-1747) - the
-                // DRAW-CP-DRAWN=0 state measured in build/w691_err.log.
-                //
-                // THE PRESENCE BIT IS LOAD-BEARING, and this is the same
-                // discipline kCpSnapDepthInfo uses two lines above. The trap is
-                // concrete: color_format 0 is k_8_8_8_8 (xenos.h:300), a legal
-                // and common render target, so a test written as "the value is
-                // non-zero" would refuse every k_8_8_8_8 draw -- and a test that
-                // ignored presence would build a PSO naming a target the guest
-                // never declared. Neither fact may be inferred from the other.
-                //
-                // ONLY RT0 IS FILLED, and that is the measured limit of the
-                // snapshot, not a choice: RB_COLOR1/2/3_INFO (0x2003/0x2004/
-                // 0x2005) have no slot in CpSnapshotReg, so slots 1..3 of
-                // colorFormats[] stay zero and the worker's numRt counts what was
-                // really captured. A multi-RT draw is therefore reported as
-                // numRt=1 rather than four guessed formats -- see
-                // s_cpRefuseColorFmtUnmapped's row below for what happens when
-                // even RT0 cannot be named.
+                psi.depthStencilFormat = D3D12Backend::GuestDepthDxgiFormat(dc.rtCaptured, dc.rtDepthInfo);
+
                 {
                     if (!s_noMrt && dc.rtCaptured != 0u) {
                         if (dc.rtBoundMask == 0u && dc.psProgram.present == 0u) {
-                            // Depth-only pass with zero bound color RTs: leave colorFormats all 0.
+
                             pipeColorFormatCode = 0xFFFFFFFFu;
                             pipeColorFormatDxgi = 0u;
                             pipeRsPresent = rs.presentMask;
@@ -7684,21 +6817,18 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     }
                 }
 
-                // F-904: RT0..3 blend control + write mask, raw dwords.
                 psi.blendControl0 = rs.regs[CpSnapshotReg::kCpSnapBlendControl0];
                 psi.blendControl[0] = rs.regs[CpSnapshotReg::kCpSnapBlendControl0];
                 psi.blendControl[1] = s_noMrt ? 0u : rs.regs[CpSnapshotReg::kCpSnapBlendControl1];
                 psi.blendControl[2] = s_noMrt ? 0u : rs.regs[CpSnapshotReg::kCpSnapBlendControl2];
                 psi.blendControl[3] = s_noMrt ? 0u : rs.regs[CpSnapshotReg::kCpSnapBlendControl3];
                 psi.blendColorMask = rs.regs[CpSnapshotReg::kCpSnapColorMask];
-                // Opaque RGB-only draws (write mask 7, blend off 0x00010001) write alpha = 1 (see XE_ALPHA1 below).
+
                 const bool opaqueRgbOnly = (dc.rtBoundMask <= 1u || s_noMrt) &&
                     OpaqueAlpha1On() && (psi.blendColorMask & 0xFu) == 7u && psi.blendControl0 == 0x00010001u;
                 if (opaqueRgbOnly) psi.blendColorMask |= 0x8u;
                 const bool alphaFixApplies = opaqueRgbOnly;
-                // CHARBLEND (log-only, gated): dedup census of blend states for draws that
-                // write the colour target, so the in-engine cutscene character draws can be
-                // named by their (mask, blend, rtBound, bound texture) instead of guessed.
+
                 if (s_charBlend) {
                     const unsigned lowMask = static_cast<unsigned>(psi.blendColorMask & 0xFu);
                     if (lowMask != 0u) {
@@ -7718,10 +6848,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     }
                 }
 
-                // F-914 option (a): this draw samples the font atlas if any bound
-                // texture's pool VA maps to guest base 0x13BCC000 (pool VA =
-                // guest + 0xA0000000 per F-640), or baseAddress == 0x13BCC000.
-                // Used to gate blend-on for text and 2D UI quads.
                 {
                     bool samplesFontAtlas = false;
                     for (uint32_t _ti = 0; _ti < dc.textureCount; ++_ti) {
@@ -7752,13 +6878,13 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 derived =
                     mcla::renderer::DerivePipelineState(
                         psi, refuseMask, &decodedRenderState);
-                // Force colour-write mask 0 for shadow-caster draws.
+
                 if ((pipeVsHash == 0x8864A97C3620B77AULL || pipeVsHash == 0xC668134EB77260DEULL))
                     derived.d3d12.blend.RenderTarget[0].RenderTargetWriteMask = 0;
                 desc.stencilOn = pipeStencilOn;
                 desc.stencilRef = pipeStencilRef;
-                {   // MCLA_TEMP_HUDDRAW=1: guest state of draws in the bottom-left quarter (radar), rate-limited
-                    static const int s_hud = [] { const char* e = std::getenv("MCLA_TEMP_HUDDRAW"); return e ? e[0] - '0' : 0; }();  // 1 = bottom-left draws, 2 = also every draw with z-test off (2D/UI)
+                {
+                    static const int s_hud = [] { const char* e = std::getenv("MCLA_TEMP_HUDDRAW"); return e ? e[0] - '0' : 0; }();
                     if (s_hud) {
                         const float tw = float(backend_.GetWidth()), th = float(backend_.GetHeight());
                         float x0 = 0, y0 = 0, x1 = tw, y1 = th;
@@ -7792,51 +6918,28 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     !decodedRenderState.vportTransformApplied;
                 if (refuseMask != mcla::renderer::kRefuseNone) {
                     s_deriveRefused.fetch_add(1, std::memory_order_relaxed);
-                    // The run-wide OR of every refusal mask, so the PC-DERIVE row
-                    // can print real NAMES for the whole run rather than only for
-                    // whichever mask the last draw happened to produce. Lock-free
-                    // fetch_or; a lost update here would only ever under-report,
-                    // never invent a reason, and the per-bit histogram above is
-                    // the exact authority anyway.
+
                     s_deriveMaskOr.fetch_or(refuseMask,
                                             std::memory_order_relaxed);
-                    // Per-BIT totals, so the census is a histogram of named
-                    // reasons and not one lumped "refused" number. A mask can
-                    // legitimately carry several bits at once (an absent 0x2205
-                    // gives kRefuseNoPaSuScModeCntl AND the poly-offset/depth
-                    // consequences of a rasteriser nobody measured), and
-                    // counting the mask once would understate the reasons that
-                    // matter.
+
                     for (uint32_t bit = 0; bit < 32u; ++bit) {
                         if ((refuseMask & (1u << bit)) == 0u) continue;
                         s_deriveRefusedByBit[bit].fetch_add(
                             1, std::memory_order_relaxed);
                     }
-                    // The NAME, from the one owner of the name table. Never a
-                    // bare hex code: pipeline_cache.cpp:226-234 records the guard
-                    // that once made every refusal in that file print
-                    // "unnamed-0x%08X", and two agents were misled by it.
+
                     char reasons[512] = {};
                     mcla::renderer::FormatPipelineRefusal(refuseMask, reasons,
                                                           sizeof(reasons));
                     if (dc.primitiveTopology == 0x08u) {
-                        // Keep the rectangle list countable on ITS OWN counter
-                        // too. This is not a second refusal of the same draw: it
-                        // is the same draw, refused once, recorded under both the
-                        // reason the derivation gives and the gate that has
-                        // always named it - so neither marker can be lost by the
-                        // reordering, and neither can be double-counted as two
-                        // draws (there is exactly one `break` below).
+
                         s_rectListRefused.fetch_add(1, std::memory_order_relaxed);
                         refuse("prim-rect-list", s_cpRefusePrimRect,
                                "- xenos::PrimitiveType::kRectangleList "
                                "(xenos.h:53) has no D3D12 primitive type, so "
                                "DerivePipelineState refused the key with "
                                "reason(s)=");
-                        // refuse() above cannot take the formatted string (it is
-                        // std::string_view), so the names are printed on their own
-                        // bounded row rather than being dropped. Bounded, but the
-                        // HISTOGRAM above is the authority and is uncapped.
+
                         const uint32_t rn = dc.cpSeq;
                         if (rn <= 8u || (rn % 200u) == 0u) {
                             MCLA_LOG_WARN(
@@ -7854,24 +6957,11 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                "per-bit totals on PC-DERIVE. NOT drawn on a "
                                "default rasteriser.");
                     }
-                    // REFUSE. The draw stops here. It does not fall through to
-                    // DrawDynamicMesh, because that resolves to the TEST PSO
-                    // (src/d3d12_backend.cpp:2537-2539) and a test PSO against a
-                    // rasteriser we could not derive is the plausible-but-wrong
-                    // picture this project's charter (F-609) exists to prevent.
+
                     break;
                 }
                 s_deriveOk.fetch_add(1, std::memory_order_relaxed);
-                // The derivation stamps its own provenance
-                // (pipeline_cache.h:242, kStateDerivedGuest). Checking it here
-                // is not ceremony: it is the ONLY thing that distinguishes "the
-                // state was derived from the guest's registers" from the one
-                // path where DerivePipelineState returns a ZERO state with
-                // refuseMask already overwritten - the layout self-check
-                // failure (pipeline_cache.cpp:804-816), which is the one case
-                // where a non-zero mask is NOT set. A zero state there would
-                // otherwise sail past `refuseMask != 0` and reach the draw call
-                // with an empty rasteriser.
+
                 if (derived.derivation == mcla::renderer::kStateDerivedNone) {
                     s_cpRefuseStateRefused.fetch_add(1, std::memory_order_relaxed);
                     s_deriveMaskOr.fetch_or(
@@ -7887,43 +6977,8 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     break;
                 }
 
-                // F-914 (a) REVERTED: blend override (src_alpha/inv_src_alpha) made
-                // the halo invisible but also made ink invisible (UVs sample
-                // transparent texels -> alpha=0 -> contribution 0). The halo fix
-                // (making halo black-transparent) works with blend OFF: halo writes
-                // black (invisible), ink writes white (visible). So blend stays off.
                 (void)0;
 
-                // The state derived. Two things can still legitimately stop the
-                // draw, and both are NAMED rather than defaulted past:
-                //   (1) no program. The command carries the programs this draw
-                //       selects (F-652). A missing stage is a refusal, not a
-                //       zero program address - address 0 is a readable guest page
-                //       in this window, so it would be the cheapest plausible-
-                //       wrong shader there is.
-                //   (2) no PSO. Building one needs translated HLSL and an input
-                //       layout from the guest's own program.
-                //
-                // F-716 REPLACED (2). It used to be an unconditional refusal with
-                // the comment "until src/renderer/** lands it is the SEAM", and it
-                // was: the block that follows ended in `break` on every path, which
-                // made EVERY statement after the derivation scope -- the topology
-                // gate, BeginFrame, the draw call and the DRAW-CP-DRAWN row itself
-                // -- unreachable, so the compiler discarded them. That is measured,
-                // not inferred: a probe literal inserted immediately before the
-                // derivation block IS in render_thread.cpp.obj, and identical
-                // probes immediately after it and at the DRAW-CP-DRAWN row are
-                // NOT, at /O2 and at /Od alike, while `DRAW-CP-DRAWN` itself is
-                // present in the source and absent from the shipped
-                // build/mcla.exe. So the marker's zero was never "uninformative
-                // until it ships": the code that prints it did not exist in the
-                // binary. The chain below is what makes it exist.
-                //
-                // The chain, in order, ONE path, no second mechanism:
-                //   code bytes (identity, already resolved) -> envelope -> parse
-                //   (done in the layout block, because the VS's entry signature
-                //   has to be pinned to the layout) -> TranslateShaderPinned ->
-                //   ComputePipelineKeyForLayout -> GetOrCompile -> PSO.
                 if (dc.vsProgram.present == 0u) {
                     s_deriveNoVsProgram.fetch_add(1, std::memory_order_relaxed);
                     refuse("no-vs-program", s_cpRefuseNoVsProgram,
@@ -7932,7 +6987,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                            "translate. NOT defaulted to any program.");
                     break;
                 }
-                // Depth-only draw: no PS and no colour channel enabled (or no bound color RT / active occlusion query).
+
                 const bool noColorWrite =
                     (dc.rasterState.presentMask & (1u << CpSnapshotReg::kCpSnapColorMask)) != 0u &&
                     (dc.rasterState.regs[CpSnapshotReg::kCpSnapColorMask] & 0xFu) == 0u;
@@ -7949,43 +7004,12 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                     break;
                 }
                 {
-                    // F-716: THE CHAIN. Everything the old unconditional refusal
-                    // said about itself is preserved below, because it is a correct
-                    // account of the OLD state and it is the reason the code after
-                    // this block was dead code.
-                    //
-                    // WHAT THE OLD BLOCK WAS, verbatim in substance: "the state
-                    // DERIVED (refuseMask == 0) and both stages name a program, but
-                    // no translated HLSL / input layout exists for them yet, so
-                    // there is no pipeline to bind." Its `break` is what made the
-                    // refusal a refusal -- with no break this block fell THROUGH
-                    // out of the derivation scope, past MapXenosPrimType and into
-                    // DrawDynamicMesh(desc), so every draw reaching this gate was
-                    // refused TWICE and counted twice (once as no-translated-pso
-                    // and again as prim-rect-list). Measured in build/w682.log:
-                    // 6/6 captured draws, refusals-per-draw exactly [2] for all
-                    // six. So the `break` was correct AND the block was wrong: the
-                    // chain it was standing in for now exists, so the refusal is
-                    // no longer unconditional and the break is no longer free.
-                    //
-                    // F-653 already removed the backend-side half of the old
-                    // fallback: DrawDynamicMesh no longer forwards to the test PSO,
-                    // it refuses (d3d12_backend.cpp:2622-2634), and the 28-byte
-                    // layout gate moved to :2674-2698 and fires only for a test PSO
-                    // a caller passed deliberately. A refusal in this file still has
-                    // to be a refusal HERE, and each gate below is one.
 
-                    // GATE A -- the input layout. If this is empty there is nothing
-                    // to pin the VS to and GetOrCompile would refuse it anyway
-                    // (kRefuseEmptyInputLayout, pipeline_cache.cpp:2204-2208), so
-                    // it is refused here where the REASON is known. `layoutRefusal`
-                    // is the name of the specific gap, measured in the layout block
-                    // above, not a guess.
                     if (inputLayout.empty()) {
-                        { static StatCtr<uint32_t> s_tp{0}; const uint32_t q = ++s_tp;  // TEMP-GATEA
+                        { static StatCtr<uint32_t> s_tp{0}; const uint32_t q = ++s_tp;
                           if (q <= 6 || q % 100000 == 0)
                             MCLA_LOG_WARN("TEMP-GATEA #{} draw={} psPresent={} psBytes={} vsBytes={} vsElem={} vbElemCnt={} refusal={} layFromVE={} parsed={}",
-                                q, 0, dc.psProgram.present, pipePsCodeBytes, pipeVsCodeBytes, pipeVsElements, dc.vbElementCount, layoutRefusal, s_pipeParsed.load(), pipeVsInstructions); } 
+                                q, 0, dc.psProgram.present, pipePsCodeBytes, pipeVsCodeBytes, pipeVsElements, dc.vbElementCount, layoutRefusal, s_pipeParsed.load(), pipeVsInstructions); }
                         pipeStop = layoutRefusal;
                         pipeRow();
                         s_deriveNoTranslatedPso.fetch_add(1, std::memory_order_relaxed);
@@ -8002,26 +7026,16 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         break;
                     }
 
-                    // GATE B -- the vertex shader, TRANSLATED, with its entry
-                    // signature PINNED to the layout above. Pinned, not free: with
-                    // a pin the signature can only use semantics the input
-                    // assembler actually supplies (shader_translator.h:77-97),
-                    // which is what removes the second naming that F-609 item 4
-                    // describes. `TranslateShaderPinned` is the required entry
-                    // point and the ONLY one used here; `TranslateShader` (the dead
-                    // path's, :803) is not, because it would re-derive semantics
-                    // from a fetch walk and could disagree with the layout.
                     {
-                        // Envelopes come from the layout gate (same program bytes, same BuildProgramEnvelope
-                        // arguments). Rebuild only if that gate did not produce them (INV_PERF2 PATCH 3).
+
                         if (vsEnvBytes == 0u || (!depthOnlyNoPs && psEnvBytes == 0u)) {
                             vsCode.clear(); psCode.clear(); vsEnv.clear(); psEnv.clear();
                             vsEnvPtr = nullptr; vsEnvBytes = 0u;
                             psEnvPtr = nullptr; psEnvBytes = 0u;
-                            memoVsValid = memoPsValid = false;  // P5: bytes replaced; any memo snapshot is void
+                            memoVsValid = memoPsValid = false;
                             const char *vsSrc = "absent";
                             (void)ResolveStageCode(dc.vsProgram, vsCode, vsSrc);
-                            // TEMP-REPLAY: keep a copy while the raw microcode is resident.
+
                             {
                                 static const bool s_on = [] {
                                     const char* e = std::getenv("MCLA_TEMP_DUMP_VSALL");
@@ -8039,7 +7053,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                 psEnvPtr = psEnv.data();
                                 psEnvBytes = psEnv.size();
                             } else {
-                                vsEnv.clear();  // makes the refusal below fire, as before
+                                vsEnv.clear();
                                 vsEnvPtr = nullptr;
                                 vsEnvBytes = 0u;
                             }
@@ -8084,13 +7098,12 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         };
                         pipeTrStage = "vs";
                         STALL_STAGE("translate-vs");
-                        // Shader translation cache (thread-safe shared_mutex + shared_ptr for MT Stage 1).
+
                         static std::shared_mutex s_vsCacheMtx;
                         static std::unordered_map<uint64_t, std::shared_ptr<const mcla::renderer::TranslatedShader>> s_vsCache;
                         static std::atomic<uint32_t> s_vsCacheGen{0};
                         static std::atomic<uint32_t> s_vsModCacheGen{0};
-                        // P5: reuse the hash cached with the envelope bytes when the
-                        // (program, generation) key still matches; otherwise recompute.
+
                         uint64_t vsCacheKey;
                         if (s_envMemoOn && memoVsValid && envMemoCurPtr &&
                             memoProgPtr == envMemoCurPtr && memoGen == s_vpCacheGen) {
@@ -8104,18 +7117,18 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         vsCacheKey *= 0x100000001b3ULL;
                         vsCacheKey ^= (applyClipDisableRescaleForDraw ? 1ULL : 0ULL);
                         vsCacheKey *= 0x100000001b3ULL;
-                        uint32_t clipExtW = 0, clipExtH = 0;  // per-draw guest RT extent baked into the rescale
-                        // MCLA_NO_CLIPEXT=1: A/B off-switch, restores the window-extent bake (pre-MD-33).
+                        uint32_t clipExtW = 0, clipExtH = 0;
+
                         static const bool s_noClipExt = [] { const char* e = std::getenv("MCLA_NO_CLIPEXT"); return e && e[0] == '1'; }();
                         if (!s_noClipExt && applyClipDisableRescaleForDraw && dc.rtCaptured && (dc.rtSurfaceInfo & 0x3FFFu) != 0u) {
                             clipExtW = dc.rtSurfaceInfo & 0x3FFFu;
-                            const uint32_t br = (dc.rtScissorBr >> 16) & 0x7FFFu;  // same rule as ComputeGuestPassKeys
+                            const uint32_t br = (dc.rtScissorBr >> 16) & 0x7FFFu;
                             clipExtH = (br > 0u && br <= 4096u) ? br : 720u;
                             vsCacheKey ^= (uint64_t(clipExtW) << 32) | clipExtH;
                             vsCacheKey *= 0x100000001b3ULL;
                         }
                         desc.clipExtW = clipExtW; desc.clipExtH = clipExtH;
-                        static std::unordered_map<uint64_t, uint64_t> s_vsHlslHash;  // MCLA_PSO_HLSLHASH: vsCacheKey -> HashShaderBytecode(hlsl)
+                        static std::unordered_map<uint64_t, uint64_t> s_vsHlslHash;
                         static std::unordered_map<VsModKey, CachedModHlsl, VsModKeyHash> s_vsModCache;
                         struct VsL1Ent {
                             bool occupied = false;
@@ -8192,7 +7205,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         s_pipeTranslatedVs.fetch_add(1, std::memory_order_relaxed);
                         pipeVsHlsl = &vsOut.hlsl;
                         pipeVsHash = vsOut.programHash;
-                        // Force colour-write mask 0 for shadow-caster draws
+
                         if ((vsOut.programHash == 0x8864A97C3620B77AULL || vsOut.programHash == 0xC668134EB77260DEULL))
                             derived.d3d12.blend.RenderTarget[0].RenderTargetWriteMask = 0;
                         const bool vsRawVb = desc.rawVb;
@@ -8260,7 +7273,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         }
                         pipeVsPrecompiledAvail = vsOut.precompiledAvailable;
                         pipeVsPrecompiledHash = vsOut.precompiledCacheHash;
-                        // TEMP-REPLAY restore (2026-11-20): raw VS microcode + translated HLSL.
+
                         static const bool s_dumpVs = [] {
                             const char* e = std::getenv("MCLA_TEMP_DUMP_VSALL");
                             return e && e[0] == '1';
@@ -8317,8 +7330,8 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         if (!depthOnlyNoPs) {
                             const uint32_t psNumReg = ReadPsNumRegField();
                             static std::unordered_map<uint64_t, std::shared_ptr<const mcla::renderer::TranslatedShader>> s_psCache;
-                            static std::unordered_map<uint64_t, uint64_t> s_psHlslHash;  // MCLA_PSO_HLSLHASH: psCacheKey -> HashShaderBytecode(hlsl)
-                            // P5: same memo as VS; keyed on the same (program, generation).
+                            static std::unordered_map<uint64_t, uint64_t> s_psHlslHash;
+
                             if (s_envMemoOn && memoPsValid && envMemoCurPtr &&
                                 memoProgPtr == envMemoCurPtr && memoGen == s_vpCacheGen) {
                                 psCacheKey = memoPsEnvKeyHash;
@@ -8331,10 +7344,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                             psCacheKey *= 0x100000001b3ULL;
                             psCacheKey ^= static_cast<uint64_t>(psNumReg);
                             psCacheKey *= 0x100000001b3ULL;
-                            // MD-26 rt7e3 clamp mask (RT n colour format 3 or 12, MapXenosColorFormatToDxgi) and
-                            // MD-14 param_gen (SQ_PROGRAM_CNTL bit 18 + SQ_CONTEXT_MISC bits 15:8): per-draw HLSL
-                            // variants, so they are part of the key. MCLA_NO_RT7E3_CLAMP / MCLA_NO_PARAM_GEN
-                            // (also read by the translator) leave the extras at their defaults.
+
                             mcla::renderer::ShaderTranslateExtras psExtras;
                             {
                                 static const bool s_noRt7e3 = [] { const char* e = std::getenv("MCLA_NO_RT7E3_CLAMP"); return e && e[0] == '1'; }();
@@ -8346,22 +7356,21 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                         const uint32_t fmt = (info >> 16) & 0xFu;
                                         if (fmt == 3u || fmt == 12u) {
                                             psExtras.rt7e3Mask |= 1u << i;
-                                            // color_exp_bias bits 20..25 signed (same decode as RESOLVE-EXP-BIAS rtBias); off: MCLA_NO_RT7E3_BIAS=1
+
                                             static const bool s_noBias = [] { const char* e = std::getenv("MCLA_NO_RT7E3_BIAS"); return e && e[0] == '1'; }();
                                             if (!s_noBias) psExtras.rtExpBias[i] = int32_t(info << 6) >> 26;
                                         }
                                     }
                                 }
                                 if (!s_noPgen && (dc.extraRegPresent & 2u)) {
-                                    // SQ_PROGRAM_CNTL (0x2180) is the CP register file's global value, same read as
-                                    // ReadPsNumRegField (not snapshotted per draw).
+
                                     constexpr uint32_t kIdx[1] = {0x2180u};
                                     uint32_t val[1] = {0}, pres[1] = {0};
                                     (void)mcla::gpu::CpReadGuestRegisters(kIdx, 1u, val, pres);
                                     const uint32_t pgReg = (dc.sqContextMisc >> 8) & 0xFFu;
                                     if (pres[0] && ((val[0] >> 18) & 1u) && pgReg < 16u) {
                                         psExtras.paramGenReg = static_cast<int32_t>(pgReg);
-                                        const uint32_t pt = dc.primitiveTopology;  // xenos::PrimitiveType: 1 point, 2/3/12 line
+                                        const uint32_t pt = dc.primitiveTopology;
                                         psExtras.paramGenPrim = (pt == 1u) ? 2u : (pt == 2u || pt == 3u || pt == 12u) ? 1u : 0u;
                                         static std::atomic<uint32_t> s_pgenLog{0};
                                         const uint32_t pn = s_pgenLog.fetch_add(1, std::memory_order_relaxed);
@@ -8370,13 +7379,13 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                                           pn + 1u, pgReg, psExtras.paramGenPrim, val[0], dc.sqContextMisc);
                                     }
                                 }
-                                // MD-17: fetch constants bound to a render-scaled resolve get XE_RS_<n> = scale (off: MCLA_NO_XUV_RS=1).
+
                                 psExtras.xuvRsMask = backend_.XuvRsMask(guestTextures.data(), static_cast<uint32_t>(guestTextures.size()), psExtras.xuvRsScale);
                                 psCacheKey ^= (uint64_t(psExtras.rt7e3Mask) << 40) ^ (uint64_t(psExtras.paramGenReg + 1) << 48) ^
                                               (uint64_t(psExtras.paramGenPrim) << 56);
-                                for (uint32_t i = 0; i < 4u; ++i)  // zero bias leaves the key unchanged
+                                for (uint32_t i = 0; i < 4u; ++i)
                                     if (psExtras.rtExpBias[i]) { psCacheKey *= 0x100000001b3ULL; psCacheKey ^= (uint64_t(uint8_t(psExtras.rtExpBias[i])) << 8) | i; }
-                                if (psExtras.xuvRsMask) {  // key unchanged when no slot is scaled
+                                if (psExtras.xuvRsMask) {
                                     psCacheKey *= 0x100000001b3ULL;
                                     psCacheKey ^= (uint64_t(psExtras.xuvRsMask) << 8) ^ uint64_t(psExtras.xuvRsScale);
                                 }
@@ -8451,12 +7460,12 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                 }
                             }
                             psOutP = pipePsHold.get();
-                        }  // !depthOnlyNoPs
+                        }
                         const mcla::renderer::TranslatedShader& psOut = *psOutP;
                         s_pipeTranslatedPs.fetch_add(1, std::memory_order_relaxed);
                         pipePsHlsl = &psOut.hlsl;
-                        {   // TONE-CENSUS (MCLA_TONE_CENSUS=1): first-seen (ps program, RB_COLOR_INFO[0..3]) tuples, state only.
-                            // MCLA_DUMP_PS_HASH=<hex programHash>: write that PS's translated HLSL to ps_hlsl/ once.
+                        {
+
                             static const bool s_toneCensus = [] { const char* e = std::getenv("MCLA_TONE_CENSUS"); return e && e[0] == '1'; }();
                             static const uint64_t s_dumpPsHash = [] { const char* e = std::getenv("MCLA_DUMP_PS_HASH"); return e && *e ? std::strtoull(e, nullptr, 16) : 0ULL; }();
                             if (s_toneCensus) {
@@ -8484,7 +7493,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                 }
                             }
                         }
-                        {   // Alpha test, alpha-to-mask, and MIN/MAX blend SrcAlpha premultiply.
+                        {
                             const auto& ars = dc.rasterState;
                             const bool have = (ars.presentMask >> mcla::native::CpSnapshotReg::kCpSnapColorControl) & 1u;
                             const uint32_t cc = have ? ars.regs[mcla::native::CpSnapshotReg::kCpSnapColorControl] : 0u;
@@ -8500,34 +7509,49 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                             const bool alphaToMaskOn = !s_noAlphaToMask && have && (((cc >> 4) & 1u) != 0u) &&
                                                        (derived.sampleCount <= 1u);
                             const uint32_t alphaToMaskOffsets = alphaToMaskOn ? ((cc >> 24) & 0xFFu) : 0u;
-                            const bool minMaxRgb = decodedRenderState.minMaxPremulRgb;
-                            const bool minMaxAlpha = decodedRenderState.minMaxPremulAlpha;
-                            // MCLA_ALPHA_JOIN=1 (2026-11-20): log alpha state per PS so a
-                            // foliage draw can be joined to its discard behaviour. Log-only.
+                            const uint32_t alphaToMaskGuestMsaa = alphaToMaskOn && dc.rtCaptured
+                                ? std::min((dc.rtSurfaceInfo >> 16) & 3u, 2u) : 0u;
+                            const uint32_t minMaxRgb = decodedRenderState.minMaxPremulRgbMask;
+                            const uint32_t minMaxAlpha = decodedRenderState.minMaxPremulAlphaMask;
+                            const uint32_t minRgb = decodedRenderState.minPremulRgbMask;
+                            const uint32_t minAlpha = decodedRenderState.minPremulAlphaMask;
+
                             {
                                 static const bool s_alphaJoin = [] {
                                     const char* e = std::getenv("MCLA_ALPHA_JOIN");
                                     return e && e[0] == '1';
                                 }();
                                 if (s_alphaJoin) {
-                                    // Shared cadence with FOLIAGE-BIND (draw index % 100)
-                                    // so the two logs can be joined by draw number.
+
                                     if (n <= 20u || (n % 100u) == 0u)
                                         MCLA_LOG_ERROR("ALPHA-JOIN draw={} ps={:016X} cc={:08X} func={} aref={:.6g} "
-                                                       "test={} a2m={} minmax={}{} have={}",
+                                                       "test={} a2m={} mmrgb={:X} mma={:X} minrgb={:X} mina={:X} have={}",
                                                        n, psOut.programHash, cc, func, aref,
                                                        alphaTestOn ? 1u : 0u, alphaToMaskOn ? 1u : 0u,
-                                                       minMaxRgb ? 1u : 0u, minMaxAlpha ? 1u : 0u,
+                                                       minMaxRgb, minMaxAlpha,
+                                                       minRgb, minAlpha,
                                                        have ? 1u : 0u);
+                                    const uint32_t pm = minMaxRgb | minMaxAlpha | minRgb | minAlpha;
+                                    if (pm && (psOut.psExportColorMask & ~pm)) {
+                                        static std::atomic<uint32_t> s_mrt{0};
+                                        const uint32_t m = s_mrt.fetch_add(1) + 1;
+                                        if (m <= 50u || (m % 1000u) == 0u)
+                                            MCLA_LOG_ERROR("MINMAX-MRT n={} ps={:016X} exp={:X} mmrgb={:X} mma={:X} minrgb={:X} mina={:X}",
+                                                           m, psOut.programHash, psOut.psExportColorMask,
+                                                           minMaxRgb, minMaxAlpha, minRgb, minAlpha);
+                                    }
                                 }
                             }
-                            if (!pipePsHlsl->empty() && (alphaTestOn || alphaToMaskOn || minMaxRgb || minMaxAlpha))
+                            if (!pipePsHlsl->empty() && (alphaTestOn || alphaToMaskOn || minMaxRgb || minMaxAlpha || minRgb || minAlpha))
                             {
                                 const uint32_t psFlags = (alphaTestOn ? 1u : 0u) |
                                                          (alphaToMaskOn ? 2u : 0u) |
-                                                         (minMaxRgb ? 4u : 0u) |
-                                                         (minMaxAlpha ? 8u : 0u) |
-                                                         (alphaToMaskOffsets << 8);
+                                                         ((minMaxRgb & 0xFu) << 2) |
+                                                         ((minMaxAlpha & 0xFu) << 6) |
+                                                         ((minRgb & 0xFu) << 10) |
+                                                         ((minAlpha & 0xFu) << 14) |
+                                                         (alphaToMaskOffsets << 18) |
+                                                         (alphaToMaskGuestMsaa << 26);
                                 const PsAtKey atKey{
                                     psCacheKey,
                                     alphaTestOn ? func : 7u,
@@ -8563,11 +7587,14 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                             hdr += fmt::format("#define XE_ALPHA_FUNC {}\n#define XE_ALPHA_REF {:.9g}\n", func, aref);
                                         }
                                         if (alphaToMaskOn) {
-                                            hdr += fmt::format("#define XE_ALPHA_TO_MASK 1\n#define XE_ALPHA_TO_MASK_OFFSETS {}u\n",
-                                                               alphaToMaskOffsets);
+                                            hdr += fmt::format("#define XE_ALPHA_TO_MASK 1\n#define XE_ALPHA_TO_MASK_OFFSETS {}u\n"
+                                                               "#define XE_ALPHA_TO_MASK_GUEST_MSAA {}\n",
+                                                               alphaToMaskOffsets, alphaToMaskGuestMsaa);
                                         }
-                                        if (minMaxRgb) hdr += "#define XE_MINMAX_PREMUL_RGB 1\n";
-                                        if (minMaxAlpha) hdr += "#define XE_MINMAX_PREMUL_ALPHA 1\n";
+                                        if (minMaxRgb) hdr += fmt::format("#define XE_MM_RGB_MASK {}\n", minMaxRgb);
+                                        if (minMaxAlpha) hdr += fmt::format("#define XE_MM_A_MASK {}\n", minMaxAlpha);
+                                        if (minRgb) hdr += fmt::format("#define XE_MIN_RGB_MASK {}\n", minRgb);
+                                        if (minAlpha) hdr += fmt::format("#define XE_MIN_A_MASK {}\n", minAlpha);
                                         static const bool s_hashvizA0 = [] {
                                             const char* e = std::getenv("MCLA_HASHVIZ_A0");
                                             return e && e[0] == '1';
@@ -8610,14 +7637,13 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                             }
                         }
                         pipePsHash = psOut.programHash;
-                        // TEXUSE (log-only, MCLA_TEXUSE=<hex,hex,...> guest bases): names every pass that samples the shadow
-                        // atlas / depth resolves (PS hash, slot, colour mask, blend, RT colour/depth info), once per
-                        // (ps,slot,base), cap 512. Default list = cascade atlas rows + the two 1280x720 depth resolves (s1.log).
+
                         {
                             static const std::vector<uint32_t> s_tu = [] {
                                 std::vector<uint32_t> v;
                                 const char* e = std::getenv("MCLA_TEXUSE");
                                 if (!e || !*e) return v;
+                                if (std::strcmp(e, "all") == 0) return std::vector<uint32_t>{0xFFFFFFFFu};
                                 if (e[0] == '1' && e[1] == 0) return std::vector<uint32_t>{0x1B754000u, 0x1B768000u, 0x1BA74000u, 0x1BA88000u, 0x1A144000u, 0x1B3BC000u};
                                 for (const char* p = e; *p;) {
                                     char* end = nullptr;
@@ -8633,17 +7659,26 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                 static std::unordered_set<uint64_t> s_tuSeen;
                                 for (uint32_t ti = 0; ti < dc.textureCount && ti < mcla::native::kCpMaxTextureDescriptors; ++ti) {
                                     const uint32_t b = dc.texturePoolVa[ti] & 0x1FFFFFFFu;
-                                    if (std::find(s_tu.begin(), s_tu.end(), b) == s_tu.end()) continue;
+                                    static const bool s_tuAllBases = (s_tu.size() == 1u && s_tu[0] == 0xFFFFFFFFu);
+                                    if (!s_tuAllBases && std::find(s_tu.begin(), s_tu.end(), b) == s_tu.end()) continue;
                                     const uint64_t k = pipePsHash ^ (uint64_t(b) << 8) ^ ti;
                                     std::lock_guard<std::mutex> lk(s_tuMtx);
-                                    if (s_tuSeen.size() >= 512 || !s_tuSeen.insert(k).second) continue;
+                                    static const bool s_tuAll = std::getenv("MCLA_TEXUSE_ALL") != nullptr;
+                                    if (s_tuAll) {
+                                        if (pipePsHash == 0x101533F473570A4Full) continue;
+                                        static std::atomic<uint32_t> s_tuN{0};
+                                        if (s_tuN.fetch_add(1, std::memory_order_relaxed) >= 4096u) continue;
+                                    } else if (s_tuSeen.size() >= 512 || !s_tuSeen.insert(k).second) {
+                                        continue;
+                                    }
                                     MCLA_LOG_ERROR("TEXUSE base={:08X} slot={} ps={:016X} vs={:016X} mask={:#x} blend0={:08X} "
-                                                   "colorInfo={:08X} depthInfo={:08X} rtBound={} a1={} idx={} prim={} nTex={}",
+                                                   "colorInfo={:08X} depthInfo={:08X} rtBound={} a1={} idx={} prim={} nTex={} vb={:08X} stride={} psProg={:08X} rtBase={} pitch={}",
                                                    b, ti, pipePsHash, pipeVsHash, psi.blendColorMask, psi.blendControl0,
                                                    dc.rasterState.regs[CpSnapshotReg::kCpSnapColorInfo],
                                                    dc.rasterState.regs[CpSnapshotReg::kCpSnapDepthInfo],
                                                    dc.rtBoundMask, opaqueRgbOnly ? 1 : 0, dc.numIndices,
-                                                   dc.primitiveTopology, dc.textureCount);
+                                                   dc.primitiveTopology, dc.textureCount, dc.vbBase, dc.vbStride,
+                                                   dc.psProgram.guestAddr, dc.rtColorInfo & 0x7FFu, dc.rtSurfaceInfo & 0x3FFFu);
                                 }
                             }
                         }
@@ -8659,7 +7694,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                               dc.textureCount);
                             }
                         }
-                        {   // MCLA_HASHVIZ=<k>: paint each draw flat by base-7 digit k of its PS hash.
+                        {
                             static const int s_hv = [] { const char* e = std::getenv("MCLA_HASHVIZ"); return (e && *e) ? std::atoi(e) : -1; }();
                             if (opaqueRgbOnly && !pipePsHlsl->empty()) {
                                 static std::unordered_map<uint64_t, std::shared_ptr<const std::string>> s_a1Cache;
@@ -8723,32 +7758,11 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                    "DRAW-CP-PIPE. NOT drawn on empty source.");
                             break;
                         }
-                        // The four assignments that used to live here are
-                        // GONE, hoisted to the two `fetch_add`s above. They are
-                        // not deleted, they are read at the right time.
+
                     }
 
-                    // GATE D -- the key and the PSO.
-                    //
-                    // ComputePipelineKeyForLayout, NOT ComputePipelineKey: GetOrCompile
-                    // re-hashes the layout it is handed and refuses a key whose
-                    // inputLayoutHash disagrees (pipeline_cache.cpp:2209-2213), so
-                    // folding the layout in here is what keeps the key from claiming
-                    // one declaration and handing the worker another.
-                    //
-                    // The sixth argument is the CARRIED geometry-stage capability
-                    // (pipeline_cache.h, GetOrCompile). It is false on any cache
-                    // miss, which is the point: the fallback PSO has no stage, and a
-                    // rectangle draw mapped to TRIANGLELIST against it would draw one
-                    // of the rectangle's two triangles. Reading the DEVICE's
-                    // capability instead would be true on every draw, because the
-                    // device is measured capable (0xB000/11.0, F-653), and would
-                    // therefore be the F-609 fake.
                     {
                         STALL_STAGE("derive-pso");
-                        // R5: direct-mapped 32-entry thread-local PSO memo. Valid only for a real map hit
-                        // (never the async fallback), same exact key inputs, and same PipelineCache
-                        // generation (bumped on every map_ insert/erase/clear). MCLA_NO_PSO_MEMO=1 disables.
                         static const bool s_psoMemoOn = [] { const char* e = std::getenv("MCLA_NO_PSO_MEMO"); return !(e && e[0] == '1'); }();
                         struct PsoMemo {
                             bool valid = false, carries = false, negative = false;
@@ -8765,7 +7779,7 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         psoSlotH ^= (pipeVsHlslHash * 0xBF58476D1CE4E5B9ULL) ^ (pipePsHlslHash * 0x94D049BB133111EBULL);
                         psoSlotH ^= (inputDeclHash * 0xD6E8FEB86659FD93ULL) ^ (static_cast<uint64_t>(inputLayout.size()) * 0x517CC1B727220A95ULL);
                         PsoMemo& psoSlot = s_psoMemo[((psoSlotH ^ (psoSlotH >> 32)) & 31u)];
-                        // 0 = the HLSL hash would be computed from the string; take the full path.
+
                         const bool memoOk = s_psoMemoOn && pipeVsHlslHash != 0 && pipePsHlslHash != 0;
                         bool memoHit = false;
                         if (memoOk && psoSlot.valid &&
@@ -8800,12 +7814,9 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                         }
                         s_pipePsoRequested.fetch_add(1, std::memory_order_relaxed);
 
-                        // Precompiled PSO substitution: if both VS and PS are available in the
-                        // precompiled cache, substitute the precompiled PSO and flag the draw
-                        // to bind precompiled root signature and SharedConstants.
                         static bool s_enablePrecompiledSubstitution = [] {
                             const char* env = std::getenv("MCLA_USE_PRECOMPILED_PSO");
-                            return (env != nullptr && env[0] == '1'); // default OFF until precompiled path renders"
+                            return (env != nullptr && env[0] == '1');
                         }();
                         if (s_enablePrecompiledSubstitution &&
                             pipeVsPrecompiledAvail && pipePsPrecompiledAvail) {
@@ -8851,14 +7862,26 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                                     pc.NoteMemoHit();
                                 }
                             } else {
-                                // Generation read BEFORE the lookup: a concurrent change can only make the memo stale-safe (mismatch next draw).
+
                                 const uint32_t gen0 = pc.Generation();
                                 const uint32_t failGen0 = pc.FailedGeneration();
                                 bool mapHit = false;
                                 bool negHit = false;
+                                static const long vinylPsoWaitMs = [] {
+                                    const char* value = std::getenv("MCLA_VINYL_PSO_WAIT_MS");
+                                    return value ? std::clamp(std::strtol(value, nullptr, 10), 0L, 250L) : 0L;
+                                }();
+                                const uint32_t surfacePitch = dc.rtSurfaceInfo & 0x3FFFu;
+                                const bool vinylBake = vinylPsoWaitMs > 0 && dc.rtCaptured &&
+                                    (dc.rtColorInfo & 0x7FFu) == 0u &&
+                                    (surfacePitch == 560u || surfacePitch == 1040u) &&
+                                    ((pipePsHash == 0xB8853F24557D7E96ull && pipeVsHash == 0x281FC53E9D90A4D7ull) ||
+                                     (pipePsHash == 0x9648A9F2B40BB7D2ull && pipeVsHash == 0x3263F3DEF3BB5734ull) ||
+                                     (pipePsHash == 0x101533F473570A4Full && pipeVsHash == 0x5CFA054D2FD125F8ull));
                                 pipePso = pc.GetOrCompile(
                                     key, *pipeVsHlsl, *pipePsHlsl, inputLayout,
-                                    "render_thread.cpp:F-716", &pipeHasGeomStage, true, &mapHit, &negHit);
+                                    "render_thread.cpp:F-716", &pipeHasGeomStage, true, &mapHit, &negHit,
+                                    vinylBake ? vinylPsoWaitMs : 0L);
                                 if (mapHit && pipePso) capturePsoRtvMetadata(key.state);
                                 if (memoOk && mapHit && pipePso) {
                                     psoSlot.valid = true;
@@ -8912,137 +7935,13 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
                 }
             }
 
-            // F-648: desc.topology, ASSIGNED. F-637 added the field to
-            // DynamicMeshDesc (src/d3d12_backend.h:101) and F-650 added the
-            // backend's UNDEFINED refusal that named this file as the cause
-            // (src/d3d12_backend.cpp:2596-2619, citing render_thread.cpp:1253),
-            // but nothing here ever assigned it: the `desc = {}` zero-initialises
-            // it, and a D3D_PRIMITIVE_TOPOLOGY of 0 is UNDEFINED. So every
-            // captured draw reached the backend as "the producer never set a
-            // topology" and the guest's real prim_type was discarded - exactly
-            // what this call fixes.
-            //
-            // MapXenosPrimType is the architected map, written out per code
-            // against xenos::PrimitiveType (xenos.h:44-59) rather than as an
-            // offset into an array (src/d3d12_backend.cpp:265-319). It refuses
-            // every prim_type D3D12 has no equivalent for and counts each one
-            // per prim_type, so calling it is what MAKES the refusal counter
-            // able to see the guest's primitive type at all.
-            //
-            // F-716: the THIRD ARGUMENT IS THE CARRIED GEOMETRY-STAGE FACT, and
-            // this call is the only reason it exists. `pipeHasGeomStage` came out
-            // of GetOrCompile (pipeline_cache.h), which can only set it on a cache
-            // hit whose key named the expansion stage -- so it means "the PSO this
-            // draw is about to use HAS the stage bound". Passing
-            // `GeometryStageSupported()` here instead would be true on every
-            // draw, because the device IS capable (0xB000/11.0, F-653), and would
-            // map every rectangle list to TRIANGLELIST including the ones about to
-            // be drawn against the GS-less cache fallback: half a quad per
-            // rectangle with nothing in the log saying so. That is the F-609 fake
-            // this call is built to make impossible, and it is why the flag is
-            // CARRIED per-draw rather than read from a device-wide property.
             desc.xenosPrimType = dc.primitiveTopology;
-            // Expanded rect lists / quad lists map as the triangle list they now are.
+
             if (!D3D12Backend::MapXenosPrimType(
                 (rectCpuExpanded || quadCpuExpanded) ? 0x04u : dc.primitiveTopology,
                                                  desc.topology,
                                                  pipeHasGeomStage)) {
-                // F-648: 0x08 kRectangleList is the case that matters here, so it
-                // gets its own counter instead of hiding in the fallthrough.
-                //
-                // THE DECISION IS A REFUSAL, not an expansion, and F-652 re-
-                // examined all three prerequisites this comment used to list as
-                // undecoded. Two are DECODED and one is still BLOCKING. Recording
-                // that here rather than in a session note, because "we tried" is
-                // not evidence and the next stream must not re-derive it.
-                //
-                // (a) PIXEL-CENTRE CONVENTION - DECODED: there is no host-side
-                //     pixel-centre offset in the expansion AT ALL. The complete
-                //     rectangle rule is the D3D12 geometry-shader fallback,
-                //     .research/xenia/src/xenia/gpu/d3d12/pipeline_cache.cc:2550-
-                //     2694, and every arithmetic term in it (:2579-2595 edge
-                //     squares, :2669-2674 the fourth corner) is a plain float
-                //     add of vertex positions with no 0.5 and no PA_SU_VTX_CNTL
-                //     term. `grep half_pixel` over primitive_processor.cc and the
-                //     rectangle-list paths in both pipeline caches returns hits
-                //     only in the EDRAM-resolve code (draw_util.cc:344, :842-849,
-                //     :1098-1103, the resolve.xesli shaders), which is a
-                //     different feature. The half-pixel offset the old comment
-                //     cited is xenos.h:934-939 describing what the GUEST's OWN
-                //     vertex shader applies ("with the half-pixel offset ...
-                //     pre-applied to the vertices"), not something the emulator
-                //     adds. So this prerequisite is settled and it is settled
-                //     AGAINST adding an offset.
-                //
-                // (b) VERTEX-FETCH ENDIANNESS - DECODED, CARRIED AND NOW
-                //     APPLIED. The slot's `endian` is `xe_gpu_vertex_fetch_t`'s
-                //     2-bit field (xenos.h:1122), read by this file's own working
-                //     decode at src/gpu_cp.cpp:1705 (and :1735, the by-index
-                //     reader). 2026-10-04: this cited :1056, which is inside
-                //     CpRegPoke and carries no `s.endian =`; re-measured, the two
-                //     lines above are the only ones. The index-side byte-order
-                //     model is the same shape (render_thread.cpp
-                //     XenosIndexElement / TranscodeXenosIndices, :363-398), and
-                //     the vertex side now matches it: F-751 added
-                //     CpVertexElement::endianness to src/render_queue.h and the
-                //     DRAW_CAPTURED path now applies xenos::GpuSwap to every
-                //     dword of the stream it reads.
-                //
-                //     THE "IT IS MOOT" SENTENCE THAT STOOD HERE WAS WRONG, AND
-                //     IT WAS WRONG IN A MEASURABLE WAY. It read "It is moot for
-                //     the corner rule anyway, for the reason in (c): the
-                //     positions are not vertex-buffer bytes." The second clause
-                //     is false: the positions ARE vertex-buffer bytes on this
-                //     path. The backend's own probe reads the float lanes
-                //     straight out of the stream this file hands it -
-                //     `memcpy(&f, vp + l * 4u, 4)` at src/d3d12_backend.cpp:2975,
-                //     over `desc.vertexBytes`, which is the very buffer
-                //     `ReadBytes` filled above - and MEASURED in build/w708.log
-                //     it printed v0lane0Bits=0x000000BF,0x000000BF where the
-                //     architected reading is 0xBF000000 = -0.5. So (c)'s own
-                //     premise is what (b) was reasoning from, and (c) is about
-                //     WHICH LANE is position and whether it is PRE- or POST- the
-                //     vertex shader - a different question from what byte order
-                //     the lanes arrive in. Leaving (b) unresolved did not make
-                //     it moot; it left a real transform unmade on the path that
-                //     reaches the rasterizer.
-                //
-                // (c) WHICH ELEMENT IS POSITION - STILL BLOCKING, and it is not
-                //     a gap in the vertex fetch. The reference computes the
-                //     fourth corner from the POST-VERTEX-SHADER position:
-                //     d3d12/pipeline_cache.cc:2579-2582 reads
-                //     `V2D(2, input_register_position, ...)` and :2636-2637
-                //     emits `O(output_register_position)` from
-                //     `V2D(input_vertex_index, input_register_position)` - i.e.
-                //     a GEOMETRY-SHADER input, the guest VS's own output. The
-                //     longest-edge test (:2597-2622) is on those transformed
-                //     values too, precisely so the expansion stays correct under
-                //     an arbitrary VS transform (the same concern the triangle-
-                //     fan comment at primitive_processor.h:536-543 raises).
-                //     Producing them on the CPU means EXECUTING the guest vertex
-                //     shader, and this is a static recompiler - there is no
-                //     interpreter, and the alternative (folding the rule into the
-                //     translated shader) is src/renderer/**, which another stream
-                //     owns and is mid-edit.
-                //     The reference agrees this is unimplemented: its own SPIR-V
-                //     translator carries the TODO at
-                //     spirv_shader_translator.cc:1322-1323 ("For
-                //     HostVertexShaderType::kRectangeListAsTriangleStrip, start
-                //     the vertex loop, and load the index there"), and
-                //     dxbc_shader_translator.cc:630-634 takes the whole type to
-                //     assert_unhandled_case. Only the D3D12 GS fallback above
-                //     implements it.
-                //
-                // So it is refused by name, with the blocker named, rather than
-                // half-implemented: a CPU expansion that computed v1+v2-v0 over
-                // UNTRANSFORMED vertex bytes would produce parallelograms for
-                // every rectangle whose VS moves a corner, which is sheared
-                // quads - strictly worse than the blank below. WHAT THE GAME
-                // EXPERIENCES: these draws produce NO pixels, where before they
-                // produced half of every quad with nothing in the log saying so.
-                // prim-rect-list= on DRAW-CP-CENSUS and rectList(expanded=0
-                // refused=N) on PC-DERIVE are both non-zero, so the gate is
-                // visible and countable rather than inferred.
+
                 if (dc.primitiveTopology == 0x08u) {
                     refuse("prim-rect-list", s_cpRefusePrimRect,
                            "- xenos::PrimitiveType::kRectangleList (xenos.h:53): 3 "
@@ -9060,68 +7959,6 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
             }
             s_cpTopologyAssigned.fetch_add(1, std::memory_order_relaxed);
 
-            // B4 (T41.4b), same fix as DRAW_INDEXED: DrawDynamicMesh already
-            // closes, executes, presents and advances the frame index
-            // (src/d3d12_backend.cpp:1487-1504). The ClearAndPresent() that
-            // used to follow was a SECOND present of the same frame whose first
-            // act is ClearRenderTargetView — it erased the draw that had just
-            // rendered. One present per drawn frame, owned by the draw path.
-            // 2026-10-02: WHAT THIS DRAW ACTUALLY DID, as a row of its own.
-            //
-            // HISTORY OF THE SENTENCE BELOW, because it described the defect
-            // rather than the fix and would now be false: "`DRAW-CP-DRAWN`
-            // counts commands that REACHED this site. It does not count draws,
-            // and the difference is the whole measurement problem." That was
-            // TRUE of the tree this file was last compiled against and is NO
-            // LONGER TRUE of it. `DRAW-CP-DRAWN` is now gated on the draw call
-            // actually being recorded (the backend's own m_stats.drawsIssued
-            // advancing across the call), and the commands-that-reached-the-
-            // site count it used to carry has moved to its own row,
-            // DRAW-CP-DRAWN-SKIPPED, on its own counter. The measurement
-            // problem this paragraph was written about is the one the next
-            // paragraph's evidence is for, and it is kept below as the record
-            // of what was wrong.
-            //
-            // MEASURED on build/w696.log (sha256 3D21DE0E..7F1893,
-            // 55,669 lines), which carries `DRAW-CP-DRAWN #1` at 03:30:04.948 and
-            // `#2` at 03:30:04.961, and also carries:
-            //   - `FRAME-OWNER owner=draw` ZERO times, so
-            //     PresentOwnedFrame(FrameOwner::Draw) never ran;
-            //   - `D3D12Backend: draw #N issued through a cache-produced PSO` ZERO
-            //     times, so the body of DrawDynamicMeshWithPipeline never reached
-            //     SetPipelineState;
-            //   - the BACKEND's `CONST-BANK #n` ZERO times (the two
-            //     CONST-BANK rows in that log are `CONST-BANK-PRODUCE`, the
-            //     producer side -- a different marker, and matching its prefix
-            //     would have been a false positive);
-            //   - `DRAW-CP-PIPE` ZERO times. NOTE: the parenthetical claim that
-            //     used to sit here -- "pipeStop reaches `drawn` and pipeRow() is
-            //     called for it at the end of this case" -- was FALSE and is
-            //     retracted. `pipeStop` is set to "drawn" only inside the
-            //     `else if (pipePso)` arm, which is reached only when
-            //     `beganFrame` is true, and the call at the end of this case is
-            //     `if (std::strcmp(pipeStop, "drawn") == 0) pipeRow();`. So a
-            //     BeginFrame refusal sets pipeStop to "begin-frame-false",
-            //     pipeRow() is NOT called, and DRAW-CP-PIPE=0 is the CORRECT
-            //     and EXPECTED consequence of a closed gate -- it is not
-            //     independent evidence of a second fault.
-            // Two readings of the rest are consistent with every line above, and
-            // they are different faults: BeginFrame() returning false is a
-            // completely different problem from a refusal inside the draw body.
-            // As of 2026-10-02 this is no longer a choice between them on the
-            // evidence: the backend names all five of its own exits
-            // (D3D12-BEGINFRAME-REFUSE, one row per gate) and names every
-            // abandoned frame (D3D12-FRAME-ABANDONED), so the next soak says
-            // which one fired instead of leaving the two to be told apart by
-            // absence. This row reports the outcome plus the draw's own return
-            // value, which the call below used to DISCARD -- a draw that
-            // returned false and a draw that rendered were the same two lines.
-            // 2026-10-02: hoisted out of the block below so that DRAW-CP-DRAWN,
-            // which sits ~80 lines further down and outside that block, can gate
-            // on the same fact instead of on a second, weaker guess. Declared
-            // here and assigned inside; both are single-threaded with respect to
-            // the backend (this is the render thread, the only consumer).
-            // ---- Stage 1 hand-off (serial path): publish locals into prep/meta ----
             meta.vertexCount = vertexCount;
             meta.tcCount = tc.count;
             meta.tcMaxIndex = tc.maxIndex;
@@ -9146,18 +7983,25 @@ void RenderThread::PrepareDrawStage1(const RenderCommand& cmd,
             desc.psoRtvFormat = pipeColorFormatDxgi;
             desc.psoPath = 2;
             desc.psProgramHash = pipePsHash;
+                {
+                    static const bool s_vt = std::getenv("MCLA_TEMP_VINYL_TRACE") != nullptr;
+                    static std::atomic<uint32_t> s_vtc{0};
+                    if (s_vt && desc.psProgramHash == 0x9648A9F2B40BB7D2ull && s_vtc.fetch_add(1) < 6)
+                        MCLA_LOG_ERROR("VINYL-RASTER su={:08X} vte={:08X} clip={:08X} ys={:.3f} yo={:.3f} xs={:.3f} xo={:.3f} yflip={}",
+                                       dc.rasterState.regs[CpSnapshotReg::kCpSnapPaSuScModeCntl], dc.rasterState.regs[CpSnapshotReg::kCpSnapPaClVteCntl], dc.rasterState.regs[CpSnapshotReg::kCpSnapPaClipCntl], vpYs, vpYo, vpXs, vpXo, vpYFlipped ? 1 : 0);
+                }
             desc.vsProgramHash = pipeVsHash;
             desc.guestBlendControl0 = dc.rasterState.regs[CpSnapshotReg::kCpSnapBlendControl0];
             desc.guestColorMask = dc.rasterState.regs[CpSnapshotReg::kCpSnapColorMask];
             desc.guestDepthControl = dc.rasterState.regs[CpSnapshotReg::kCpSnapDepthControl];
-            if (D3D12Backend::F9Active() && pipePsHlsl) D3D12Backend::F9NotePsHlsl(pipePsHash, *pipePsHlsl);
+            if (D3D12Backend::F9Active() && pipePsHlsl)
+                desc.f9PsSource = D3D12Backend::F9NotePsHlsl(pipePsHash, *pipePsHlsl);
             prep.pipePso = pipePso;
             prep.pso = pipePso.Get();
             prep.FinalizeDescPointers();
             prep.valid = true;
     } while (false);
 }
-
 
 void RenderThread::FinalizeDrawAccounting(const RenderCommand& cmd,
                                           const D3D12Backend::PreparedDraw& prep,
@@ -9176,12 +8020,6 @@ void RenderThread::FinalizeDrawAccounting(const RenderCommand& cmd,
     auto& guestMem = mcla::kernel::GuestMemoryHeap::Instance();
     (void)drew; (void)vertexCount; (void)pipeVsHash; (void)pipePsHash; (void)guestMem; (void)desc;
 
-    // TEMP-SKYDRAW (2026-11-20). The deleted pre-cleanup draw replay was needed to
-    // name the draws that render the floating fragments above the title-screen
-    // horizon. This compact version projects a capped subset of each drawn draw's
-    // vertices with the c8..c11 matrix (the same convention as the old
-    // TEMP-DRAWINFO-CLIP) and logs draws whose geometry reaches the upper screen.
-    // Gated: MCLA_TEMP_SKYDRAW=1. Unset = no guest reads, no logs.
     static const bool s_skyDraw = [] {
         const char* e = std::getenv("MCLA_TEMP_SKYDRAW");
         return e && e[0] == '1';
@@ -9213,7 +8051,7 @@ void RenderThread::FinalizeDrawAccounting(const RenderCommand& cmd,
         std::vector<uint8_t> vbBuf(size_t(nv) * stride);
         if (guestMem.ReadBytes(dc.vbBase, vbBuf.data(), vbBuf.size())) {
             auto pos = [&](uint32_t v, float p[3]) -> bool {
-                if (v >= nv) return false;  // IB index outside the captured VB — never dereference
+                if (v >= nv) return false;
                 const uint8_t* q = vbBuf.data() + size_t(v) * stride;
                 for (int c = 0; c < 3; ++c) p[c] = beF(q + size_t(c) * 4u);
                 return true;
@@ -9223,15 +8061,13 @@ void RenderThread::FinalizeDrawAccounting(const RenderCommand& cmd,
                 ibBuf.resize(dc.ibSize);
                 if (!guestMem.ReadBytes(dc.ibBase, ibBuf.data(), ibBuf.size())) ibBuf.clear();
             }
-            // TEMP-REPLAY (2026-11-20): per-draw VB/IB/cb dumps for tools/xvs_replay.py.
+
             static const bool s_dumpAll = [] {
                 const char* e = std::getenv("MCLA_TEMP_DUMP_ALLDRAWS");
                 return e && e[0] == '1';
             }();
             static std::unordered_map<uint64_t, uint32_t> s_dumpedPerVs;
-            // MCLA_TEMP_DUMP_CAP=N (2026-11-20): per-VS dump cap. Default 8
-            // preserves prior behaviour; a high cap is needed to sample the
-            // thousands of foliage draws that share a handful of VS hashes.
+
             static const uint32_t s_dumpCap = [] {
                 const char* e = std::getenv("MCLA_TEMP_DUMP_CAP");
                 const unsigned long v = e ? std::strtoul(e, nullptr, 10) : 0;
@@ -9247,7 +8083,7 @@ void RenderThread::FinalizeDrawAccounting(const RenderCommand& cmd,
                         std::fwrite(p, 1, len, f); std::fclose(f);
                     }
                 };
-                // xvs_replay reads VB as host-order ('<'); guest floats are BE, so swap words.
+
                 std::vector<uint8_t> hostVb(vbBuf.size());
                 for (size_t i = 0; i + 3u < vbBuf.size(); i += 4u) {
                     hostVb[i] = vbBuf[i + 3]; hostVb[i + 1] = vbBuf[i + 2];
@@ -9262,8 +8098,7 @@ void RenderThread::FinalizeDrawAccounting(const RenderCommand& cmd,
                     n, dc.primitiveTopology, dc.numIndices, dc.ibFmt, dc.ibSwap, dc.idxOffset,
                     dc.vbStride, dc.vbSize, dc.frameId, (unsigned long long)pipePsHash);
                 wr("txt", txt, size_t(std::max(tn, 0)));
-                // TEMP-TEXBIND: join draw -> PS hash -> guest texture base/fmt so the
-                // exact texture of a screen-region defect can be identified.
+
                 {
                     std::string tex;
                     for (uint32_t gi = 0; gi < desc.guestTextureCount && desc.guestTextures; ++gi) {
@@ -9313,8 +8148,7 @@ void RenderThread::FinalizeDrawAccounting(const RenderCommand& cmd,
                 }
             }
             if (tested) {
-                // Positive control: prove this path runs and show the ny distribution,
-                // even when nothing exceeds the sky threshold (rule 19).
+
                 static std::atomic<uint32_t> s_skyTested{0};
                 const uint32_t q = s_skyTested.fetch_add(1) + 1u;
                 if (q <= 8u || (q % 2000u) == 0u)
@@ -9345,7 +8179,7 @@ void RenderThread::FinalizeDrawAccounting(const RenderCommand& cmd,
         }
                 const uint32_t in = s_cpIssuedLogged.fetch_add(
                                         1, std::memory_order_relaxed) + 1u;
-                if (in <= 8u || (in % 20000u) == 0u) {  // MD-32: was 200
+                if (in <= 8u || (in % 20000u) == 0u) {
                     MCLA_LOG_WARN(
                         "DRAW-CP-ISSUED #{} draw={} beginFrame={} drawCall={} "
                         "returned={} pso={} | colorFormatCode={} "
@@ -9359,27 +8193,9 @@ void RenderThread::FinalizeDrawAccounting(const RenderCommand& cmd,
                         prep.pso ? 1u : 0u, pipeColorFormatCode,
                         pipeColorFormatDxgi, pipeRsPresent);
                 }
-                // 2026-10-02: THE COMPARISON, IN ONE ROW. P5 could not be
-                // satisfied by D3D12-RTV-FORMAT alone and the reason is
-                // structural, not an oversight: a D3D12 pipeline state does not
-                // report its own RTVFormats[] -- there is no reflection getter
-                // for it -- so the PSO side is knowable ONLY here, where the
-                // guest's colour_format was mapped, and the bound side is
-                // knowable ONLY in the backend, which read it off the bound
-                // resource's D3D12_RESOURCE_DESC. Two rows in two translation
-                // units, never adjacent. This row is that comparison, and it is
-                // NEW: it appends to nothing and renames nothing, because
-                // DRAW-CP-ISSUED's format is one of the 244 tracked and
-                // changing it is forbidden.
-                //
-                // `bound=0` means the backend has not bound a render target yet,
-                // which on a closed gate is the expected reading and not a
-                // format: the bind site is downstream of BeginFrame(). `agree`
-                // is therefore only claimed when BOTH numbers are real, and a
-                // disagreement is printed as a disagreement rather than left for
-                // a reader to subtract two numbers from two different rows.
+
                 const uint32_t boundRtvDxgi = backend_.BoundRtvFormat();
-                if (in <= 8u || (in % 20000u) == 0u) {  // MD-32: was 200
+                if (in <= 8u || (in % 20000u) == 0u) {
                     MCLA_LOG_WARN(
                         "CP-COLORFMT-VSRTV #{} draw={} psoRtvDxgi={} boundRtvDxgi={} "
                         "agree={} boundSet={} colorFormatCode={} | psoRtvDxgi is "
@@ -9396,129 +8212,21 @@ void RenderThread::FinalizeDrawAccounting(const RenderCommand& cmd,
                         (boundRtvDxgi != 0) ? 1u : 0u, pipeColorFormatCode);
                 }
             }
-            // ------------------------------------------------------------------
-            // HISTORY OF THE BLOCK THAT JUST MOVED ABOVE, kept whole because two
-            // of its claims were wrong and cost a previous stream a re-do of
-            // F-653. It is COMMENT ONLY: the `if (backend_.BeginFrame())` that
-            // wrapped it is gone, because the call it guarded now happens once,
-            // above, with its result kept. Nothing below this line executes.
-            //
-            // THE OLD SHAPE was
-            //     if (backend_.BeginFrame()) {
-            //         if (pipePso) { backend_.DrawDynamicMeshWithPipeline(desc,
-            //                                            pipePso.Get());
-            //                        pipeStop = "drawn"; }
-            //         else { pipeStop = "no-pso-at-draw"; LogPipeRow(dc, prep, meta, pipeStop); }
-            //     }
-            //     const uint32_t dn = s_cpDrawn.fetch_add(1) + 1;
-            // i.e. `DRAW-CP-DRAWN` was incremented and logged whether or not the
-            // body ran. That is the defect measured in build/w696.log: the row
-            // reads as a closed draw chain and no row anywhere says a draw call
-            // was made.
-            //
-            // THE HISTORY, because the previous version of this comment was
-                // wrong and would have misled the next agent into re-doing F-653.
-                // It claimed that `DrawDynamicMesh` hard-passed the test PSO, that
-                // the hard pass was the `m_testPipeline.Get()` argument, and that
-                // the second fallback at d3d12_backend.cpp:2801 still had to be
-                // deleted. All three were already false in the tree this file was
-                // last compiled against: F-653 rewrote that entry point so it
-                // REFUSES instead of forwarding (d3d12_backend.cpp:2622-2634) and
-                // deleted the `pipeline ? pipeline : m_testPipeline.Get()` line
-                // (it survives only as history at d3d12_backend.cpp:2920-2922;
-                // :2801 is now `if (desc.indexed && !desc.cachedIndexGpu)`). The
-                // 28-byte stride gate this comment cited at :2554-2557 also moved
-                // to :2674-2698, where it fires only for a test PSO the caller
-                // passed deliberately.
-                //
-                // So the backend is no longer what protects this line - the gate
-                // is. `no-translated-pso` above ends the draw with a `break`, and
-                // that is the only thing standing between a derived rasteriser
-                // with no PSO and a draw call. It was measured, not assumed: in
-                // build/w682.log that gate did NOT break, fell through to the
-                // primitive mapper, and on any prim_type other than 0x08 it would
-                // have carried on to this call.
-                //
-                // F-716: WHAT IS STILL MISSING IS NOT IN THIS FILE, AND IT IS NOW
-                // NAMED BY A MEASUREMENT INSTEAD OF A HOPE. The old text here said
-                // "wiring this call site to DrawDynamicMeshWithPipeline(desc,
-                // realPso.Get()) needs translated HLSL plus an input layout from
-                // the guest's own program, which is src/renderer/** - owned
-                // elsewhere". That was half right and half wrong: the HLSL needs no
-                // ownership change at all (TranslateShaderPinned is already in the
-                // tree and is called from the chain above), and the input layout is
-                // NOT an src/renderer/** problem. It is that an EMBEDDED program
-                // carries no vertex-element table -- the reference does not keep
-                // one either, taking vertex elements from the vertex-FETCH hardware
-                // and the interpolant set from SQ_INTERPOLATOR_CNTL
-                // (d3d12/pipeline_cache.cc:882, :915) -- so with
-                // `vertexElements` empty every semantic ReferencedVertexInputs can
-                // return is its own POSITION fallback (shader_translator.cpp:68-78).
-                // The blockers are therefore two CAPTURES, in files this stream
-                // does not own: the vfetch `dst_reg` (which would give the element
-                // address to match, and gpu_cp.cpp:1352 states its omission as
-                // deliberate) and the vf->DXGI table for elements past the first
-                // (inline in gpu_cp.cpp as F-632, not exported). Neither is in the
-                // renderer, and neither is a translation problem.
-                //
-            // The call is the WithPipeline overload, on the PSO the chain
-            // above actually obtained. The no-pipeline `DrawDynamicMesh` is
-            // NEVER called from here again: it refuses by design (F-653,
-            // d3d12_backend.cpp:2622-2634), and leaving it as the tail would
-            // make this a counted absence rather than a drawn frame.
-            //
-            // END OF HISTORY. The live call is the block above this comment.
-            // ------------------------------------------------------------------
-            // 2026-10-02: THIS MARKER WAS A LIE AND NO LONGER IS.
-            //
-            // `s_cpDrawn` was incremented UNCONDITIONALLY here, outside the
-            // BeginFrame gate, so it counted commands that REACHED this site
-            // rather than draws that happened. MEASURED on build/w698.log: two
-            // DRAW-CP-DRAWN rows and zero PC-PSO-BOUND, zero
-            // D3D12-DRAW-RETURN, zero `D3D12Backend: draw #N issued through a
-            // cache-produced PSO` and zero `FRAME-OWNER owner=draw` -- i.e. two
-            // rows reading as a closed draw chain for two frames in which no
-            // draw call was recorded. The same counter is what
-            // DRAW-CP-CENSUS prints as `drawn=`, so that field was lying too,
-            // with the same mechanism and the same fix.
-            //
-            // WHY THIS AND NOT A RENAME. Two options were available: move the
-            // increment inside the gate, or rename/retarget the row. Renaming
-            // is not available -- `DRAW-CP-DRAWN` is one of the 244 markers
-            // tools/soak_census.py tracks, and its format literal
-            // ("DRAW-CP-DRAWN #{} prim={} ...") may not be changed, and the
-            // marker name IS part of that literal. So the row keeps its name and
-            // its format and becomes TRUE instead: the gate is
-            // `cpIssuedDrawCall`, which is the backend's own
-            // m_stats.drawsIssued having advanced across the draw call, i.e. the
-            // draw call was recorded into the command list. A weaker gate
-            // (`beganFrame`) was rejected for the same reason the old
-            // unconditional increment was: it would still report "drawn" for a
-            // frame whose body refused at D3D12-DRAW-RETURN before
-            // DrawInstanced.
-            //
-            // NOTHING BECOMES ABSENT. The count this used to carry -- commands
-            // that reached this site and did NOT become a draw call -- is now
-            // its own row, DRAW-CP-DRAWN-SKIPPED below, on its own counter, so
-            // "the draw was refused" and "the draw was never attempted" stay
-            // two different numbers and neither is lost.
+
             if (cpIssuedDrawCall) {
                 s_1sDrawn[primSlot].fetch_add(1, std::memory_order_relaxed);
-                {   // TEMP-CHARPS: the character shader (docs/INV_CHARACTER.md): tex0 * (saturate(N.L)*c39 + c26). Default off.
+                {
                 }
 
                 const uint32_t dn =
                     s_cpDrawn.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (dn <= 8 || (dn % 20000) == 0) {  // MD-32: was 200
+                if (dn <= 8 || (dn % 20000) == 0) {
                     MCLA_LOG_DEBUG("TEMP-DRAW-DRAWN #{} prim={} topo={} vertices={} "
                                    "indexed={} stride={}",
                                    dn, dc.primitiveTopology,
                                    static_cast<uint32_t>(desc.topology), vertexCount,
                                    indexed ? 1u : 0u, dc.vbStride);
-                    // F-633: meta.tcCount / meta.tcMaxIndex are the static transcode
-                    // buffer's previous contents on a non-indexed draw - nothing
-                    // wrote them - so they are reported as the guest's own
-                    // numbers instead of a stale value from an earlier kDMA draw.
+
                     MCLA_LOG_INFO("DRAW-CP-DRAWN #{} prim={} topo={} vertices={} "
                                   "indexed={} indices={} maxIndex={} fmt=vf{}:dxgi{}:{}B "
                                   "stride={} descs={}/{}",
@@ -9536,13 +8244,7 @@ void RenderThread::FinalizeDrawAccounting(const RenderCommand& cmd,
                 if (sn <= 8 || (sn % 200) == 0) {
                     MCLA_LOG_DEBUG("TEMP-DRAW-SKIPPED #{} pipeStop={}", sn, pipeStop);
                 }
-                // The new row. `pipeStop` is the reason, taken from the same
-                // string DRAW-CP-PIPE prints, so the two can be read together
-                // without a lookup table. begin-frame-false means the gate never
-                // opened -- the backend's D3D12-BEGINFRAME-REFUSE row names
-                // which of its five exits -- and draw-refused means the gate
-                // opened and the draw body refused, which
-                // D3D12-DRAW-RETURN names.
+
                 const uint32_t sk =
                     s_cpDrawnSkipped.fetch_add(1, std::memory_order_relaxed) + 1;
                 if (sk <= 8 || (sk % 200) == 0) {
@@ -9562,38 +8264,25 @@ void RenderThread::FinalizeDrawAccounting(const RenderCommand& cmd,
                 }
             }
             if (std::strcmp(pipeStop, "drawn") == 0) LogPipeRow(dc, prep, meta, pipeStop);
-            // ------------------------------------------------------------------
-            // F-725: THE POST-DRAW PIXEL SAMPLE. This is where a framebuffer
-            // sample belongs, and it is not inside RenderCommand::PRESENT.
-            //
-            // MEASURED on build/w699.log: both `PRESENT-FB sample` rows are
-            // timestamped 05:28:28.187 and .188, the two `DRAW-CP-DRAWN` rows
-            // are .209 and .221. Every sample in that log predates every draw,
-            // by 21 ms and 33 ms. It is not a sampling accident: PRESENT-FB is
-            // emitted from inside `case RenderCommand::PRESENT` and only when
-            // blitVA != 0, and it reads the GUEST's linear surface
-            // (va=B96EF2C0) -- a buffer the host's draw never writes. So the
-            // sample is in the wrong place in the pipeline (a present, not a
-            // draw) AND on the wrong surface (guest memory, not the back
-            // buffer), and both had to change before the measurement could mean
-            // anything. PRESENT-FB is left exactly where it is: it measures the
-            // guest's own framebuffer, which is a different and still-useful
-            // fact, and moving it would change the format of a tracked marker.
-            //
-            // What this row adds is a sample of the surface the draw actually
-            // wrote, timed AFTER the DRAW-CP-DRAWN row above. The values come
-            // from the backend's own readback (D3D12-DRAW-PIXEL), which copies
-            // the back buffer into a D3D12_HEAP_TYPE_READBACK heap buffer and
-            // Maps it -- a READBACK heap resource is mappable by definition,
-            // which is the one property every other heap type refuses.
-            //
-            // NEW ROW NAME. `DRAW-CP-PIXEL` occurs 0 times in this file's MCLA_LOG
-            // literals and 0 times in build/w699.log, so nothing is appended to
-            // and nothing is renamed. The gate is the backend's own
-            // RenderThreadPixelsValid(), which is false until a readback has
-            // completed: a caller that reaches here before the first readback
-            // prints nothing rather than a default-initialised zero.
+
             if (backend_.RenderThreadPixelsValid()) {
+                const uint64_t blackNb = backend_.RenderThreadNonBlackPixels();
+                const uint64_t blackTot = backend_.RenderPixelCensusTotal();
+                if (backend_.PresentedFrames() > 2000u && blackTot >= 100000u &&
+                    blackNb * 100ull < blackTot * 25ull) {
+                    static std::atomic<bool> s_f9Armed{false};
+                    if (!s_f9Armed.exchange(true))
+                        backend_.F9RequestCapture(0.5f, 0.5f);
+                    static std::atomic<uint32_t> s_blackDraw{0};
+                    const uint32_t bd = s_blackDraw.fetch_add(1, std::memory_order_relaxed) + 1u;
+                    if (bd <= 80u)
+                        MCLA_LOG_WARN("P0-BLACK-DRAW #{} draw={} seq={} prim={} topo={} idx={} count={} verts={} vb={:08X}+{}B stride={} vs={:08X} ps={:08X} rtBase={} pitch={} nonBlack={}/{} present={}",
+                                      bd, n, dc.cpSeq, dc.primitiveTopology, static_cast<uint32_t>(desc.topology),
+                                      indexed ? 1u : 0u, indexed ? meta.tcCount : 0u, vertexCount,
+                                      dc.vbBase, dc.vbSize, dc.vbStride, dc.vsProgram.guestAddr, dc.psProgram.guestAddr,
+                                      dc.rtColorInfo & 0x7FFu, dc.rtSurfaceInfo & 0x3FFFu,
+                                      blackNb, blackTot, backend_.PresentedFrames());
+                }
                 static StatCtr<uint32_t> pixelRow{0};
                 const uint32_t prn = pixelRow.fetch_add(1, std::memory_order_relaxed) + 1u;
                 if (prn <= 8u || (prn % 200u) == 0u) {
@@ -9663,9 +8352,6 @@ void RenderThread::ExecuteDrawBurst(const std::vector<RenderCommand>& burst) {
     bs.mtRun.clear();
 
     const uint32_t baseSeq = g_stage1DrawCount.fetch_add(static_cast<uint32_t>(N), std::memory_order_relaxed);
-    for (size_t i = 0u; i < N; ++i) {
-        bs.prep[i].drawSeq = static_cast<uint64_t>(baseSeq) + static_cast<uint64_t>(i) + 1ull;
-    }
 
     const uint32_t stage1W = std::min<uint32_t>(maxW, static_cast<uint32_t>(N));
     bs.EnsureWorkers(maxW);
@@ -9673,11 +8359,16 @@ void RenderThread::ExecuteDrawBurst(const std::vector<RenderCommand>& burst) {
     STALL_STAGE("stage1-end");
     {
         std::atomic<size_t> nextIdx{0};
-        bs.DispatchWorkers(stage1W, [&](uint32_t /*wi*/) {
+        bs.DispatchWorkers(stage1W, [&](uint32_t ) {
             for (;;) {
                 const size_t idx = nextIdx.fetch_add(1u, std::memory_order_relaxed);
                 if (idx >= N) break;
-                PrepareDrawStage1(burst[idx], bs.prep[idx], bs.meta[idx]);
+                auto& prep = bs.prep[idx];
+                auto& meta = bs.meta[idx];
+                prep.ResetForReuse();
+                meta.Reset();
+                prep.drawSeq = static_cast<uint64_t>(baseSeq) + static_cast<uint64_t>(idx) + 1ull;
+                PrepareDrawStage1(burst[idx], prep, meta);
             }
         });
     }
@@ -9690,10 +8381,6 @@ void RenderThread::ExecuteDrawBurst(const std::vector<RenderCommand>& burst) {
         return;
     }
 
-    // MCLA_HIDE_LEGALS=1 (swarm P2, 2026-11-20): measured root cause is the boot
-    // legal-SWF object never unloading; its glyph draws (VS 1A5B2B313B294EAE)
-    // bleed into the title. This drops ONLY those draws at the render layer so
-    // the logo (a different draw) stays. Opt-in diagnostic, never default.
     static const bool s_hideLegals = [] {
         const char* e = std::getenv("MCLA_HIDE_LEGALS");
         return e && e[0] == '1';
@@ -9727,15 +8414,12 @@ void RenderThread::ExecuteDrawBurst(const std::vector<RenderCommand>& burst) {
         const size_t M = bs.mtRun.size();
         if (M == 0u) return;
 
-        // Avoid mid-frame FlushActiveCommandLists() (Close + ExecuteCommandLists +
-        // Reset + InvalidateDrawCaches) on small passes; bisect_no_ww vs bisect_no_mt_ww
-        // measured -4 FPS when flushing small passes mid-frame.
         static const size_t s_mtRecThreshold = []() -> size_t {
             if (const char* e = std::getenv("MCLA_MT_RECORD"); e && e[0] == '1') return 8u;
             return 64u;
         }();
         const uint32_t recCount = std::min<uint32_t>(maxW, static_cast<uint32_t>(M));
-        // F9 probe needs every draw on the main list in order (its pixel copies live there).
+
         bool useMt = (M >= s_mtRecThreshold && recCount >= 2u) && !D3D12Backend::F9Active();
         if (useMt) {
             for (uint32_t r = 0u; r < recCount; ++r) {
@@ -9891,107 +8575,221 @@ void RenderThread::ExecuteDrawBurst(const std::vector<RenderCommand>& burst) {
     flushMtBatch();
 }
 
-
-// MCLA_RENDER_2STAGE record side (B = this render thread). Design: see TwoStageRing.
 void RenderThread::RunTwoStage() {
     ring2_ = std::make_unique<TwoStageRing>();
     TwoStageRing& r = *ring2_;
     MCLA_LOG_WARN("RENDER-2STAGE on: prep thread + record thread, ring={} slots (off: MCLA_NO_RENDER_2STAGE=1)",
                   TwoStageRing::kSlots);
+    const char* batchRelease = std::getenv("MCLA_QUEUE_BATCH_RELEASE");
+    const size_t releaseLimit = batchRelease && batchRelease[0] == '1' ? 8u : 1u;
     prepThread_ = std::thread(&RenderThread::PrepThreadMain, this);
-    for (uint64_t t = 0;; ++t) {
-        STALL_STAGE("idle-wait");
+    for (uint64_t t = 0;;) {
+        STALL_STAGE("record-head-wait");
         TwoStageRing::WaitAtLeast(r.head, t + 1u);
-        TwoStageRing::Slot& s = r.slots[t % TwoStageRing::kSlots];
-        if (s.kind == TwoStageRing::kStop) break;
-        if (s.kind == TwoStageRing::kDraw) {
-            STALL_STAGE("stage2");
-            RecordPreparedDraw(*s.cmd, s.prep, s.meta);
-        } else if (s.kind == TwoStageRing::kCmd) {
-            STALL_STAGE("other-cmd");
-            if (g_tempPerfStages) {
-                const unsigned ty = unsigned(s.cmd->type) & 15u;
-                const int64_t t0 = PerfNowNs();
-                processCommand(*s.cmd);
-                s_perfOcNs[ty].fetch_add(PerfNowNs() - t0, std::memory_order_relaxed);
-                s_perfOcN[ty].fetch_add(1, std::memory_order_relaxed);
-            } else {
-                processCommand(*s.cmd);
+        const uint64_t ready = releaseLimit == 1u ? t + 1u : r.head.v.load(std::memory_order_acquire);
+        size_t done = 0;
+        do {
+            TwoStageRing::Slot& s = r.slots[(t + done) % TwoStageRing::kSlots];
+            if (s.kind == TwoStageRing::kStop || (done != 0u && s.kind == TwoStageRing::kCmd)) break;
+            if (s.kind == TwoStageRing::kDraw) {
+                if (TwoStageRing::EarlyPublish()) {
+                    STALL_STAGE("record-draw-wait");
+                    static std::atomic<uint32_t> roadWaitRows{0};
+                    const bool traceWait = TraceRoadTextureWaits() &&
+                        roadWaitRows.load(std::memory_order_relaxed) < 32 &&
+                        s.ready.load(std::memory_order_relaxed) == 0;
+                    const int64_t waitStart = traceWait ? PerfNowNs() : 0;
+                    r.WaitReady(s);
+                    if (traceWait) {
+                        const int64_t waitNs = PerfNowNs() - waitStart;
+                        if (waitNs >= 4000000 && roadWaitRows.fetch_add(1, std::memory_order_relaxed) < 32) {
+                            MCLA_LOG_ERROR("TEX-STREAM-DRAW-WAIT present={} order={} waitUs={}",
+                                           backend_.PresentedFrames(), s.cmd->commandOrder, waitNs / 1000);
+                        }
+                    }
+                }
+                STALL_STAGE("stage2");
+                RecordPreparedDraw(*s.cmd, s.prep, s.meta);
+            } else if (s.kind == TwoStageRing::kCmd) {
+                STALL_STAGE("other-cmd");
+                if (g_tempPerfStages) {
+                    const unsigned ty = unsigned(s.cmd->type) & 15u;
+                    const int64_t t0 = PerfNowNs();
+                    processCommand(*s.cmd);
+                    s_perfOcNs[ty].fetch_add(PerfNowNs() - t0, std::memory_order_relaxed);
+                    s_perfOcN[ty].fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    processCommand(*s.cmd);
+                }
             }
-        }
-        s.cmd = nullptr;
-        g_commandQueue.pop_done();
-        TwoStageRing::Publish(r.tail, t + 1u);
+            s.cmd = nullptr;
+            ++done;
+            if (s.kind == TwoStageRing::kCmd) break;
+        } while (done < releaseLimit && t + done < ready);
+        if (done == 0u) break;
+        g_commandQueue.pop_done(done);
+        t += done;
+        TwoStageRing::Publish(r.tail, t);
     }
     if (prepThread_.joinable()) prepThread_.join();
 }
 
-// MCLA_RENDER_2STAGE prep side (A). Never records D3D12 commands.
 void RenderThread::PrepThreadMain() {
-    t_isRenderThread = true;  // STALL_STAGE / consumer-progress stamps from stage 1
+    t_isRenderThread = true;
     tl_perfBank = 1;
     mcla::diag::NameThisThread("render-prep");
     TwoStageRing& r = *ring2_;
-    for (uint64_t h = 0;; ++h) {
-        STALL_STAGE("idle-wait");
-        if (h >= TwoStageRing::kSlots) TwoStageRing::WaitAtLeast(r.tail, h + 1u - TwoStageRing::kSlots);
-        TwoStageRing::Slot& s = r.slots[h % TwoStageRing::kSlots];
-        RenderCommand* const cmd = shouldStop_ ? nullptr : g_commandQueue.peek_next();
-        s.cmd = cmd;
-        if (!cmd) {
+    constexpr size_t kPrepBatchMax = 64u;
+    const char* pw = std::getenv("MCLA_PREP_WORKERS");
+    const uint32_t prepWorkers = (pw && pw[0]) ? std::max<uint32_t>(1u, static_cast<uint32_t>(std::strtoul(pw, nullptr, 10)))
+                                               : 2u;
+    if (!burstScratch_) burstScratch_ = std::make_unique<BurstScratch>();
+    if (prepWorkers > 1u) burstScratch_->EnsureWorkers(prepWorkers);
+    RenderCommand* batch[kPrepBatchMax];
+    uint64_t h = 0;
+    for (;;) {
+        const uint64_t tail = r.tail.v.load(std::memory_order_acquire);
+        uint64_t freeSlots = (h >= tail) ? (TwoStageRing::kSlots - (h - tail)) : 0u;
+        if (freeSlots == 0u) {
+            STALL_STAGE("prep-slot-wait");
+            TwoStageRing::WaitAtLeast(r.tail, h + 1u - TwoStageRing::kSlots);
+            freeSlots = TwoStageRing::kSlots - (h - r.tail.v.load(std::memory_order_acquire));
+        }
+        const size_t cap = std::min<size_t>(kPrepBatchMax, static_cast<size_t>(freeSlots));
+        STALL_STAGE("prep-command-wait");
+        const size_t n = shouldStop_ ? 0u : g_commandQueue.peek_batch(batch, cap);
+        if (n == 0u) {
+            TwoStageRing::Slot& s = r.slots[h % TwoStageRing::kSlots];
+            s.cmd = nullptr;
             s.kind = TwoStageRing::kStop;
             TwoStageRing::Publish(r.head, h + 1u);
             break;
         }
-        if (!AdmitCommand(*cmd)) {
-            s.kind = TwoStageRing::kSkip;
-        } else if (cmd->type == RenderCommand::DRAW_CAPTURED) {
-            if (d3d12Initialized_) {
-                (void)HarvestWriteWatchForRenderThread();
-                PrepareDrawStage1(*cmd, s.prep, s.meta);
-                s.kind = TwoStageRing::kDraw;
-            } else {
+        size_t drawCount = 0;
+        for (size_t i = 0; i < n; ++i) {
+            TwoStageRing::Slot& s = r.slots[(h + i) % TwoStageRing::kSlots];
+            s.cmd = batch[i];
+            if (!AdmitCommand(*batch[i])) {
                 s.kind = TwoStageRing::kSkip;
+            } else if (batch[i]->type == RenderCommand::DRAW_CAPTURED) {
+                if (d3d12Initialized_) {
+                    s.kind = TwoStageRing::kDraw;
+                    ++drawCount;
+                } else {
+                    s.kind = TwoStageRing::kSkip;
+                }
+            } else {
+                s.kind = TwoStageRing::kCmd;
+                if (batch[i]->type == RenderCommand::PRESENT && !IsHeartbeatPresent(*batch[i]))
+                    KickPresentHarvest(std::get<PresentCommand>(batch[i]->data).enqNs);
             }
-        } else {
-            s.kind = TwoStageRing::kCmd;
-            if (cmd->type == RenderCommand::PRESENT && !IsHeartbeatPresent(*cmd))
-                KickPresentHarvest(std::get<PresentCommand>(cmd->data).enqNs);
         }
-        // Barrier-free: log-only commands, and commands whose only effects are on B-owned state (command
-        // list, RT/DS caches, swap chain). CLEAR_GUEST touches only m_rtCache/m_dsCache + the list; a guest
-        // PRESENT's one stage-1-visible effect is the forced write-watch harvest, which A waits for itself.
-        // Still barriered: RESOLVE_GUEST (render-scale resolve bases read by stage 1's XuvRsMask), QUERY_OP
-        // (the active-query set read by stage 1), RESIZE (width/height), INIT_D3D12 and anything new.
-        // Decided BEFORE Publish: once published, B may pop_done() and recycle *cmd.
-        bool needsBarrier = false;
-        int64_t presentEnqNs = 0;
-        if (s.kind == TwoStageRing::kCmd) {
-            switch (cmd->type) {
+        static const bool s_resolveBarrier = [] {
+            const char* e = std::getenv("MCLA_RESOLVE_BARRIER");
+            return !(e && e[0] == '0');
+        }();
+        static const int s_allBarrier = [] {
+            const char* e = std::getenv("MCLA_2STAGE_ALL_BARRIER");
+            return e ? std::atoi(e) : 0;
+        }();
+        auto isBarrier = [&](const TwoStageRing::Slot& s) {
+            if (s.kind != TwoStageRing::kCmd) return false;
+            if (s_allBarrier == 1) return true;
+            if (s_allBarrier == 2) return s.cmd->type == RenderCommand::CLEAR_GUEST || s.cmd->type == RenderCommand::PRESENT;
+            switch (s.cmd->type) {
                 case RenderCommand::SET_RENDER_STATE: case RenderCommand::SET_PIPELINE_STATE:
                 case RenderCommand::NOOP: case RenderCommand::DRAW_INDEXED: case RenderCommand::SET_VERTEX_BUFFERS:
                 case RenderCommand::SET_INDEX_BUFFER: case RenderCommand::CLEAR_GUEST: case RenderCommand::DRAW_MARKER:
-                    break;
                 case RenderCommand::PRESENT:
-                    if (d3d12Initialized_ && !IsHeartbeatPresent(*cmd))
-                        presentEnqNs = std::get<PresentCommand>(cmd->data).enqNs;
-                    break;
+                    return false;
+                case RenderCommand::RESOLVE_GUEST:
+                    return s_resolveBarrier;
                 default:
-                    needsBarrier = true;
+                    return true;
             }
+        };
+        auto prepRange = [&](size_t a, size_t b) {
+            size_t draws = 0;
+            for (size_t i = a; i < b; ++i)
+                draws += r.slots[(h + i) % TwoStageRing::kSlots].kind == TwoStageRing::kDraw;
+            if (draws == 0u) return;
+            if (prepWorkers > 1u && draws >= 4u) {
+                std::atomic<size_t> nextI{a};
+                const uint32_t useW = std::min<uint32_t>(prepWorkers, static_cast<uint32_t>(draws));
+                burstScratch_->DispatchWorkers(useW, [&](uint32_t) {
+                    const int previousBank = tl_perfBank;
+                    tl_perfBank = 1;
+                    for (;;) {
+                        const size_t i = nextI.fetch_add(1u, std::memory_order_relaxed);
+                        if (i >= b) break;
+                        TwoStageRing::Slot& s = r.slots[(h + i) % TwoStageRing::kSlots];
+                        if (s.kind == TwoStageRing::kDraw) { PrepareDrawStage1(*s.cmd, s.prep, s.meta); r.MarkReady(s); }
+                    }
+                    tl_perfBank = previousBank;
+                });
+            } else {
+                for (size_t i = a; i < b; ++i) {
+                    TwoStageRing::Slot& s = r.slots[(h + i) % TwoStageRing::kSlots];
+                    if (s.kind == TwoStageRing::kDraw) { PrepareDrawStage1(*s.cmd, s.prep, s.meta); r.MarkReady(s); }
+                }
+            }
+        };
+        static const bool s_presentHarvest = [] {
+            const char* e = std::getenv("MCLA_NO_PREP_PRESENT_HARVEST");
+            return !(e && e[0] == '1');
+        }();
+        auto offerLookahead = [&](size_t a, size_t b) {
+            StreamTexLookaheadPool& pool = StreamTexLookahead();
+            if (!pool.On()) return;
+            STALL_STAGE("tex-cache");
+            const int64_t presFrame = static_cast<int64_t>(backend_.PresentedFrames());
+            for (size_t i = a; i < b; ++i) {
+                const TwoStageRing::Slot& s = r.slots[(h + i) % TwoStageRing::kSlots];
+                if (s.kind != TwoStageRing::kDraw || !s.cmd) continue;
+                OfferStreamTexLookahead(std::get<DrawCapturedCommand>(s.cmd->data), presFrame,
+                                        static_cast<uint32_t>(s.cmd->commandOrder));
+            }
+        };
+        const bool early = TwoStageRing::EarlyPublish();
+        if (drawCount > 0u) (void)HarvestWriteWatchForRenderThread();
+        size_t segStart = 0;
+        bool lastBarrier = false;
+        while (segStart < n) {
+            size_t segEnd = n;
+            lastBarrier = false;
+            int64_t presentEnqNs = 0;
+            for (size_t i = segStart; i < n; ++i) {
+                const TwoStageRing::Slot& sl = r.slots[(h + i) % TwoStageRing::kSlots];
+                if (isBarrier(sl)) { segEnd = i + 1u; lastBarrier = true; break; }
+                if (s_presentHarvest && sl.kind == TwoStageRing::kCmd && sl.cmd->type == RenderCommand::PRESENT && d3d12Initialized_ &&
+                    !IsHeartbeatPresent(*sl.cmd)) {
+                    presentEnqNs = std::get<PresentCommand>(sl.cmd->data).enqNs;
+                    segEnd = i + 1u;
+                    break;
+                }
+            }
+            if (early) {
+                for (size_t i = segStart; i < segEnd; ++i)
+                    r.slots[(h + i) % TwoStageRing::kSlots].ready.store(0u, std::memory_order_relaxed);
+                TwoStageRing::Publish(r.head, h + segEnd);
+            }
+            offerLookahead(segStart, segEnd);
+            prepRange(segStart, segEnd);
+            if (!early) TwoStageRing::Publish(r.head, h + segEnd);
+            StreamTexLookahead().EndSegment();
+            if (presentEnqNs != 0) {
+                STALL_STAGE("pr-harvest");
+                (void)HarvestWriteWatchForRenderThread(true, presentEnqNs);
+            }
+            if (lastBarrier) {
+                STALL_STAGE("prep-barrier-wait");
+                TwoStageRing::WaitAtLeast(r.tail, h + segEnd);
+            }
+            segStart = segEnd;
         }
-        TwoStageRing::Publish(r.head, h + 1u);
-        if (presentEnqNs != 0) {
-            STALL_STAGE("pr-harvest");
-            (void)HarvestWriteWatchForRenderThread(true, presentEnqNs);
-        }
-        if (needsBarrier) {
-            // Ordering barrier: the next draw's stage 1 must see this command's side effects.
-            STALL_STAGE("a-barrier");
-            TwoStageRing::WaitAtLeast(r.tail, h + 1u);
-        }
+        h += n;
     }
     TempPerfStagePause();
 }
 
-} // namespace mcla::native
+}

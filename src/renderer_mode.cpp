@@ -17,7 +17,7 @@ std::atomic<uint64_t> g_submits = 0;
 std::atomic<uint64_t> g_swaps = 0;
 std::atomic<uint64_t> g_invalidModeSelections = 0;
 
-}  // namespace
+}
 
 RendererMode GetRendererMode() {
     const std::string_view mode = MCLA_CVAR_GET_STRING(renderer_mode);
@@ -90,4 +90,4 @@ void RecordFramePresented() {
                 counters.swaps, counters.invalidModeSelections);
 }
 
-}  // namespace mcla::renderer
+}
